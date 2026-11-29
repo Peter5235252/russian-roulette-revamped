@@ -10,7 +10,8 @@ import { createClubEnvironment, ClubNpcRecord, DroppedRevolverRecord } from '../
 import { WebGPUComputeBloodSystem } from '../graphics/WebGPUComputeBlood';
 import { WebGPUComputeSparksSystem } from '../graphics/WebGPUComputeSparks';
 import { WebGPUVolumetricSmokeSystem } from '../graphics/WebGPUVolumetricSmoke';
-import { WebGPUAdvancedPipeline } from '../graphics/WebGPUAdvancedPipeline';
+import { WebGPUAdvancedPipeline, graphCacheBudgetMB, upscalingPresetScale } from '../graphics/WebGPUAdvancedPipeline';
+import { PERF_LOG, createPhaseTracker, perfLog, perfSpan } from '../graphics/perfMarks';
 import { createDetailedRevolverModel, createDetailedSeveredBarrelPiece, RevolverRig } from '../graphics/RevolverModel';
 import { createGoreGeometries, createDealerWoundsSystem, createWristSlashWoundGroup, createMedkitForearmSystem } from '../graphics/LowPolyGore';
 import { motion } from 'motion/react';
@@ -4053,14 +4054,7 @@ export function Arena3D({
       const sharpening = graphics.webGpuSharpening !== undefined ? graphics.webGpuSharpening : 0.6;
 
       // Determine internal render scale from spatial upscaling preset
-      let scale = 0.77;
-      switch (upscalingPreset) {
-        case 'native': scale = 1.0; break;
-        case 'ultra_quality': scale = 0.88; break;
-        case 'quality': scale = 0.77; break;
-        case 'balanced': scale = 0.67; break;
-        case 'performance': scale = 0.50; break;
-      }
+      const scale = upscalingPresetScale(upscalingPreset);
 
       if (scenePass && typeof scenePass.setResolutionScale === 'function') {
         scenePass.setResolutionScale(scale);
@@ -4070,7 +4064,10 @@ export function Arena3D({
       const contrastAdaptiveSharpness = Math.max(0.0, (1.0 - sharpening) * 1.8);
 
       if (advancedPipeline) {
+        const endSwitchSpan = perfSpan('preset-switch', { preset: graphics.graphicsPreset });
         advancedPipeline.rebuildGraph(graphics, scale);
+        const switchMs = endSwitchSpan({ graphKey: advancedPipeline.activeGraphKey });
+        perfLog(`graphics change (${graphics.graphicsPreset}): rebuildGraph ${switchMs.toFixed(2)}ms`);
       } else if (renderPipeline && scenePass) {
         const aaSetting = graphics.antiAliasing || 'fxaa';
         const postKey = `${upscalingPreset}_${sharpening}_${aaSetting}_${contrastAdaptiveSharpness.toFixed(2)}`;
@@ -4177,6 +4174,8 @@ export function Arena3D({
                   try { child.shadow.map.dispose(); } catch (e) {}
                   child.shadow.map = null;
                 }
+                // Cached post-processing graphs other than the live one still reference the disposed shadow map.
+                advancedPipeline?.invalidateDormantGraphs();
               }
             }
           }
@@ -12415,6 +12414,7 @@ export function Arena3D({
 
       try {
         advancedPipeline = new WebGPUAdvancedPipeline(r, scene, camera);
+        advancedPipeline.setCacheBudgetMB(graphCacheBudgetMB(roughHardwareProfile?.tier));
         if (!advancedPipeline.renderPipeline) {
           scenePass = pass(scene, camera);
           renderPipeline = new RenderPipeline(r);
@@ -12915,9 +12915,12 @@ export function Arena3D({
     const runInitAndCompileShaders = async () => {
       const startTime = performance.now();
       let backendLabel = 'WEBGPU · WGSL';
+      const warmupPhases = createPhaseTracker('warmup');
+      const endWarmupSpan = perfSpan('warmup:total');
 
       const reportProgress = (stage: string, progress: number, compiled = 0, total = 0) => {
         if (isCancelled) return;
+        warmupPhases.enter(stage);
         onCompileProgressRef.current?.({
           backend: backendLabel,
           stage,
@@ -12973,6 +12976,20 @@ export function Arena3D({
         }
 
         reportProgress('PIPELINE READY', 100, 1, 1);
+        const totalMs = endWarmupSpan({ backend: backendLabel });
+        if (PERF_LOG) {
+          const mem = (r as any).info?.memory;
+          console.groupCollapsed(`[perf] warm-up ${totalMs.toFixed(0)}ms (${backendLabel})`);
+          console.table(warmupPhases.finish().map((p) => ({ phase: p.phase, ms: Math.round(p.ms) })));
+          console.info('hardware tier / graph cache limit', roughHardwareProfile?.tier, advancedPipeline?.graphCacheLimit);
+          console.info('renderer.info.memory', {
+            programs: mem?.programs,
+            renderTargets: mem?.renderTargets,
+            textures: mem?.textures,
+            texturesMB: mem ? +(mem.texturesSize / 1048576).toFixed(1) : undefined,
+          });
+          console.groupEnd();
+        }
         onCompileCompleteRef.current?.();
         lastFrameTime = performance.now();
         lastRawFrameTime = performance.now();

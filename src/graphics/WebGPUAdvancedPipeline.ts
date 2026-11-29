@@ -29,6 +29,48 @@ import { film } from 'three/examples/jsm/tsl/display/FilmNode.js';
 import { chromaticAberration } from 'three/examples/jsm/tsl/display/ChromaticAberrationNode.js';
 import { fsr1 } from 'three/examples/jsm/tsl/display/FSR1Node.js';
 import { ControllerSettings } from '../controller';
+import { perfLog, perfSpan } from './perfMarks';
+
+interface CachedGraph {
+  outputNode: any;
+  scenePass: any;
+  mrtActive: boolean;
+  disposables: any[];
+  mbSamples: number;
+}
+
+/** Hard cap on graphs kept alive (the live graph plus recently used ones, e.g. the previous toggle state). Each owns its own render targets (GTAO/SSR/bloom/scene). */
+const MAX_CACHED_GRAPHS = 5;
+
+/**
+ * Approximate render-target bytes one graph holds per internal-resolution pixel. Measured on WebGPU via
+ * renderer.info.memory.texturesSize: Ultra (native) ~117 B/px, High/Cinematic (upscaled) ~210-225 B/px
+ * (GTAO/SSR/bloom/MRT scene targets). 160 is a middle estimate.
+ */
+const GRAPH_BYTES_PER_PIXEL = 160;
+
+/** Render-target memory budget (MB) for all cached graphs, by rough hardware tier. Undefined tier uses the standard budget. */
+export const graphCacheBudgetMB = (tier?: string): number => {
+  switch (tier) {
+    case 'high_throughput': return 1024;
+    case 'constrained_integrated': return 384;
+    case 'software_emulated': return 0; // live graph only
+    case 'standard_desktop':
+    default: return 768;
+  }
+};
+
+/** Internal render scale for a spatial-upscaling preset (single source of truth for Arena3D). */
+export const upscalingPresetScale = (preset: string | undefined): number => {
+  switch (preset) {
+    case 'native': return 1.0;
+    case 'ultra_quality': return 0.88;
+    case 'balanced': return 0.67;
+    case 'performance': return 0.5;
+    case 'quality':
+    default: return 0.77;
+  }
+};
 
 export class WebGPUAdvancedPipeline {
   public renderPipeline: RenderPipeline | null = null;
@@ -52,6 +94,12 @@ export class WebGPUAdvancedPipeline {
   private currentVelX: number = 0;
   private currentVelY: number = 0;
   private disposableNodes: any[] = [];
+  /** Built graphs keyed by graphKey, in LRU order (oldest first). Switching back to a key reuses its nodes, so no rebuild or recompile. */
+  private graphCache = new Map<string, CachedGraph>();
+  private activeGraph: CachedGraph | null = null;
+  private lastScale: number = 1.0;
+  /** Open measure covering the first render after a graph switch (where pipeline compilation would show up). */
+  private endFirstFrameSpan: ((extra?: Record<string, unknown>) => number) | null = null;
 
   constructor(private renderer: any, private scene: THREE.Scene, private camera: THREE.Camera) {
     this.initPipeline();
@@ -70,16 +118,71 @@ export class WebGPUAdvancedPipeline {
     }
   }
 
-  private disposeGraphNodes() {
-    for (let i = 0; i < this.disposableNodes.length; i++) {
-      const node = this.disposableNodes[i];
+  private disposeEntry(entry: CachedGraph) {
+    for (const node of entry.disposables) {
       if (node && typeof node.dispose === 'function') {
-        try {
-          node.dispose();
-        } catch (e) {}
+        try { node.dispose(); } catch (e) {}
       }
     }
+    entry.disposables.length = 0;
+    if (entry.scenePass && typeof entry.scenePass.dispose === 'function') {
+      try { entry.scenePass.dispose(); } catch (e) {}
+    }
+  }
+
+  private disposeGraphNodes() {
+    for (const entry of this.graphCache.values()) this.disposeEntry(entry);
+    this.graphCache.clear();
+    this.activeGraph = null;
+    this.currentKey = '';
     this.disposableNodes.length = 0;
+  }
+
+  private cacheBudgetMB = graphCacheBudgetMB();
+
+  public setCacheBudgetMB(mb: number) {
+    this.cacheBudgetMB = mb;
+  }
+
+  /** How many graphs fit the memory budget at the current drawing-buffer size (always at least the live one). */
+  public get graphCacheLimit(): number {
+    try {
+      const size = this.renderer?.getDrawingBufferSize?.(new THREE.Vector2());
+      if (!size || !size.x || !size.y) return MAX_CACHED_GRAPHS;
+      const graphMB = (size.x * size.y * this.lastScale * this.lastScale * GRAPH_BYTES_PER_PIXEL) / 1048576;
+      return Math.max(1, Math.min(MAX_CACHED_GRAPHS, Math.floor(this.cacheBudgetMB / Math.max(1, graphMB))));
+    } catch {
+      return MAX_CACHED_GRAPHS;
+    }
+  }
+
+  private evictOldest() {
+    const limit = this.graphCacheLimit;
+    while (this.graphCache.size > limit) {
+      const oldestKey = this.graphCache.keys().next().value as string;
+      const entry = this.graphCache.get(oldestKey)!;
+      if (entry === this.activeGraph) {
+        // Never evict the live graph; move it to the newest slot instead.
+        this.graphCache.delete(oldestKey);
+        this.graphCache.set(oldestKey, entry);
+        continue;
+      }
+      this.graphCache.delete(oldestKey);
+      this.disposeEntry(entry);
+    }
+  }
+
+  /**
+   * Drops every cached graph except the live one. Call when a shadow map is disposed/recreated: dormant graphs
+   * keep render objects bound to the old (destroyed) shadow texture, and only the live graph's bindings refresh,
+   * so switching back to a dormant graph would submit a destroyed texture (WebGPU validation error).
+   */
+  public invalidateDormantGraphs() {
+    for (const [key, entry] of this.graphCache) {
+      if (entry === this.activeGraph) continue;
+      this.graphCache.delete(key);
+      this.disposeEntry(entry);
+    }
   }
 
   private trackDisposable(node: any) {
@@ -139,45 +242,56 @@ export class WebGPUAdvancedPipeline {
     }
 
     const graphKey = `${isWebGL ? 'webgl' : 'webgpu'}_${postProfile}_${aaMode}_${gtaoOn ? gtaoQ : 'off'}_${ssrOn ? ssrQ : 'off'}_${mbOn ? mbQ : 'off'}_${bloomVal.toFixed(2)}_${upscaling}_${sharpeningVal.toFixed(2)}_${scale}`;
-    if (graphKey === this.currentKey) return;
-    this.currentKey = graphKey;
-
-    // Release previous intermediate post-processing passes & render targets before rebuilding
-    this.disposeGraphNodes();
-
-    // Recreate PassNode cleanly whenever MRT attachment count changes so FBO attachments never mismatch
-    if (needsMrt !== this.mrtActive) {
-      try {
-        if (this.scenePass && typeof this.scenePass.dispose === 'function') {
-          this.scenePass.dispose();
-        }
-        this.scenePass = pass(this.scene, this.camera);
-        if (needsMrt) {
-          // Pack metalness (.r) and roughness (.g) into a single RGBA16F attachment (3 MRT targets total)
-          this.scenePass.setMRT(
-            mrt({
-              output: output,
-              normal: normalView,
-              metalrough: vec4(metalness, roughness, float(0.0), float(1.0)),
-            })
-          );
-        }
-        this.mrtActive = needsMrt;
-      } catch (mrtErr) {
-        console.warn('MRT configuration update fallback:', mrtErr);
-        this.mrtActive = false;
-        try {
-          if (this.scenePass && typeof this.scenePass.dispose === 'function') {
-            this.scenePass.dispose();
-          }
-          this.scenePass = pass(this.scene, this.camera);
-        } catch (e) {}
-      }
-    }
-
-    // Adjust motion blur samples based on quality
+    this.lastScale = scale;
     const mbSamplesMap: Record<string, number> = { low: 4, medium: 6, high: 8, ultra: 12 };
     const mbSamples = mbSamplesMap[mbQ] || 4;
+    if (graphKey === this.currentKey) return;
+
+    // Cache hit: reuse the already-built (and already-compiled) node graph and its render targets.
+    const cached = this.graphCache.get(graphKey);
+    if (cached) {
+      const endSpan = perfSpan('graph:hit', { graphKey });
+      this.graphCache.delete(graphKey);
+      this.graphCache.set(graphKey, cached); // mark most-recently-used
+      this.currentKey = graphKey;
+      this.activeGraph = cached;
+      this.scenePass = cached.scenePass;
+      this.mrtActive = cached.mrtActive;
+      this.uMotionBlurSamples.value = cached.mbSamples;
+      this.renderPipeline.outputNode = cached.outputNode;
+      this.renderPipeline.needsUpdate = true;
+      perfLog(`graph hit ${graphKey}: ${endSpan().toFixed(2)}ms`);
+      this.beginFirstFrameSpan('hit', graphKey);
+      return;
+    }
+
+    const endBuildSpan = perfSpan('graph:miss', { graphKey });
+    this.currentKey = graphKey;
+
+    // Cache miss: build a fresh graph with its own PassNode (own render targets and resolution scale).
+    // Previous graphs stay alive in the cache until evicted, so switching back later costs nothing.
+    this.disposableNodes = [];
+    try {
+      this.scenePass = pass(this.scene, this.camera);
+      if (needsMrt) {
+        // Pack metalness (.r) and roughness (.g) into a single RGBA16F attachment (3 MRT targets total)
+        this.scenePass.setMRT(
+          mrt({
+            output: output,
+            normal: normalView,
+            metalrough: vec4(metalness, roughness, float(0.0), float(1.0)),
+          })
+        );
+      }
+      this.mrtActive = needsMrt;
+    } catch (mrtErr) {
+      console.warn('MRT configuration update fallback:', mrtErr);
+      this.mrtActive = false;
+      try {
+        this.scenePass = pass(this.scene, this.camera);
+      } catch (e) {}
+    }
+
     this.uMotionBlurSamples.value = mbSamples;
 
     try {
@@ -351,10 +465,39 @@ export class WebGPUAdvancedPipeline {
 
       this.renderPipeline.outputNode = currentNode;
       this.renderPipeline.needsUpdate = true;
+
+      const entry: CachedGraph = {
+        outputNode: currentNode,
+        scenePass: this.scenePass,
+        mrtActive: this.mrtActive,
+        disposables: this.disposableNodes,
+        mbSamples,
+      };
+      this.graphCache.set(graphKey, entry);
+      this.activeGraph = entry;
+      this.evictOldest();
+      perfLog(`graph miss ${graphKey}: ${endBuildSpan({ cached: this.graphCache.size }).toFixed(2)}ms (cache ${this.graphCache.size}/${this.graphCacheLimit})`);
+      this.beginFirstFrameSpan('miss', graphKey);
     } catch (err) {
+      endBuildSpan({ failed: true });
       console.warn('Advanced Pipeline rebuild error, falling back to scenePass:', err);
       this.renderPipeline.outputNode = this.scenePass;
+      // Don't cache a failed build; retry on the next settings change.
+      this.currentKey = '';
     }
+  }
+
+  private hasRendered = false;
+
+  private beginFirstFrameSpan(outcome: 'hit' | 'miss', graphKey: string) {
+    // The first render is the warm-up render, not a switch; only measure switches after that.
+    if (!this.hasRendered) return;
+    this.endFirstFrameSpan = perfSpan('graph:first-frame', { outcome, graphKey });
+  }
+
+  /** Key of the live graph (for diagnostics). */
+  public get activeGraphKey(): string {
+    return this.currentKey;
   }
 
   public updateFrame(
@@ -386,14 +529,22 @@ export class WebGPUAdvancedPipeline {
   public render() {
     if (this.renderPipeline) {
       this.renderPipeline.render();
+      this.hasRendered = true;
+      if (this.endFirstFrameSpan) {
+        const ms = this.endFirstFrameSpan();
+        this.endFirstFrameSpan = null;
+        perfLog(`first frame after graph switch (CPU): ${ms.toFixed(2)}ms`);
+      }
     }
   }
 
   public dispose() {
+    const livePass = this.scenePass;
+    const livePassCached = Array.from(this.graphCache.values()).some((g) => g.scenePass === livePass);
     this.disposeGraphNodes();
-    if (this.scenePass && typeof this.scenePass.dispose === 'function') {
+    if (livePass && !livePassCached && typeof livePass.dispose === 'function') {
       try {
-        this.scenePass.dispose();
+        livePass.dispose();
       } catch (e) {}
     }
     this.scenePass = null;

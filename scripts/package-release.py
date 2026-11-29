@@ -4,12 +4,14 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
 import pathlib
 import plistlib
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import tomllib
 import zipfile
 
@@ -23,7 +25,27 @@ def digest(path):
 
 
 def note(path, relative):
-    return {"path": relative, "sha256": digest(path), "size": path.stat().st_size}
+    """Inventory entry. Symlinks are listed as aliases (sha256/size cover the link target text); other files
+    carry whether they are executable (any owner execute bit, matching the launcher's check)."""
+    if path.is_symlink():
+        target = os.fsencode(os.readlink(path))
+        return {"path": relative, "sha256": hashlib.sha256(target).hexdigest(), "size": len(target),
+                "executable": False, "linkTarget": os.fsdecode(target)}
+    return {"path": relative, "sha256": digest(path), "size": path.stat().st_size,
+            "executable": bool(path.stat().st_mode & 0o100)}
+
+
+def write_entry(bundle, path, relative):
+    if not path.is_symlink():
+        bundle.write(path, relative)
+        return
+    # Store the link itself (not its target) as a zip symlink entry whose payload is the target path.
+    modified = time.localtime(max(path.lstat().st_mtime, 315532800))[:6]
+    info = zipfile.ZipInfo(relative, modified)
+    info.create_system = 3
+    info.external_attr = (0o120777 << 16)
+    info.compress_type = zipfile.ZIP_STORED
+    bundle.writestr(info, os.fsencode(os.readlink(path)))
 
 
 def launcher_name(target):
@@ -73,10 +95,10 @@ def package(target, source, binaries, output):
     archive = output / f"game-{target}.zip"
     entries = [(binaries / entry, entry)]
     entries += [(file, "site/" + file.relative_to(source).as_posix())
-                for file in sorted(source.rglob("*")) if file.is_file()]
+                for file in sorted(source.rglob("*")) if file.is_symlink() or file.is_file()]
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
         for file, relative in entries:
-            bundle.write(file, relative)
+            write_entry(bundle, file, relative)
     package_launcher(target, binaries, output)
     metadata = {
         "target": {"os": os_name, "arch": arch},
