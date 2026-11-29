@@ -10,7 +10,7 @@ import { createClubEnvironment, ClubNpcRecord, DroppedRevolverRecord } from '../
 import { WebGPUComputeBloodSystem } from '../graphics/WebGPUComputeBlood';
 import { WebGPUComputeSparksSystem } from '../graphics/WebGPUComputeSparks';
 import { WebGPUVolumetricSmokeSystem } from '../graphics/WebGPUVolumetricSmoke';
-import { WebGPUAdvancedPipeline, POST_PROCESSING_PRESET_VARIANTS, graphCacheBudgetMB, upscalingPresetScale } from '../graphics/WebGPUAdvancedPipeline';
+import { WebGPUAdvancedPipeline, graphCacheBudgetMB, upscalingPresetScale } from '../graphics/WebGPUAdvancedPipeline';
 import { PERF_LOG, createPhaseTracker, perfLog, perfSpan } from '../graphics/perfMarks';
 import { createDetailedRevolverModel, createDetailedSeveredBarrelPiece, RevolverRig } from '../graphics/RevolverModel';
 import { createGoreGeometries, createDealerWoundsSystem, createWristSlashWoundGroup, createMedkitForearmSystem } from '../graphics/LowPolyGore';
@@ -12714,17 +12714,6 @@ export function Arena3D({
           advancedPipeline.render();
         } catch (e) {
           try { r.render(scene, camera); } catch (e2) {}
-        }
-        // Pre-build and pre-compile the preset post-processing graphs so switching presets or toggling
-        // GTAO/SSR/bloom/motion blur later is a cache hit instead of a mid-game rebuild + shader compile.
-        try {
-          // Prewarm costs seconds of load time and render-target memory per graph, so skip it on weak hardware.
-          const hwTier = roughHardwareProfile?.tier;
-          if (hwTier === 'standard_desktop' || hwTier === 'high_throughput') {
-            advancedPipeline.prewarm(POST_PROCESSING_PRESET_VARIANTS, () => !isCancelled);
-          }
-        } catch (e) {
-          console.warn('Post-processing prewarm skipped:', e);
         }
       } else if (renderPipeline) {
         try {

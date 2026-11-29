@@ -39,7 +39,7 @@ interface CachedGraph {
   mbSamples: number;
 }
 
-/** Hard cap on graphs kept alive (live graph + the four preset variants). Each owns its own render targets (GTAO/SSR/bloom/scene). */
+/** Hard cap on graphs kept alive (the live graph plus recently used ones, e.g. the previous toggle state). Each owns its own render targets (GTAO/SSR/bloom/scene). */
 const MAX_CACHED_GRAPHS = 5;
 
 /**
@@ -60,18 +60,7 @@ export const graphCacheBudgetMB = (tier?: string): number => {
   }
 };
 
-/**
- * Post-processing-relevant fields of the four graphics presets (mirrors SettingsPanel.applyGraphicsPreset).
- * Used to pre-build and pre-compile the graphs a player is most likely to switch to, during the loading screen.
- */
-export const POST_PROCESSING_PRESET_VARIANTS: Array<Partial<ControllerSettings>> = [
-  { antiAliasing: 'fxaa', postProcessing: 'low', bloomIntensity: 0.0, gtaoEnabled: false, gtaoQuality: 'low', ssrEnabled: false, ssrQuality: 'low', motionBlurEnabled: false, motionBlurQuality: 'low', motionBlurIntensity: 0.0, webGpuUpscalingPreset: 'balanced', webGpuSharpening: 0.65 },
-  { antiAliasing: 'fxaa', postProcessing: 'high', bloomIntensity: 0.25, gtaoEnabled: true, gtaoQuality: 'medium', ssrEnabled: true, ssrQuality: 'medium', motionBlurEnabled: true, motionBlurQuality: 'medium', motionBlurIntensity: 0.45, webGpuUpscalingPreset: 'balanced', webGpuSharpening: 0.6 },
-  { antiAliasing: 'smaa', postProcessing: 'cinematic', bloomIntensity: 0.35, gtaoEnabled: true, gtaoQuality: 'high', ssrEnabled: true, ssrQuality: 'high', motionBlurEnabled: true, motionBlurQuality: 'high', motionBlurIntensity: 0.65, webGpuUpscalingPreset: 'quality', webGpuSharpening: 0.5 },
-  { antiAliasing: 'smaa', postProcessing: 'cinematic', bloomIntensity: 0.4, gtaoEnabled: true, gtaoQuality: 'ultra', ssrEnabled: true, ssrQuality: 'ultra', motionBlurEnabled: true, motionBlurQuality: 'ultra', motionBlurIntensity: 0.85, webGpuUpscalingPreset: 'native', webGpuSharpening: 0.4 },
-];
-
-/** Internal render scale for a spatial-upscaling preset (single source of truth for Arena3D and prewarm). */
+/** Internal render scale for a spatial-upscaling preset (single source of truth for Arena3D). */
 export const upscalingPresetScale = (preset: string | undefined): number => {
   switch (preset) {
     case 'native': return 1.0;
@@ -108,7 +97,6 @@ export class WebGPUAdvancedPipeline {
   /** Built graphs keyed by graphKey, in LRU order (oldest first). Switching back to a key reuses its nodes, so no rebuild or recompile. */
   private graphCache = new Map<string, CachedGraph>();
   private activeGraph: CachedGraph | null = null;
-  private lastSettings: ControllerSettings | null = null;
   private lastScale: number = 1.0;
   /** Open measure covering the first render after a graph switch (where pipeline compilation would show up). */
   private endFirstFrameSpan: ((extra?: Record<string, unknown>) => number) | null = null;
@@ -254,7 +242,6 @@ export class WebGPUAdvancedPipeline {
     }
 
     const graphKey = `${isWebGL ? 'webgl' : 'webgpu'}_${postProfile}_${aaMode}_${gtaoOn ? gtaoQ : 'off'}_${ssrOn ? ssrQ : 'off'}_${mbOn ? mbQ : 'off'}_${bloomVal.toFixed(2)}_${upscaling}_${sharpeningVal.toFixed(2)}_${scale}`;
-    this.lastSettings = settings;
     this.lastScale = scale;
     const mbSamplesMap: Record<string, number> = { low: 4, medium: 6, high: 8, ultra: 12 };
     const mbSamples = mbSamplesMap[mbQ] || 4;
@@ -502,14 +489,8 @@ export class WebGPUAdvancedPipeline {
 
   private hasRendered = false;
 
-  /** renderer.info.memory snapshot (public three API): unique programs, render targets and texture bytes. */
-  private memorySnapshot() {
-    const m = this.renderer?.info?.memory;
-    return { programs: m?.programs ?? 0, renderTargets: m?.renderTargets ?? 0, texturesMB: +((m?.texturesSize ?? 0) / 1048576).toFixed(1) };
-  }
-
   private beginFirstFrameSpan(outcome: 'hit' | 'miss', graphKey: string) {
-    // The very first render is the warm-up render, not a switch; only measure switches after that.
+    // The first render is the warm-up render, not a switch; only measure switches after that.
     if (!this.hasRendered) return;
     this.endFirstFrameSpan = perfSpan('graph:first-frame', { outcome, graphKey });
   }
@@ -517,40 +498,6 @@ export class WebGPUAdvancedPipeline {
   /** Key of the live graph (for diagnostics). */
   public get activeGraphKey(): string {
     return this.currentKey;
-  }
-
-  /**
-   * Build and compile the graphs for the given settings variants (typically the graphics presets), then
-   * switch back to the settings that were active. Call during the loading screen, after scene warm-up, so
-   * later preset/toggle changes hit the cache instead of building and compiling mid-game.
-   * Each variant renders one frame, which is what actually triggers shader/pipeline compilation.
-   */
-  public prewarm(variants: Array<Partial<ControllerSettings>>, shouldContinue: () => boolean = () => true) {
-    const base = this.lastSettings;
-    const baseScale = this.lastScale;
-    if (!base || !this.renderPipeline) return;
-    // The live graph takes one slot; building more variants than the budget keeps would just evict them again.
-    const slots = Math.max(0, this.graphCacheLimit - 1);
-    const endPrewarm = perfSpan('prewarm', { variants: Math.min(variants.length, slots), limit: this.graphCacheLimit, before: this.memorySnapshot() });
-    for (const variant of variants.slice(0, slots)) {
-      if (!shouldContinue()) break;
-      try {
-        const merged = { ...base, ...variant } as ControllerSettings;
-        this.rebuildGraph(merged, upscalingPresetScale(merged.webGpuUpscalingPreset || 'quality'));
-        const endRender = perfSpan('prewarm:render', { graphKey: this.currentKey });
-        this.renderPipeline.render();
-        const after = this.memorySnapshot();
-        const ms = endRender(after);
-        perfLog(`prewarm render ${this.currentKey}: ${ms.toFixed(0)}ms`, after);
-        this.endFirstFrameSpan = null; // prewarm renders are measured above
-      } catch (e) {
-        console.warn('Post-processing prewarm variant skipped:', e);
-      }
-    }
-    // Restore the live settings (cache hit if it was among the variants, otherwise a rebuild).
-    this.rebuildGraph(base, baseScale);
-    this.endFirstFrameSpan = null;
-    perfLog(`prewarm total: ${endPrewarm({ cached: this.graphCache.size, after: this.memorySnapshot() }).toFixed(1)}ms, ${this.graphCache.size} graphs cached`, this.memorySnapshot());
   }
 
   public updateFrame(
