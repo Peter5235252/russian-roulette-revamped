@@ -29,6 +29,7 @@ import { film } from 'three/examples/jsm/tsl/display/FilmNode.js';
 import { chromaticAberration } from 'three/examples/jsm/tsl/display/ChromaticAberrationNode.js';
 import { fsr1 } from 'three/examples/jsm/tsl/display/FSR1Node.js';
 import { ControllerSettings } from '../controller';
+import { perfLog, perfSpan } from './perfMarks';
 
 interface CachedGraph {
   outputNode: any;
@@ -91,6 +92,8 @@ export class WebGPUAdvancedPipeline {
   private activeGraph: CachedGraph | null = null;
   private lastSettings: ControllerSettings | null = null;
   private lastScale: number = 1.0;
+  /** Open measure covering the first render after a graph switch (where pipeline compilation would show up). */
+  private endFirstFrameSpan: ((extra?: Record<string, unknown>) => number) | null = null;
 
   constructor(private renderer: any, private scene: THREE.Scene, private camera: THREE.Camera) {
     this.initPipeline();
@@ -210,6 +213,7 @@ export class WebGPUAdvancedPipeline {
     // Cache hit: reuse the already-built (and already-compiled) node graph and its render targets.
     const cached = this.graphCache.get(graphKey);
     if (cached) {
+      const endSpan = perfSpan('graph:hit', { graphKey });
       this.graphCache.delete(graphKey);
       this.graphCache.set(graphKey, cached); // mark most-recently-used
       this.currentKey = graphKey;
@@ -219,9 +223,12 @@ export class WebGPUAdvancedPipeline {
       this.uMotionBlurSamples.value = cached.mbSamples;
       this.renderPipeline.outputNode = cached.outputNode;
       this.renderPipeline.needsUpdate = true;
+      perfLog(`graph hit ${graphKey}: ${endSpan().toFixed(2)}ms`);
+      this.beginFirstFrameSpan('hit', graphKey);
       return;
     }
 
+    const endBuildSpan = perfSpan('graph:miss', { graphKey });
     this.currentKey = graphKey;
 
     // Cache miss: build a fresh graph with its own PassNode (own render targets and resolution scale).
@@ -432,12 +439,24 @@ export class WebGPUAdvancedPipeline {
       this.graphCache.set(graphKey, entry);
       this.activeGraph = entry;
       this.evictOldest();
+      perfLog(`graph miss ${graphKey}: ${endBuildSpan({ cached: this.graphCache.size }).toFixed(2)}ms (cache ${this.graphCache.size}/${MAX_CACHED_GRAPHS})`);
+      this.beginFirstFrameSpan('miss', graphKey);
     } catch (err) {
+      endBuildSpan({ failed: true });
       console.warn('Advanced Pipeline rebuild error, falling back to scenePass:', err);
       this.renderPipeline.outputNode = this.scenePass;
       // Don't cache a failed build; retry on the next settings change.
       this.currentKey = '';
     }
+  }
+
+  private beginFirstFrameSpan(outcome: 'hit' | 'miss', graphKey: string) {
+    this.endFirstFrameSpan = perfSpan('graph:first-frame', { outcome, graphKey });
+  }
+
+  /** Key of the live graph (for diagnostics). */
+  public get activeGraphKey(): string {
+    return this.currentKey;
   }
 
   /**
@@ -450,18 +469,24 @@ export class WebGPUAdvancedPipeline {
     const base = this.lastSettings;
     const baseScale = this.lastScale;
     if (!base || !this.renderPipeline) return;
+    const endPrewarm = perfSpan('prewarm', { variants: variants.length });
     for (const variant of variants) {
       if (!shouldContinue()) break;
       try {
         const merged = { ...base, ...variant } as ControllerSettings;
         this.rebuildGraph(merged, upscalingPresetScale(merged.webGpuUpscalingPreset || 'quality'));
+        const endRender = perfSpan('prewarm:render', { graphKey: this.currentKey });
         this.renderPipeline.render();
+        endRender();
+        this.endFirstFrameSpan = null; // prewarm renders are measured above
       } catch (e) {
         console.warn('Post-processing prewarm variant skipped:', e);
       }
     }
     // Restore the live settings (cache hit if it was among the variants, otherwise a rebuild).
     this.rebuildGraph(base, baseScale);
+    this.endFirstFrameSpan = null;
+    perfLog(`prewarm total: ${endPrewarm({ cached: this.graphCache.size }).toFixed(1)}ms, ${this.graphCache.size} graphs cached`);
   }
 
   public updateFrame(
@@ -493,6 +518,11 @@ export class WebGPUAdvancedPipeline {
   public render() {
     if (this.renderPipeline) {
       this.renderPipeline.render();
+      if (this.endFirstFrameSpan) {
+        const ms = this.endFirstFrameSpan();
+        this.endFirstFrameSpan = null;
+        perfLog(`first frame after graph switch (CPU): ${ms.toFixed(2)}ms`);
+      }
     }
   }
 

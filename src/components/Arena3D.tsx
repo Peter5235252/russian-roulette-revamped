@@ -11,6 +11,7 @@ import { WebGPUComputeBloodSystem } from '../graphics/WebGPUComputeBlood';
 import { WebGPUComputeSparksSystem } from '../graphics/WebGPUComputeSparks';
 import { WebGPUVolumetricSmokeSystem } from '../graphics/WebGPUVolumetricSmoke';
 import { WebGPUAdvancedPipeline, POST_PROCESSING_PRESET_VARIANTS, upscalingPresetScale } from '../graphics/WebGPUAdvancedPipeline';
+import { PERF_LOG, createPhaseTracker, perfLog, perfSpan } from '../graphics/perfMarks';
 import { createDetailedRevolverModel, createDetailedSeveredBarrelPiece, RevolverRig } from '../graphics/RevolverModel';
 import { createGoreGeometries, createDealerWoundsSystem, createWristSlashWoundGroup, createMedkitForearmSystem } from '../graphics/LowPolyGore';
 import { motion } from 'motion/react';
@@ -4063,7 +4064,10 @@ export function Arena3D({
       const contrastAdaptiveSharpness = Math.max(0.0, (1.0 - sharpening) * 1.8);
 
       if (advancedPipeline) {
+        const endSwitchSpan = perfSpan('preset-switch', { preset: graphics.graphicsPreset });
         advancedPipeline.rebuildGraph(graphics, scale);
+        const switchMs = endSwitchSpan({ graphKey: advancedPipeline.activeGraphKey });
+        perfLog(`graphics change (${graphics.graphicsPreset}): rebuildGraph ${switchMs.toFixed(2)}ms`);
       } else if (renderPipeline && scenePass) {
         const aaSetting = graphics.antiAliasing || 'fxaa';
         const postKey = `${upscalingPreset}_${sharpening}_${aaSetting}_${contrastAdaptiveSharpness.toFixed(2)}`;
@@ -12915,9 +12919,12 @@ export function Arena3D({
     const runInitAndCompileShaders = async () => {
       const startTime = performance.now();
       let backendLabel = 'WEBGPU · WGSL';
+      const warmupPhases = createPhaseTracker('warmup');
+      const endWarmupSpan = perfSpan('warmup:total');
 
       const reportProgress = (stage: string, progress: number, compiled = 0, total = 0) => {
         if (isCancelled) return;
+        warmupPhases.enter(stage);
         onCompileProgressRef.current?.({
           backend: backendLabel,
           stage,
@@ -12973,6 +12980,19 @@ export function Arena3D({
         }
 
         reportProgress('PIPELINE READY', 100, 1, 1);
+        const totalMs = endWarmupSpan({ backend: backendLabel });
+        if (PERF_LOG) {
+          const mem = (r as any).info?.memory;
+          console.groupCollapsed(`[perf] warm-up ${totalMs.toFixed(0)}ms (${backendLabel})`);
+          console.table(warmupPhases.finish().map((p) => ({ phase: p.phase, ms: Math.round(p.ms) })));
+          console.info('renderer.info.memory', {
+            programs: mem?.programs,
+            renderTargets: mem?.renderTargets,
+            textures: mem?.textures,
+            texturesMB: mem ? +(mem.texturesSize / 1048576).toFixed(1) : undefined,
+          });
+          console.groupEnd();
+        }
         onCompileCompleteRef.current?.();
         lastFrameTime = performance.now();
         lastRawFrameTime = performance.now();
