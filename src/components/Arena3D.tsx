@@ -6,6 +6,7 @@ import { fsr1 } from 'three/examples/jsm/tsl/display/FSR1Node.js';
 import { fxaa } from 'three/examples/jsm/tsl/display/FXAANode.js';
 import { smaa } from 'three/examples/jsm/tsl/display/SMAANode.js';
 import { createProceduralTextureSet, createArenaEnvironmentScene } from '../graphics/ProceduralTextures';
+import { createClubEnvironment, ClubNpcRecord, DroppedRevolverRecord } from '../graphics/ClubEnvironment';
 import { WebGPUComputeBloodSystem } from '../graphics/WebGPUComputeBlood';
 import { WebGPUComputeSparksSystem } from '../graphics/WebGPUComputeSparks';
 import { WebGPUVolumetricSmokeSystem } from '../graphics/WebGPUVolumetricSmoke';
@@ -14,7 +15,7 @@ import { createDetailedRevolverModel, createDetailedSeveredBarrelPiece, Revolver
 import { createGoreGeometries, createDealerWoundsSystem, createWristSlashWoundGroup, createMedkitForearmSystem } from '../graphics/LowPolyGore';
 import { motion } from 'motion/react';
 import { GameState, Chamber, PlayerState, ItemType, Difficulty, GameBranch } from '../types';
-import { getItemPrice, ITEM_METADATA, getRarityTagHtml } from '../gameData';
+import { getItemPrice, ITEM_METADATA, getRarityTagHtml, EXPLORATION_LORE_CUES, CLUB_NPC_LINES, SubtitleCue } from '../gameData';
 import {
   playBulletLoad,
   playCockSound,
@@ -43,7 +44,34 @@ import {
   playGunFloorClatter,
   playBloodDrip,
   playBloodImpactSplatter,
+  startClubMusic,
+  stopClubMusic,
+  setClubMusicMuffle,
+  getClubBeatState,
+  playFootstepSound,
+  playSteelDoorOpenSound,
+  playChairSitSound,
+  playSuitcaseLatchSound,
+  playCarDoorSound,
+  playCarEngineDriveOffSound,
+  playCarKeyTurnSound,
+  playCarStarterAndIdleSound,
+  stopCarEngineIdleSound,
+  playCarGearShiftSound,
+  playCarPeelOffSound,
+  stopAmbientDrone,
+  playGunshot,
+  playEmptyClick,
+  playClubPowerCutSound,
+  playEnemyGunshotSound,
+  playNpcFootstepSound,
+  playFleshImpactGoreSound,
+  playPlayerHitSound,
+  playEnemyDeathSound,
+  playDroppedGunClatterSound,
+  playShellCasingClatterSound,
 } from '../audio';
+import { SubtitleDisplay } from './SubtitleDisplay';
 import {
   getControllerSettings,
   subscribeControllerSettings,
@@ -61,6 +89,8 @@ import {
   createWebGPURenderer,
   isWebGPUSupported,
   activateWebGpuEmergencyFallback,
+  resetWebGpuEmergencyFallback,
+  canAcquireWebGL2Context,
 } from '../renderers/RendererManager';
 import {
   estimateRoughHardwareProfile,
@@ -104,6 +134,11 @@ interface Arena3DProps {
   branch?: GameBranch;
   shooter: 'player' | 'dealer' | null;
   target: 'player' | 'dealer' | null;
+  activeItemType?: ItemType | null;
+  activeItemUser?: 'player' | 'dealer' | null;
+  enterTableFromExploration?: () => void;
+  onEscapeComplete?: () => void;
+  onEscapeFailed?: () => void;
   onShaderCompileProgress?: (info: ShaderCompileProgress) => void;
   onShaderCompileComplete?: () => void;
   onShaderCompileError?: (message: string) => void;
@@ -130,30 +165,6 @@ const getItemDescription = (type: string, currentBranch: GameBranch = 'REVAMPED'
   return ITEM_DESCS[type] || 'Mystic contract elements';
 };
 
-// Universal safety patch on LightShadow.prototype.map to prevent "Cannot read properties of null (reading 'depthTexture')"
-const dummyLight = new THREE.DirectionalLight();
-const LightShadowClass = Object.getPrototypeOf(dummyLight.shadow.constructor); // Get base LightShadow class
-if (LightShadowClass && LightShadowClass.prototype && !(LightShadowClass.prototype as any)._safeMapPatched) {
-  (LightShadowClass.prototype as any)._safeMapPatched = true;
-  const dummyRenderTarget: any = {
-    texture: new THREE.Texture(),
-    depthTexture: new THREE.DepthTexture(1, 1),
-    width: 1,
-    height: 1,
-    dispose: () => {},
-  };
-  const realMapSymbol = Symbol('realMap');
-  Object.defineProperty(LightShadowClass.prototype, 'map', {
-    get() {
-      return this[realMapSymbol] ?? dummyRenderTarget;
-    },
-    set(val) {
-      this[realMapSymbol] = val;
-    },
-    configurable: true,
-    enumerable: true,
-  });
-}
 
 export function Arena3D({
   gameState,
@@ -178,6 +189,11 @@ export function Arena3D({
   branch = 'REVAMPED',
   shooter,
   target,
+  activeItemType = null,
+  activeItemUser = null,
+  enterTableFromExploration,
+  onEscapeComplete,
+  onEscapeFailed,
   onShaderCompileProgress,
   onShaderCompileComplete,
   onShaderCompileError,
@@ -185,9 +201,16 @@ export function Arena3D({
   const onCompileProgressRef = useRef(onShaderCompileProgress);
   const onCompileCompleteRef = useRef(onShaderCompileComplete);
   const onCompileErrorRef = useRef(onShaderCompileError);
+  const enterTableRef = useRef(enterTableFromExploration);
+  const onEscapeCompleteRef = useRef(onEscapeComplete);
+  const onEscapeFailedRef = useRef(onEscapeFailed);
+  const escapeFadeRef = useRef<HTMLDivElement>(null);
   onCompileProgressRef.current = onShaderCompileProgress;
   onCompileCompleteRef.current = onShaderCompileComplete;
   onCompileErrorRef.current = onShaderCompileError;
+  enterTableRef.current = enterTableFromExploration;
+  onEscapeCompleteRef.current = onEscapeComplete;
+  onEscapeFailedRef.current = onEscapeFailed;
   const [inputType, setInputType] = useState<InputType>('kbm');
   const [controllerLayout, setControllerLayout] = useState<ControllerLayout>('xbox');
   const [graphics, setGraphics] = useState({
@@ -196,7 +219,7 @@ export function Arena3D({
       shadowQuality: 'low',
       textureFiltering: 2,
       materialEnhancements: true,
-      bloomIntensity: 0.2,
+      bloomIntensity: 0.0,
       polygonCount: 'low'
   });
 
@@ -210,7 +233,7 @@ export function Arena3D({
         shadowQuality: initialSettings.shadowQuality || 'low',
         textureFiltering: initialSettings.textureFiltering || 2,
         materialEnhancements: initialSettings.materialEnhancements !== false,
-        bloomIntensity: initialSettings.bloomIntensity ?? 0.2,
+        bloomIntensity: initialSettings.bloomIntensity ?? 0.0,
         polygonCount: initialSettings.polygonCount || 'low'
     });
     const unsub = subscribeControllerSettings(s => {
@@ -222,7 +245,7 @@ export function Arena3D({
           shadowQuality: s.shadowQuality || 'low',
           textureFiltering: s.textureFiltering || 2,
           materialEnhancements: s.materialEnhancements !== false,
-          bloomIntensity: s.bloomIntensity ?? 0.2,
+          bloomIntensity: s.bloomIntensity ?? 0.0,
           polygonCount: s.polygonCount || 'low'
        });
     });
@@ -300,6 +323,39 @@ export function Arena3D({
   const isLookingAtShopRef = useRef(false);
   const [debugToggle, setDebugToggle] = useState(0); // Force re-render simple UI
   const [showKeyboardHud, setShowKeyboardHud] = useState(true);
+  const [explorePrompt, setExplorePrompt] = useState<{ label: string; actionHint: string; interactType: string } | null>(null);
+  const [escapeStageUi, setEscapeStageUi] = useState<'AUTO' | 'WAIT_STAND' | 'ON_FOOT' | 'IN_CAR_OFF' | 'ENGINE_RUNNING'>('AUTO');
+  const [escapeCombatHud, setEscapeCombatHud] = useState({
+    gunPicked: false,
+    casePicked: false,
+    ambushActive: false,
+    ammo: 6,
+    reserveAmmo: 12,
+    isReloading: false,
+    hp: 100,
+    hostilesAlive: 6,
+    hostilesTotal: 6,
+    isAds: false,
+    aimingHostile: false,
+    hitMarker: 'NONE' as 'NONE' | 'HIT' | 'KILL',
+    hurtFlash: false,
+    combatDead: false,
+  });
+  const [activeSubtitle, setActiveSubtitle] = useState<SubtitleCue | null>(null);
+  const subtitleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const subtitleQueueTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const touchMoveVecRef = useRef<{ x: number; y: number; active: boolean; knobX: number; knobY: number }>({
+    x: 0,
+    y: 0,
+    active: false,
+    knobX: 0,
+    knobY: 0,
+  });
+  const touchAdsActiveRef = useRef(false);
+  const [touchKnobUi, setTouchKnobUi] = useState<{ active: boolean; x: number; y: number }>({ active: false, x: 0, y: 0 });
+  const triggerExploreActionRef = useRef<(() => void) | null>(null);
+  const triggerEscapeFireRef = useRef<(() => void) | null>(null);
+  const triggerEscapeReloadRef = useRef<(() => void) | null>(null);
   const [webGpuError, setWebGpuError] = useState<string | null>(null);
   const [isRecheckingWebGpu, setIsRecheckingWebGpu] = useState(false);
   const [fallbackOverlay, setFallbackOverlay] = useState<{
@@ -362,6 +418,8 @@ export function Arena3D({
     graphics,
     shooter: shooter,
     target: target,
+    activeItemType,
+    activeItemUser,
   });
 
   useEffect(() => {
@@ -391,6 +449,8 @@ export function Arena3D({
       graphics,
       shooter,
       target,
+      activeItemType,
+      activeItemUser,
     };
   }, [
     gameState,
@@ -415,6 +475,8 @@ export function Arena3D({
     graphics,
     shooter,
     target,
+    activeItemType,
+    activeItemUser,
   ]);
 
   // Persist animation state across prop updates to prevent double-animations
@@ -510,6 +572,11 @@ export function Arena3D({
     hasThumpedPlayerFall: false,
     hasThumpedPlayerTable: false,
     hasThumpedDealerFall: false,
+    hasThumpedEscapeDeath: false,
+    wasEscapeCombatDeath: false,
+    escapeDeathPos: new THREE.Vector3(),
+    escapeDeathYaw: 0,
+    escapeDeathPitch: 0,
     dealerDeathStartTime: 0,
     previousRoundsSurvived: -1,
     wasPlayerDead: false,
@@ -545,9 +612,12 @@ export function Arena3D({
     actionFovOffset: 0,
     // Rigid-body lethal self-shot revolver drop physics state
     isPlayerDeathGunDropping: false,
+    isDealerDeathGunDropping: false,
     wasPlayerSelfLiveShot: false,
+    wasDealerSelfLiveShot: false,
     gunFallSettled: false,
     gunFallBounceCount: 0,
+    gunFallTableBounced: false,
     gunFallSettleFrames: 0,
     gunFallLastClatterMs: 0,
     gunFallStartTime: 0,
@@ -569,10 +639,11 @@ export function Arena3D({
     // --- MATERIALS (CONSOLIDATED AT TOP) ---
     const rustySteelMat = new THREE.MeshStandardMaterial({
       color: 0x3d302d,
-      roughness: 0.88,
-      metalness: 0.72,
-      bumpMap: proceduralTextures.gunMetalBumpMap,
-      bumpScale: 0.014,
+      roughness: 0.86,
+      metalness: 0.74,
+      roughnessMap: proceduralTextures.gunMetalRoughnessMap,
+      normalMap: proceduralTextures.gunMetalNormalMap,
+      normalScale: new THREE.Vector2(0.95, 0.95),
     });
     const brassMat = new THREE.MeshStandardMaterial({
       color: 0xb58900,
@@ -588,46 +659,47 @@ export function Arena3D({
       color: 0x0a0a0c,
       roughness: 0.94,
       metalness: 0.04,
-      bumpMap: proceduralTextures.cloakBumpMap,
-      bumpScale: 0.025,
+      normalMap: proceduralTextures.cloakNormalMap,
+      normalScale: new THREE.Vector2(1.0, 1.0),
       flatShading: true,
     });
     const maskLineMat = new THREE.MeshBasicMaterial({ color: 0xff0000 });
     const gunMetalMat = new THREE.MeshStandardMaterial({
       color: 0x262c2f,
-      roughness: 0.38,
+      roughness: 0.36,
       metalness: 0.88,
       roughnessMap: proceduralTextures.gunMetalRoughnessMap,
-      bumpMap: proceduralTextures.gunMetalBumpMap,
-      bumpScale: 0.012,
+      normalMap: proceduralTextures.gunMetalNormalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
     });
     const stockMat = new THREE.MeshStandardMaterial({
       color: 0x6b3a24,
-      roughness: 0.68,
+      roughness: 0.66,
       metalness: 0.05,
       map: proceduralTextures.woodGripMap,
-      bumpMap: proceduralTextures.woodGripBumpMap,
-      bumpScale: 0.016,
+      normalMap: proceduralTextures.woodGripNormalMap,
+      normalScale: new THREE.Vector2(0.95, 0.95),
     });
     const darkLinerMat = new THREE.MeshStandardMaterial({ color: 0x090909, roughness: 0.9 });
     const liveShellMat = new THREE.MeshStandardMaterial({ color: 0xd91e18, roughness: 0.28, metalness: 0.35 });
     const blankShellMat = new THREE.MeshStandardMaterial({ color: 0x1e8bc3, roughness: 0.28, metalness: 0.35 });
     const hollowShellMat = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.95 });
     const shelfMat = new THREE.MeshStandardMaterial({
-      color: 0x1e1614,
+      color: 0x261c19,
       roughness: 0.88,
-      metalness: 0.15,
-      bumpMap: proceduralTextures.tableBumpMap,
-      bumpScale: 0.014,
+      metalness: 0.14,
+      map: proceduralTextures.tableMap,
+      normalMap: proceduralTextures.tableNormalMap,
+      normalScale: new THREE.Vector2(0.8, 0.8),
     });
     const tableMat = new THREE.MeshStandardMaterial({
-      color: 0x8c7c72,
-      roughness: 0.84,
+      color: 0x948276,
+      roughness: 0.82,
       metalness: 0.10,
       map: proceduralTextures.tableMap,
       roughnessMap: proceduralTextures.tableRoughnessMap,
-      bumpMap: proceduralTextures.tableBumpMap,
-      bumpScale: 0.02,
+      normalMap: proceduralTextures.tableNormalMap,
+      normalScale: new THREE.Vector2(1.2, 1.2),
     });
     const selfPadMat = new THREE.MeshStandardMaterial({
       color: 0x1f1414,
@@ -1683,18 +1755,36 @@ export function Arena3D({
           break;
         }
       }
+      const sharedItemBaseMats = new Set<THREE.Material>([
+        rustySteelMat,
+        brassMat,
+        defibYMat,
+        darkSteelMat,
+        sharedFlameMat,
+        sharedInnerFlameMat,
+      ]);
+      const clonedInThisItem = new Map<THREE.Material, THREE.Material>();
+      const ensureItemOwnMaterial = (mat: THREE.Material): THREE.Material => {
+        if (!sharedItemBaseMats.has(mat)) return mat;
+        let cloned = clonedInThisItem.get(mat);
+        if (!cloned) {
+          cloned = mat.clone();
+          clonedInThisItem.set(mat, cloned);
+        }
+        return cloned;
+      };
       parent.traverse((child) => {
         if (child instanceof THREE.Mesh) {
           child.castShadow = true;
           child.receiveShadow = true;
           if (child.material) {
             if (Array.isArray(child.material)) {
-              child.material = child.material.map((m) => m.clone());
+              child.material = child.material.map(ensureItemOwnMaterial);
               child.userData.baseEmissive = child.material[0] && 'emissive' in child.material[0] && (child.material[0] as any).emissive
                 ? (child.material[0] as any).emissive.clone()
                 : new THREE.Color(0, 0, 0);
             } else {
-              child.material = child.material.clone();
+              child.material = ensureItemOwnMaterial(child.material);
               if ('emissive' in child.material && (child.material as any).emissive) {
                 child.userData.baseEmissive = (child.material as any).emissive.clone();
               } else {
@@ -1711,7 +1801,7 @@ export function Arena3D({
     const scene = new THREE.Scene();
     scene.fog = new THREE.FogExp2(0x110808, 0.035);
 
-    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 160);
     camera.position.set(0, 3.4, 5.5);
     camera.lookAt(0, 0.5, -1);
 
@@ -1826,22 +1916,257 @@ export function Arena3D({
       scene.add(leg);
     });
 
-    // Dark rustic gritty concrete floor
+    // --- TABLE STRUCTURAL GROUNDING & PERIPHERAL DRUG DEALER ARCHETYPE PROPS ---
+    const tgGeos: THREE.BufferGeometry[] = [];
+    const tgMats: THREE.Material[] = [];
+    const tgTexs: THREE.Texture[] = [];
+    const trackTgGeo = <T extends THREE.BufferGeometry>(g: T): T => { tgGeos.push(g); return g; };
+    const trackTgMat = <T extends THREE.Material>(m: T): T => { tgMats.push(m); return m; };
+
+    const tableGroundingGroup = new THREE.Group();
+    scene.add(tableGroundingGroup);
+
+    // Bolted steel angle-iron apron/trim around tabletop (top at y=0.55, center (0, 0.4, -0.6))
+    const trimMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0x1d2024, roughness: 0.52, metalness: 0.78 }));
+    const boltMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0x626770, roughness: 0.35, metalness: 0.9 }));
+    const trimFrontBackGeo = trackTgGeo(new THREE.BoxGeometry(6.58, 0.14, 0.05));
+    const trimSideGeo = trackTgGeo(new THREE.BoxGeometry(0.05, 0.14, 4.48));
+    [1.62, -2.82].forEach((tz) => {
+      const bar = new THREE.Mesh(trimFrontBackGeo, trimMat);
+      bar.position.set(0, 0.35, tz);
+      tableGroundingGroup.add(bar);
+    });
+    [-3.27, 3.27].forEach((tx) => {
+      const bar = new THREE.Mesh(trimSideGeo, trimMat);
+      bar.position.set(tx, 0.35, -0.6);
+      tableGroundingGroup.add(bar);
+    });
+    // Under-table steel H-frame crossbars & concrete floor anchor plates
+    const crossLongGeo = trackTgGeo(new THREE.BoxGeometry(6.0, 0.09, 0.09));
+    [1.4, -2.4].forEach((cz) => {
+      const brace = new THREE.Mesh(crossLongGeo, rustySteelMat);
+      brace.position.set(0, -0.62, cz);
+      tableGroundingGroup.add(brace);
+    });
+    const crossSideGeo = trackTgGeo(new THREE.BoxGeometry(0.09, 0.09, 3.8));
+    [-3.0, 3.0].forEach((cx) => {
+      const brace = new THREE.Mesh(crossSideGeo, rustySteelMat);
+      brace.position.set(cx, -0.62, -0.5);
+      tableGroundingGroup.add(brace);
+    });
+    const footPlateGeo = trackTgGeo(new THREE.BoxGeometry(0.32, 0.03, 0.32));
+    const anchorBoltGeo = trackTgGeo(new THREE.CylinderGeometry(0.018, 0.018, 0.04, 6));
+    legPositions.forEach(([lx, , lz]) => {
+      const plate = new THREE.Mesh(footPlateGeo, trimMat);
+      plate.position.set(lx, -0.885, lz);
+      tableGroundingGroup.add(plate);
+      [[-0.1, -0.1], [0.1, -0.1], [-0.1, 0.1], [0.1, 0.1]].forEach(([bx, bz]) => {
+        const b = new THREE.Mesh(anchorBoltGeo, boltMat);
+        b.position.set(lx + bx, -0.865, lz + bz);
+        tableGroundingGroup.add(b);
+      });
+    });
+
+    // Shared prop materials for tabletop peripheral dealer clutter (y = 0.55)
+    const tblBlackPlasticMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0x131418, roughness: 0.48, metalness: 0.18 }));
+    const tblChromeMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0xb6bcc4, roughness: 0.25, metalness: 0.9 }));
+    const tblKiloPlasticMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0xd8d4ca, roughness: 0.42, metalness: 0.04 }));
+    const tblTapeMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0x9b7444, roughness: 0.54, metalness: 0.04 }));
+    const tblPowderMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0xebe9e4, roughness: 0.96, metalness: 0.0 }));
+    const tblCashMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0x2f4d2d, roughness: 0.84 }));
+    const tblCashBandMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0xd8c792, roughness: 0.68 }));
+    const tblLeatherMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0x1c1210, roughness: 0.82 }));
+    const tblGlassMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.14, metalness: 0.12, transparent: true, opacity: 0.45 }));
+    const tblWhiskeyMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0x8f3f0c, roughness: 0.18, transparent: true, opacity: 0.85 }));
+
+    // 1) Precision Digital Gram Scale (far left margin: x = -2.42, z = -0.22)
+    const scaleLcdCanvas = document.createElement('canvas');
+    scaleLcdCanvas.width = 128;
+    scaleLcdCanvas.height = 64;
+    const sCtx = scaleLcdCanvas.getContext('2d');
+    if (sCtx) {
+      sCtx.fillStyle = '#0c2316';
+      sCtx.fillRect(0, 0, 128, 64);
+      sCtx.font = 'bold 28px monospace';
+      sCtx.fillStyle = '#4ade80';
+      sCtx.textAlign = 'right';
+      sCtx.fillText('88.4g', 118, 42);
+    }
+    const scaleLcdTex = new THREE.CanvasTexture(scaleLcdCanvas);
+    scaleLcdTex.colorSpace = THREE.SRGBColorSpace;
+    tgTexs.push(scaleLcdTex);
+    const scaleGroup = new THREE.Group();
+    scaleGroup.position.set(-2.42, 0.55, -0.22);
+    scaleGroup.rotation.y = 0.34;
+    tableGroundingGroup.add(scaleGroup);
+    const scaleBody = new THREE.Mesh(trackTgGeo(new THREE.BoxGeometry(0.42, 0.055, 0.56)), tblBlackPlasticMat);
+    scaleBody.position.y = 0.0275;
+    scaleGroup.add(scaleBody);
+    const scalePan = new THREE.Mesh(trackTgGeo(new THREE.BoxGeometry(0.35, 0.015, 0.32)), tblChromeMat);
+    scalePan.position.set(0, 0.06, -0.08);
+    scaleGroup.add(scalePan);
+    const scaleLcd = new THREE.Mesh(
+      trackTgGeo(new THREE.PlaneGeometry(0.19, 0.08)),
+      trackTgMat(new THREE.MeshBasicMaterial({ map: scaleLcdTex }))
+    );
+    scaleLcd.rotation.x = -Math.PI / 2;
+    scaleLcd.position.set(0, 0.056, 0.17);
+    scaleGroup.add(scaleLcd);
+    // Small plastic baggie of white powder resting on weighing tray
+    const baggie = new THREE.Mesh(trackTgGeo(new THREE.BoxGeometry(0.18, 0.045, 0.20)), tblKiloPlasticMat);
+    baggie.position.set(0.01, 0.09, -0.08);
+    baggie.rotation.y = -0.2;
+    scaleGroup.add(baggie);
+
+    // 2) Stacked Taped Kilo Bricks (far back-left margin: x = -2.55, z = -1.28)
+    const tblBrickGeo = trackTgGeo(new THREE.BoxGeometry(0.38, 0.13, 0.24));
+    const tblTapeBandGeo = trackTgGeo(new THREE.BoxGeometry(0.08, 0.136, 0.246));
+    [
+      [-2.58, 0.615, -1.28, 0.24],
+      [-2.48, 0.615, -0.96, -0.14],
+      [-2.54, 0.745, -1.12, 0.52],
+    ].forEach(([bx, by, bz, rotY]) => {
+      const b = new THREE.Group();
+      b.position.set(bx, by, bz);
+      b.rotation.y = rotY;
+      b.add(new THREE.Mesh(tblBrickGeo, tblKiloPlasticMat));
+      const t1 = new THREE.Mesh(tblTapeBandGeo, tblTapeMat);
+      t1.position.x = -0.09;
+      b.add(t1);
+      const t2 = new THREE.Mesh(tblTapeBandGeo, tblTapeMat);
+      t2.position.x = 0.09;
+      b.add(t2);
+      tableGroundingGroup.add(b);
+    });
+
+    // 3) Black Slate Prep Tray with Razor Card, Rolled Bill & Powder Lines (front-left margin: x = -2.38, z = 0.58)
+    const trayGroup = new THREE.Group();
+    trayGroup.position.set(-2.38, 0.55, 0.58);
+    trayGroup.rotation.y = -0.28;
+    tableGroundingGroup.add(trayGroup);
+    const slateTray = new THREE.Mesh(
+      trackTgGeo(new THREE.BoxGeometry(0.46, 0.018, 0.34)),
+      trackTgMat(new THREE.MeshStandardMaterial({ color: 0x0b0c10, roughness: 0.18, metalness: 0.45 }))
+    );
+    slateTray.position.y = 0.009;
+    trayGroup.add(slateTray);
+    const lineGeo = trackTgGeo(new THREE.BoxGeometry(0.14, 0.008, 0.014));
+    [-0.04, 0.02].forEach((lz) => {
+      const line = new THREE.Mesh(lineGeo, tblPowderMat);
+      line.position.set(-0.05, 0.02, lz);
+      line.rotation.y = 0.08;
+      trayGroup.add(line);
+    });
+    const scraperCard = new THREE.Mesh(trackTgGeo(new THREE.BoxGeometry(0.12, 0.004, 0.075)), tblChromeMat);
+    scraperCard.position.set(0.11, 0.02, 0.05);
+    scraperCard.rotation.y = 0.55;
+    trayGroup.add(scraperCard);
+    const rolledBill = new THREE.Mesh(trackTgGeo(new THREE.CylinderGeometry(0.012, 0.012, 0.13, 8)), tblCashMat);
+    rolledBill.rotation.z = Math.PI / 2;
+    rolledBill.rotation.y = -0.4;
+    rolledBill.position.set(0.08, 0.028, -0.09);
+    trayGroup.add(rolledBill);
+
+    // 4) Overflowing Heavy Metal Ashtray (right margin: x = 2.24, z = 0.42)
+    const ashGroup = new THREE.Group();
+    ashGroup.position.set(2.24, 0.55, 0.42);
+    tableGroundingGroup.add(ashGroup);
+    const ashRim = new THREE.Mesh(trackTgGeo(new THREE.CylinderGeometry(0.16, 0.18, 0.06, 16)), trimMat);
+    ashRim.position.y = 0.03;
+    ashGroup.add(ashRim);
+    const ashBed = new THREE.Mesh(
+      trackTgGeo(new THREE.CylinderGeometry(0.13, 0.13, 0.02, 14)),
+      trackTgMat(new THREE.MeshStandardMaterial({ color: 0x262626, roughness: 1.0 }))
+    );
+    ashBed.position.y = 0.055;
+    ashGroup.add(ashBed);
+    const buttGeo = trackTgGeo(new THREE.CylinderGeometry(0.011, 0.011, 0.08, 6));
+    const buttMat = trackTgMat(new THREE.MeshStandardMaterial({ color: 0xd9cbb8, roughness: 0.9 }));
+    [
+      [-0.04, 0.07, 0.02, 0.3],
+      [0.05, 0.07, -0.03, -0.8],
+      [0.01, 0.072, 0.05, 1.4],
+    ].forEach(([bx, by, bz, ry]) => {
+      const butt = new THREE.Mesh(buttGeo, buttMat);
+      butt.rotation.z = Math.PI / 2 - 0.15;
+      butt.rotation.y = ry;
+      butt.position.set(bx, by, bz);
+      ashGroup.add(butt);
+    });
+
+    // 5) Rubber-Banded Cash Wads & Scattered Loose Bills (right margin: x = 2.68, z = -0.18)
+    const tblBillGeo = trackTgGeo(new THREE.BoxGeometry(0.24, 0.055, 0.12));
+    const tblBandGeo = trackTgGeo(new THREE.BoxGeometry(0.055, 0.058, 0.124));
+    [
+      [2.68, 0.578, -0.20, 0.18],
+      [2.72, 0.578, -0.02, -0.25],
+      [2.66, 0.633, -0.10, 0.42],
+    ].forEach(([cx, cy, cz, ry]) => {
+      const wad = new THREE.Group();
+      wad.position.set(cx, cy, cz);
+      wad.rotation.y = ry;
+      wad.add(new THREE.Mesh(tblBillGeo, tblCashMat));
+      wad.add(new THREE.Mesh(tblBandGeo, tblCashBandMat));
+      tableGroundingGroup.add(wad);
+    });
+
+    // 6) Dark Leather Debt Ledger, Pen & Glowing Burner Keypad Phone (right-front margin: x = 2.58, z = 0.85)
+    const ledgerGroup = new THREE.Group();
+    ledgerGroup.position.set(2.58, 0.55, 0.85);
+    ledgerGroup.rotation.y = -0.22;
+    tableGroundingGroup.add(ledgerGroup);
+    const ledgerCover = new THREE.Mesh(trackTgGeo(new THREE.BoxGeometry(0.36, 0.032, 0.46)), tblLeatherMat);
+    ledgerCover.position.y = 0.016;
+    ledgerGroup.add(ledgerCover);
+    const ledgerPen = new THREE.Mesh(trackTgGeo(new THREE.CylinderGeometry(0.009, 0.009, 0.24, 6)), tblChromeMat);
+    ledgerPen.rotation.z = Math.PI / 2;
+    ledgerPen.rotation.y = 0.35;
+    ledgerPen.position.set(0.03, 0.04, 0.02);
+    ledgerGroup.add(ledgerPen);
+    // Burner keypad phone beside ledger
+    const burnerPhone = new THREE.Mesh(trackTgGeo(new THREE.BoxGeometry(0.11, 0.024, 0.22)), tblBlackPlasticMat);
+    burnerPhone.position.set(-0.28, 0.012, -0.06);
+    burnerPhone.rotation.y = 0.48;
+    ledgerGroup.add(burnerPhone);
+    const burnerScreen = new THREE.Mesh(
+      trackTgGeo(new THREE.PlaneGeometry(0.075, 0.065)),
+      trackTgMat(new THREE.MeshBasicMaterial({ color: 0x38bdf8 }))
+    );
+    burnerScreen.rotation.x = -Math.PI / 2;
+    burnerScreen.rotation.z = -0.48;
+    burnerScreen.position.set(-0.30, 0.025, -0.09);
+    ledgerGroup.add(burnerScreen);
+
+    // 7) Half-Empty Amber Rocks Glass (front-right margin: x = 2.14, z = 1.05)
+    const glassGroup = new THREE.Group();
+    glassGroup.position.set(2.14, 0.55, 1.05);
+    tableGroundingGroup.add(glassGroup);
+    const rocksGlass = new THREE.Mesh(trackTgGeo(new THREE.CylinderGeometry(0.072, 0.062, 0.14, 12)), tblGlassMat);
+    rocksGlass.position.y = 0.07;
+    glassGroup.add(rocksGlass);
+    const glassDrink = new THREE.Mesh(trackTgGeo(new THREE.CylinderGeometry(0.062, 0.055, 0.055, 12)), tblWhiskeyMat);
+    glassDrink.position.y = 0.038;
+    glassGroup.add(glassDrink);
+
+    // Dark rustic gritty concrete floor with true normal-mapped cracks & damp patches
     const floorGeo = new THREE.PlaneGeometry(35, 35);
     const floorMat = new THREE.MeshStandardMaterial({
-      color: 0x555558,
-      roughness: 0.92,
-      metalness: 0.06,
+      color: 0x5c5c62,
+      roughness: 0.88,
+      metalness: 0.08,
       map: proceduralTextures.floorMap,
       roughnessMap: proceduralTextures.floorRoughnessMap,
-      bumpMap: proceduralTextures.floorBumpMap,
-      bumpScale: 0.025,
+      normalMap: proceduralTextures.floorNormalMap,
+      normalScale: new THREE.Vector2(1.2, 1.2),
     });
     const floor = new THREE.Mesh(floorGeo, floorMat);
     floor.rotation.x = -Math.PI / 2;
     floor.position.y = -0.9;
     floor.receiveShadow = true;
     scene.add(floor);
+
+    // --- UNDERGROUND PARTY CLUB, SERVICE CORRIDOR & HIDDEN BACK ROOM ENCLOSURE ---
+    const clubEnv = createClubEnvironment(scene, proceduralTextures);
 
     // --- THE INTEGRATED 3D SHOP ---
     const shopGroup = new THREE.Group();
@@ -2265,6 +2590,13 @@ export function Arena3D({
     scene.add(gunGroup);
     animRef.current.gunBarrelFrontGroup = gunBarrelFrontGroup;
 
+    const revolverPickupGeo = new THREE.BoxGeometry(1.15, 0.78, 1.48);
+    const revolverPickupMat = new THREE.MeshBasicMaterial({ visible: false });
+    const revolverPickupHitMesh = new THREE.Mesh(revolverPickupGeo, revolverPickupMat);
+    revolverPickupHitMesh.position.set(0, 0.06, 0.14);
+    revolverPickupHitMesh.userData = { interactType: 'REVOLVER' };
+    gunGroup.add(revolverPickupHitMesh);
+
     // Shared real-time planar reflector disc attached only during active MIRROR inspection
     let mirrorReflectorNode: any = null;
     let mirrorReflectorGeo: THREE.BufferGeometry | null = null;
@@ -2503,11 +2835,14 @@ export function Arena3D({
       roughness: 0.1,
     });
     const tvPGlowMesh = new THREE.Mesh(tvHealthTubeGeo, tvPGlowMat);
-    tvPGlowMesh.castShadow = true;
+    tvPGlowMesh.castShadow = false;
     tvPHealthGroup.add(tvPGlowMesh);
 
-    // PointLight casting a live diagnostic floor glow
+    // PointLight casting a live diagnostic floor glow (noShadow prevents 6-face cubemap shadow pass per frame!)
     const tvGlowLight = new THREE.PointLight(0xff0000, 5.0, 12);
+    tvGlowLight.name = 'tvGlowLight';
+    tvGlowLight.userData = { noShadow: true };
+    tvGlowLight.castShadow = false;
     tvGlowLight.position.set(0, -0.2, 1.3);
     tvGroup.add(tvGlowLight);
 
@@ -2637,6 +2972,55 @@ export function Arena3D({
       metalness: 0.95, 
       roughness: 0.15 
     });
+    const sharedGlassShardMat = new THREE.MeshStandardMaterial({
+      color: 0x4a2a10,
+      roughness: 0.1,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.8
+    });
+
+    // Pre-allocated, pre-warmed smoke material pools (eliminates runtime Material.clone() & dispose stalls on WebGPU)
+    const SMOKE_POOL_SIZE = 28;
+    const lowSmokeMatPool: THREE.MeshBasicMaterial[] = [];
+    const highSmokeMatPool: THREE.MeshStandardMaterial[] = [];
+    const lowSmokeFree: THREE.MeshBasicMaterial[] = [];
+    const highSmokeFree: THREE.MeshStandardMaterial[] = [];
+    for (let sp = 0; sp < SMOKE_POOL_SIZE; sp++) {
+      const lm = sharedSmokeMat.clone();
+      lm.userData = { smokePoolTier: 'low' };
+      lowSmokeMatPool.push(lm);
+      lowSmokeFree.push(lm);
+      const hm = sharedHighSmokeMat.clone();
+      hm.userData = { smokePoolTier: 'high' };
+      highSmokeMatPool.push(hm);
+      highSmokeFree.push(hm);
+    }
+    const acquireSmokeMat = (isHigh: boolean): THREE.MeshBasicMaterial | THREE.MeshStandardMaterial => {
+      if (isHigh) {
+        return highSmokeFree.pop() || sharedHighSmokeMat;
+      }
+      return lowSmokeFree.pop() || sharedSmokeMat;
+    };
+    const releaseSmokeMat = (mat: THREE.Material | THREE.Material[] | null | undefined) => {
+      if (!mat || Array.isArray(mat)) return;
+      const tier = mat.userData?.smokePoolTier;
+      if (tier === 'low') {
+        const bm = mat as THREE.MeshBasicMaterial;
+        bm.color.setHex(0xb8bec6);
+        bm.opacity = 0;
+        if (!lowSmokeFree.includes(bm)) lowSmokeFree.push(bm);
+      } else if (tier === 'high') {
+        const sm = mat as THREE.MeshStandardMaterial;
+        sm.color.setHex(0xc8d0d8);
+        sm.opacity = 0;
+        if (!highSmokeFree.includes(sm)) highSmokeFree.push(sm);
+      }
+    };
+
+    const sharedTextures = new Set<THREE.Texture>(
+      Object.values(proceduralTextures).filter((v): v is THREE.Texture => v instanceof THREE.Texture)
+    );
 
     const sharedMaterials = new Set<THREE.Material>([
       rustySteelMat, brassMat, darkMetalStyle, cloakMat, maskLineMat,
@@ -2645,6 +3029,7 @@ export function Arena3D({
       scalMat, defibYMat, darkSteelMat, leftEyeMat, rightEyeMat,
       bulbGlowMat, floorMat, boothWallMat, blackCavityMat, redGlowMat,
       polishedSteelMat, brassAccentMat, rawCutSteelMat,
+      sharedFlameMat, sharedInnerFlameMat,
       ...revolverRig.ownedMaterials,
       ...dealerWounds.ownedMaterials,
       ...wristWound.ownedMaterials,
@@ -2652,8 +3037,10 @@ export function Arena3D({
       sharedBloodMat, sharedDarkBloodMat, sharedBrightBloodMat, sharedAirborneBloodMat,
       sharedGoreChunkMat, sharedGoreClotMat,
       sharedSparkMat, sharedSmokeMat, sharedHighSmokeMat, sharedLiquidMat, sharedDebrisMat, sharedSplatMat,
-      sharedBrassShellMat, sharedBlankShellMat, sharedBulletMat,
-      shopHitBoxMat,
+      sharedBrassShellMat, sharedBlankShellMat, sharedBulletMat, sharedGlassShardMat,
+      ...lowSmokeMatPool,
+      ...highSmokeMatPool,
+      shopHitBoxMat, revolverPickupMat,
       ...(mirrorReflectorMat ? [mirrorReflectorMat] : [])
     ]);
 
@@ -2661,6 +3048,7 @@ export function Arena3D({
       tableLegsGeo, wireGeo, bulbGeo, bulbGlowGeo, tableTopGeo, floorGeo,
       boothWallGeo, shelfGeo, tagGeo, shopHitBoxGeo, cloakGeo, hoodGeo, faceCavityGeo,
       eyeGeo, standGeo, drumGeo, rodGeo, cartridgeShellGeo, pointerConeGeo,
+      sharedFlameGeo, sharedInnerFlameGeo,
       ...revolverRig.ownedGeometries,
       ...dealerWounds.ownedGeometries,
       ...wristWound.ownedGeometries,
@@ -2668,10 +3056,16 @@ export function Arena3D({
       goreGeos.goreShardGeo, goreGeos.goreRibbonGeo, goreGeos.bloodDropGeo, goreGeos.irregularSplatGeo, goreGeos.lensStreakGeo,
       unitBoxGeo, unitCircleGeo, unitSmokeSphereGeo, unitSmokeQuadGeo,
       unitShellCylinderGeo, unitBulletGeo, unitPixelSplatGeo, unitQuadSplatGeo, unitHexSplatGeo, unitOctagonSplatGeo,
+      revolverPickupGeo,
       ...(mirrorReflectorGeo ? [mirrorReflectorGeo] : [])
     ]);
 
     const disposeNode = (obj: THREE.Object3D) => {
+      const disposeUniqueTex = (tex: unknown) => {
+        if (tex instanceof THREE.Texture && !sharedTextures.has(tex)) {
+          tex.dispose();
+        }
+      };
       obj.traverse((child) => {
         if (child instanceof THREE.Mesh) {
           if (child.geometry && !sharedGeometries.has(child.geometry)) {
@@ -2680,16 +3074,16 @@ export function Arena3D({
           if (child.material) {
             const disposeMaterial = (mat: THREE.Material) => {
               if (!sharedMaterials.has(mat)) {
-                if ((mat as any).map) (mat as any).map.dispose();
-                if ((mat as any).lightMap) (mat as any).lightMap.dispose();
-                if ((mat as any).aoMap) (mat as any).aoMap.dispose();
-                if ((mat as any).emissiveMap) (mat as any).emissiveMap.dispose();
-                if ((mat as any).bumpMap) (mat as any).bumpMap.dispose();
-                if ((mat as any).normalMap) (mat as any).normalMap.dispose();
-                if ((mat as any).displacementMap) (mat as any).displacementMap.dispose();
-                if ((mat as any).roughnessMap) (mat as any).roughnessMap.dispose();
-                if ((mat as any).metalnessMap) (mat as any).metalnessMap.dispose();
-                if ((mat as any).alphaMap) (mat as any).alphaMap.dispose();
+                disposeUniqueTex((mat as any).map);
+                disposeUniqueTex((mat as any).lightMap);
+                disposeUniqueTex((mat as any).aoMap);
+                disposeUniqueTex((mat as any).emissiveMap);
+                disposeUniqueTex((mat as any).bumpMap);
+                disposeUniqueTex((mat as any).normalMap);
+                disposeUniqueTex((mat as any).displacementMap);
+                disposeUniqueTex((mat as any).roughnessMap);
+                disposeUniqueTex((mat as any).metalnessMap);
+                disposeUniqueTex((mat as any).alphaMap);
                 mat.dispose();
               }
             };
@@ -3191,6 +3585,11 @@ export function Arena3D({
       if (type === 'BLOOD') {
         if (!isBloodEnabled) return;
         particleColor = 0x2a0000;
+        if (pQuality === 'low' && count > 18) {
+          count = Math.max(12, Math.min(44, Math.round(count * 0.52)));
+        } else if (pQuality === 'medium' && count > 40) {
+          count = Math.max(24, Math.min(90, Math.round(count * 0.78)));
+        }
         if (count <= 0) count = 1;
       } else if (type === 'SMOKE') {
         count = Math.max(1, Math.min(18, Math.round(count * Math.min(1.25, pMult))));
@@ -3200,6 +3599,24 @@ export function Arena3D({
       }
 
       if (count <= 0) return;
+
+      // Enforce clean CPU particle budget so intense firefights never drop frames on low-end CPUs
+      const maxActiveParticles = pQuality === 'low' ? 110 : pQuality === 'medium' ? 190 : 340;
+      if (activeParticles.length + count > maxActiveParticles) {
+        const overflow = Math.min(activeParticles.length, (activeParticles.length + count) - maxActiveParticles);
+        for (let r = 0; r < overflow; r++) {
+          const oldP = activeParticles[0];
+          if (!oldP) break;
+          activeParticles.shift();
+          if (oldP.mesh.parent) oldP.mesh.parent.remove(oldP.mesh);
+          if (oldP.mesh.userData?.isPooled) {
+            oldP.mesh.visible = false;
+            airborneBloodPool.push(oldP.mesh);
+          } else if (oldP.type === 'SMOKE') {
+            releaseSmokeMat(oldP.mesh.material);
+          }
+        }
+      }
 
       // WebGPU Compute Shader Particle Bursts
       if (type === 'BLOOD' && computeBloodSystem && ctrlSettings.gpuComputePhysics !== false) {
@@ -3247,8 +3664,10 @@ export function Arena3D({
       }
 
       // 1. Psychological horror camera lens low-poly crimson droplet splash on heavy hits
-      if (type === 'BLOOD' && count >= 125) {
-        const splatCount = 16 + Math.floor(Math.random() * 12);
+      if (type === 'BLOOD' && count >= (pQuality === 'low' ? 38 : 125)) {
+        const splatCount = pQuality === 'low'
+          ? 6 + Math.floor(Math.random() * 4)
+          : 16 + Math.floor(Math.random() * 12);
         for (let s = 0; s < splatCount; s++) {
           const pxSize = 0.005 + Math.random() * 0.011;
           const splatMesh = new THREE.Mesh(goreGeos.lensStreakGeo, sharedSplatMat);
@@ -3364,16 +3783,17 @@ export function Arena3D({
               ? 0.065 + Math.random() * 0.065
               : 0.048 + Math.random() * 0.045;
 
-            const baseMat = isHighSettings ? sharedHighSmokeMat : sharedSmokeMat;
-            const smokeMat = baseMat.clone();
-            if (particleColor && particleColor !== 0xffcc00 && particleColor !== 0xaaaaaa) {
-              smokeMat.color.setHex(particleColor);
+            const smokeMat = acquireSmokeMat(isHighSettings);
+            const isPooledSmokeMat = Boolean(smokeMat.userData?.smokePoolTier);
+            if (isPooledSmokeMat) {
+              if (particleColor && particleColor !== 0xffcc00 && particleColor !== 0xaaaaaa) {
+                smokeMat.color.setHex(particleColor);
+              } else {
+                smokeMat.color.setHex(isHighSettings ? 0xc8d0d8 : 0xb8bec6);
+              }
+              smokeMat.opacity = 0; // Starts transparent, fades in smoothly
             }
-
             const baseOpacity = isHighSettings ? 0.22 : 0.26;
-            smokeMat.opacity = 0; // Starts transparent, fades in smoothly
-            smokeMat.transparent = true;
-            smokeMat.depthWrite = false;
 
             mesh = new THREE.Mesh(unitSmokeQuadGeo, smokeMat);
             mesh.renderOrder = 10; // Render above blood splatters on table
@@ -3451,9 +3871,11 @@ export function Arena3D({
             (Math.random() - 0.5) * 0.45
           );
         } else if (type === 'BULLET') {
-          // High velocity forward trajectory along gun barrel direction
-          const forwardVec = new THREE.Vector3(0, 0, 1).applyQuaternion(gunGroup.quaternion).normalize();
-          velocity = forwardVec.multiplyScalar(0.85 + Math.random() * 0.1);
+          // High velocity forward trajectory along custom aim/enemy direction or barrel direction
+          const forwardVec = customDirection
+            ? customDirection.clone().normalize()
+            : new THREE.Vector3(0, 0, 1).applyQuaternion(gunGroup.quaternion).normalize();
+          velocity = forwardVec.clone().multiplyScalar(customDirection ? 1.42 : 0.85 + Math.random() * 0.1);
           mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), forwardVec);
         } else if (type === 'BLOOD' && customDirection) {
           const bloodDir = customDirection.clone().normalize();
@@ -3583,6 +4005,14 @@ export function Arena3D({
       swapMeshGeometry(guardMesh, nextGuard);
     };
 
+    let lastAppliedResizeW = -1;
+    let lastAppliedResizeH = -1;
+    let lastAppliedResizeDpr = -1;
+    let lastAppliedGraphicsKey = '';
+
+    const computeGraphicsSettingsKey = (g: ReturnType<typeof getControllerSettings>) =>
+      `${g.graphicsPreset}_${g.antiAliasing}_${g.postProcessing}_${g.shadowQuality}_${g.reflectionQuality}_${g.textureFiltering}_${g.materialEnhancements}_${g.materialQuality}_${g.bloomIntensity}_${g.gtaoEnabled}_${g.gtaoQuality}_${g.ssrEnabled}_${g.ssrQuality}_${g.volumetricSmokeEnabled}_${g.volumetricSmokeQuality}_${g.gpuComputePhysics}_${g.computePhysicsQuality}_${g.motionBlurEnabled}_${g.motionBlurQuality}_${g.motionBlurIntensity}_${g.particleQuality}_${g.polygonCount}_${g.webGpuUpscalingPreset}_${g.webGpuSharpening}`;
+
     // Grid Scaling layout handlers
     handleResize = () => {
       if (!renderer) return;
@@ -3590,13 +4020,35 @@ export function Arena3D({
       const h = container.clientHeight;
       if (!w || !h) return;
 
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
+      const graphics = getControllerSettings();
+      const shadowQ = graphics.shadowQuality || 'medium';
+      const isLowPresetMode =
+        graphics.graphicsPreset === 'Low' ||
+        (shadowQ === 'low' && (graphics.postProcessing || 'low') === 'low');
+      const targetMaxDpr = isLowPresetMode
+        ? 1.0
+        : (graphics.graphicsPreset === 'Medium' || shadowQ === 'medium')
+          ? 1.5
+          : 2.0;
+      const targetPixelRatio = Math.min(window.devicePixelRatio || 1, targetMaxDpr);
+      const nextGraphicsKey = computeGraphicsSettingsKey(graphics);
+      const dimensionsChanged =
+        w !== lastAppliedResizeW ||
+        h !== lastAppliedResizeH ||
+        Math.abs(targetPixelRatio - lastAppliedResizeDpr) > 0.01;
+      const graphicsChanged = nextGraphicsKey !== lastAppliedGraphicsKey;
+      if (!dimensionsChanged && !graphicsChanged) return;
+
+      lastAppliedGraphicsKey = nextGraphicsKey;
+
+      if (dimensionsChanged) {
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+      }
 
       const isMobileDevice = false;
       isDesktopHQ = true;
 
-      const graphics = getControllerSettings();
       const upscalingPreset = graphics.webGpuUpscalingPreset || 'quality';
       const sharpening = graphics.webGpuSharpening !== undefined ? graphics.webGpuSharpening : 0.6;
 
@@ -3647,17 +4099,24 @@ export function Arena3D({
         }
       }
 
-      // Sync compute particle / volumetric smoke densities to preset quality
+      // Sync compute particle / volumetric smoke enabled state & densities to preset quality
       const computeQ = graphics.computePhysicsQuality || 'low';
+      const computeEnabled = graphics.gpuComputePhysics !== false;
+      const smokeEnabled = graphics.volumetricSmokeEnabled !== false;
+      computeBloodSystem?.setEnabled(computeEnabled);
       computeBloodSystem?.setQuality(computeQ);
+      computeSparksSystem?.setEnabled(computeEnabled);
       computeSparksSystem?.setQuality(computeQ);
+      volumetricSmokeSystem?.setEnabled(smokeEnabled);
       volumetricSmokeSystem?.setQuality(graphics.volumetricSmokeQuality || 'low');
 
       // Live rebuild adaptive low-poly segments when polygonCount setting updates
       rebuildAdaptiveGeometry(graphics.polygonCount || 'high');
 
-      // Proper 4-tier Shadow Quality Mapping
-      const shadowQ = graphics.shadowQuality || 'medium';
+      if (typeof renderer.getPixelRatio !== 'function' || Math.abs(renderer.getPixelRatio() - targetPixelRatio) > 0.01) {
+        renderer.setPixelRatio(targetPixelRatio);
+      }
+
       const targetShadowSize =
         shadowQ === 'ultra' ? 4096 :
         shadowQ === 'high' ? 2048 :
@@ -3671,22 +4130,31 @@ export function Arena3D({
         renderer.shadowMap.type = targetShadowType;
       }
 
-      const refQuality = graphics.reflectionQuality || 'low';
-      let envIntensity = 0.28;
-      switch (refQuality) {
-        case 'low': envIntensity = 0.28; break;
-        case 'medium': envIntensity = 0.62; break;
-        case 'high': envIntensity = 0.95; break;
-        case 'ultra': envIntensity = 1.35; break;
+      // Tighten key spotlight shadow frustum on Low so 512px shadows stay sharp on table, gun & Dealer
+      const desiredSpotFar = shadowQ === 'low' ? 12.5 : 16;
+      if (spotLight.shadow.camera.far !== desiredSpotFar) {
+        spotLight.shadow.camera.far = desiredSpotFar;
+        spotLight.shadow.camera.updateProjectionMatrix();
       }
+
+      const refQuality = graphics.reflectionQuality || 'low';
+      let envIntensity = 0.24;
+      switch (refQuality) {
+        case 'low': envIntensity = 0.24; break;
+        case 'medium': envIntensity = 0.28; break;
+        case 'high': envIntensity = 0.32; break;
+        case 'ultra': envIntensity = 0.38; break;
+      }
+      const effectiveEnvIntensity = graphics.materialEnhancements ? envIntensity : envIntensity * 0.55;
       const matQ = graphics.materialQuality || 'low';
       const bumpStrength = !graphics.materialEnhancements ? 0.0 :
         matQ === 'ultra' ? 0.032 :
         matQ === 'high' ? 0.022 :
-        matQ === 'medium' ? 0.012 : 0.004;
+        matQ === 'medium' ? 0.012 : 0.008;
 
-      if ('environmentIntensity' in scene) {
-        (scene as any).environmentIntensity = graphics.materialEnhancements ? envIntensity : envIntensity * 0.45;
+      const hasSceneEnvIntensity = 'environmentIntensity' in scene;
+      if (hasSceneEnvIntensity) {
+        (scene as any).environmentIntensity = effectiveEnvIntensity;
       }
 
       const maxAniso = renderer.capabilities?.getMaxAnisotropy ? renderer.capabilities.getMaxAnisotropy() : 1;
@@ -3695,45 +4163,51 @@ export function Arena3D({
       const shouldUpdateMaterials = nextMatConfigKey !== lastMaterialConfigKey;
       lastMaterialConfigKey = nextMatConfigKey;
 
-      scene.traverse((child) => {
-        if (child instanceof THREE.SpotLight || child instanceof THREE.PointLight || child instanceof THREE.DirectionalLight) {
-          if (child.userData?.noShadow || child.name?.includes('shelf') || child.name?.includes('shopAmbient') || child.name?.includes('fill') || child.name?.includes('flame') || child.name?.includes('zippo') || child.name?.includes('Rim') || child.name?.includes('muzzleFlash')) {
-            child.castShadow = false;
-          } else {
-            child.castShadow = !isMobileDevice;
-            if (child.castShadow && (child.shadow.mapSize.width !== targetShadowSize || child.shadow.mapSize.height !== targetShadowSize)) {
-              child.shadow.mapSize.set(targetShadowSize, targetShadowSize);
-              if (child.shadow.map) {
-                try { child.shadow.map.dispose(); } catch (e) {}
-                child.shadow.map = null;
+      if (graphicsChanged) {
+        scene.traverse((child) => {
+          if (child instanceof THREE.SpotLight || child instanceof THREE.PointLight || child instanceof THREE.DirectionalLight) {
+            // Only the single overhead hero table SpotLight casts shadows (prevents costly 6-face PointLight cubemap shadows!)
+            if (child !== spotLight || child.userData?.noShadow) {
+              child.castShadow = false;
+            } else {
+              child.castShadow = !isMobileDevice;
+              if (child.castShadow && (child.shadow.mapSize.width !== targetShadowSize || child.shadow.mapSize.height !== targetShadowSize)) {
+                child.shadow.mapSize.set(targetShadowSize, targetShadowSize);
+                if (child.shadow.map) {
+                  try { child.shadow.map.dispose(); } catch (e) {}
+                  child.shadow.map = null;
+                }
               }
             }
           }
-        }
 
-        if (shouldUpdateMaterials && child instanceof THREE.Mesh && child.material) {
-          const mats = Array.isArray(child.material) ? child.material : [child.material];
-          mats.forEach((m) => {
-            const mat = m as THREE.MeshStandardMaterial;
-            [mat.map, mat.bumpMap, mat.roughnessMap].forEach((tex) => {
-              if (tex) {
-                tex.anisotropy = targetAniso;
-                tex.needsUpdate = true;
+          if (shouldUpdateMaterials && child instanceof THREE.Mesh && child.material) {
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            mats.forEach((m) => {
+              const mat = m as THREE.MeshStandardMaterial;
+              [mat.map, mat.bumpMap, mat.roughnessMap].forEach((tex) => {
+                if (tex && tex.anisotropy !== targetAniso) {
+                  tex.anisotropy = targetAniso;
+                  tex.needsUpdate = true;
+                }
+              });
+              if (mat.bumpMap) {
+                mat.bumpScale = bumpStrength;
+              }
+              if (mat.roughness !== undefined) {
+                // Avoid squaring scene.environmentIntensity * mat.envMapIntensity on higher presets
+                mat.envMapIntensity = hasSceneEnvIntensity ? 1.0 : effectiveEnvIntensity;
               }
             });
-            if (mat.bumpMap) {
-              mat.bumpScale = bumpStrength;
-            }
-            if (mat.roughness !== undefined) {
-              mat.envMapIntensity = graphics.materialEnhancements ? envIntensity : envIntensity * 0.45;
-              mat.needsUpdate = true;
-            }
-          });
-        }
-      });
+          }
+        });
+      }
 
-      if (renderer) {
+      if (renderer && dimensionsChanged) {
         renderer.setSize(w, h, false);
+        lastAppliedResizeW = w;
+        lastAppliedResizeH = h;
+        lastAppliedResizeDpr = targetPixelRatio;
       }
     };
 
@@ -3744,11 +4218,35 @@ export function Arena3D({
     });
     resizeObserver.observe(container);
 
+    // Track lazy compute shader precompilation when a user starts on Low and later enables GPU compute/smoke
+    let computeBloodPrecompiled = false;
+    let computeSparksPrecompiled = false;
+    let volumetricSmokePrecompiled = false;
+
     // Subscribe to settings changes synchronously so cleanup can unsubscribe without leaks
     const unsubscribeSettings = subscribeControllerSettings((updatedSettings) => {
-      watchdog.updateSettings(updatedSettings);
-      if (handleResize) handleResize();
-      setDebugToggle(p => p + 1);
+      const nextGKey = computeGraphicsSettingsKey(updatedSettings);
+      if (nextGKey !== lastAppliedGraphicsKey) {
+        watchdog.updateSettings(updatedSettings);
+        if (handleResize) handleResize();
+        if (!activeIsWebGLSession && renderer) {
+          if (updatedSettings.gpuComputePhysics !== false) {
+            if (computeBloodSystem && !computeBloodPrecompiled) {
+              computeBloodPrecompiled = true;
+              void computeBloodSystem.precompile(renderer).catch(() => {});
+            }
+            if (computeSparksSystem && !computeSparksPrecompiled) {
+              computeSparksPrecompiled = true;
+              void computeSparksSystem.precompile(renderer).catch(() => {});
+            }
+          }
+          if (updatedSettings.volumetricSmokeEnabled !== false && volumetricSmokeSystem && !volumetricSmokePrecompiled) {
+            volumetricSmokePrecompiled = true;
+            void volumetricSmokeSystem.precompile(renderer).catch(() => {});
+          }
+        }
+        setDebugToggle(p => p + 1);
+      }
     });
 
     // --- INTERACTIONS HOVER & CLICKS LIST_DURS ---
@@ -3837,7 +4335,859 @@ export function Arena3D({
       }
     };
 
+    // --- FIRST-PERSON EXPLORATION STATE & HELPERS ---
+    const STANDING_EYE_Y = 2.60;
+    const fpPos = new THREE.Vector3(0, STANDING_EYE_Y, 41.0);
+    let fpYaw = 0;
+    let fpPitch = -0.02;
+    let fpVelX = 0;
+    let fpVelZ = 0;
+    let fpStrideDist = 0;
+    let fpStepAccum = 0.65;
+    let fpStepIsRight = false;
+    let doorOpenTarget = 0;
+    let doorOpenProgress = 0;
+    let isSittingAnim = false;
+    let sitAnimStart = 0;
+    const sitStartPos = new THREE.Vector3();
+    let sitStartYaw = 0;
+    let sitStartPitch = 0;
+    let sitTriggeredRound = false;
+    let isMouseDragLooking = false;
+    let lastDragX = 0;
+    let lastDragY = 0;
+    const pressedKeys = new Set<string>();
+    let triggeredCorridorLore = false;
+    let triggeredDoorLore = false;
+    let lastExplorePromptKey = '';
+    let lastExploreGamepadConfirm = false;
+
+    const clearSubtitles = () => {
+      if (subtitleTimerRef.current) {
+        clearTimeout(subtitleTimerRef.current);
+        subtitleTimerRef.current = null;
+      }
+      subtitleQueueTimersRef.current.forEach((t) => clearTimeout(t));
+      subtitleQueueTimersRef.current = [];
+      setActiveSubtitle(null);
+    };
+
+    const queueSubtitleSequence = (cues: SubtitleCue[]) => {
+      clearSubtitles();
+      if (!cues || cues.length === 0) return;
+      let elapsed = 0;
+      cues.forEach((cue, idx) => {
+        const dur = cue.durationMs ?? 4200;
+        const showTimer = setTimeout(() => {
+          setActiveSubtitle(cue);
+        }, elapsed);
+        subtitleQueueTimersRef.current.push(showTimer);
+        elapsed += dur + 250;
+        if (idx === cues.length - 1) {
+          subtitleTimerRef.current = setTimeout(() => {
+            setActiveSubtitle(null);
+          }, elapsed);
+        }
+      });
+    };
+
+    // --- POST-WIN TACTILE ESCAPE STATE ---
+    type EscapeStage =
+      | 'PUT_GUN_DOWN'
+      | 'WAIT_STAND'
+      | 'STANDING_UP'
+      | 'ON_FOOT'
+      | 'GRABBING_CASE'
+      | 'ENTERING_CAR'
+      | 'IN_CAR_OFF'
+      | 'CRANKING_ENGINE'
+      | 'ENGINE_RUNNING'
+      | 'DRIVING_OFF';
+    let escapeStage: EscapeStage = 'PUT_GUN_DOWN';
+    let escapeStageStartMs = 0;
+    const escapeGunStartPos = new THREE.Vector3();
+    const escapeGunStartQuat = new THREE.Quaternion();
+    const escapeCamStartPos = new THREE.Vector3();
+    const escapeLookStart = new THREE.Vector3();
+    const escapeActionStartPos = new THREE.Vector3();
+    let escapeActionStartYaw = 0;
+    let escapeActionStartPitch = 0;
+    let escapeCarSpeed = 0;
+    let escapeRpmFrac = 0;
+    let exitDoorOpenTarget = 0;
+    let exitDoorOpenProgress = 0;
+    let escIntroSub = false;
+    let escGunDown = false;
+    let escCaseLatched = false;
+    let escCasePicked = false;
+    let escGunPicked = false;
+    let escGunPlacedInCar = false;
+    let escAmbushTriggered = false;
+    const ESC_STARTING_RESERVE = 12;
+    let escAmmo = 6;
+    let escReserveAmmo = ESC_STARTING_RESERVE;
+    let escIsReloading = false;
+    let escReloadStartMs = 0;
+    let escReloadStage = 0;
+    let escReloadLoadedCount = 0;
+    let escReloadRoundsToAdd = 0;
+    let escReloadStartAmmo = 0;
+    let escEmptyWarnMs = 0;
+    let escStandUpFootPlanted = false;
+    let escLastShotMs = 0;
+    let escRecoilPitch = 0;
+    let escRecoilZ = 0;
+    let escIsAdsMouse = false;
+    let escAdsAlpha = 0;
+    let escPlayerHp = 100;
+    let escHurtFlash = 0;
+    let escCombatDead = false;
+    let escDeathHandled = false;
+    let escDeathStartMs = 0;
+    let escAllClearSubShown = false;
+    let escUnarmedWarnedMs = 0;
+    let escCrosshairHostileHover = false;
+    let escHitMarkerTimer = 0;
+    let escHitMarkerKill = false;
+    let escPreAmbushStepTimer = 0.9;
+    let lastCombatHudSig = '';
+    let lastEscapeGamepadWest = false;
+    let lastEscapeGamepadRt = false;
+    const escapeCombatChambers: Chamber[] = Array.from({ length: 6 }, () => ({ isLive: true, isSpent: false }));
+
+    const syncEscapeChambers = () => {
+      const activeLoaded = escIsReloading
+        ? escReloadStage === 0
+          ? escReloadStartAmmo
+          : Math.min(6, escReloadStartAmmo + escReloadLoadedCount)
+        : escAmmo;
+      const emptyCount = Math.max(0, 6 - activeLoaded);
+      for (let i = 0; i < 6; i++) {
+        escapeCombatChambers[i].isLive = true;
+        escapeCombatChambers[i].isSpent = i < emptyCount;
+      }
+      updateChambersState(escapeCombatChambers, null);
+    };
+
+    let escCarDoorOpen = false;
+    let escCasePlacedInCar = false;
+    let escCarDoorClose = false;
+    let escKeyAcc = false;
+    let escStarterStarted = false;
+    let escEngineRunning = false;
+    let escCompleteTriggered = false;
+
+    const resetEscapeTimeline = () => {
+      const gunStillDroppingFromDealer = ar.isDealerDeathGunDropping || ar.wasDealerSelfLiveShot;
+      escapeStage = gunStillDroppingFromDealer ? 'WAIT_STAND' : 'PUT_GUN_DOWN';
+      escapeStageStartMs = performance.now();
+      setEscapeStageUi(gunStillDroppingFromDealer ? 'WAIT_STAND' : 'AUTO');
+      if (gunStillDroppingFromDealer) {
+        fpPos.set(0, 3.32, 5.38);
+        fpYaw = 0;
+        fpPitch = -0.35;
+      }
+      escapeCarSpeed = 0;
+      escapeRpmFrac = 0;
+      exitDoorOpenTarget = 0;
+      exitDoorOpenProgress = 0;
+      escIntroSub = false;
+      escGunDown = false;
+      escCaseLatched = false;
+      escCasePicked = false;
+      escGunPicked = false;
+      escGunPlacedInCar = false;
+      escAmbushTriggered = false;
+      escAmmo = 6;
+      escReserveAmmo = ESC_STARTING_RESERVE;
+      escIsReloading = false;
+      escReloadStartMs = 0;
+      escReloadStage = 0;
+      escReloadLoadedCount = 0;
+      escReloadRoundsToAdd = 0;
+      escReloadStartAmmo = 0;
+      escEmptyWarnMs = 0;
+      escStandUpFootPlanted = false;
+      escLastShotMs = 0;
+      escRecoilPitch = 0;
+      escRecoilZ = 0;
+      escIsAdsMouse = false;
+      escAdsAlpha = 0;
+      escPlayerHp = 100;
+      escHurtFlash = 0;
+      escCombatDead = false;
+      escDeathHandled = false;
+      escDeathStartMs = 0;
+      ar.wasEscapeCombatDeath = false;
+      ar.hasThumpedEscapeDeath = false;
+      gunGroup.scale.setScalar(1.0);
+      clubEnv.suitcaseGroup.scale.setScalar(1.0);
+      escAllClearSubShown = false;
+      escUnarmedWarnedMs = 0;
+      escCrosshairHostileHover = false;
+      escHitMarkerTimer = 0;
+      escHitMarkerKill = false;
+      escPreAmbushStepTimer = 0.85;
+      lastCombatHudSig = '';
+      lastEscapeGamepadWest = false;
+      lastEscapeGamepadRt = false;
+      touchAdsActiveRef.current = false;
+      setEscapeCombatHud({
+        gunPicked: false,
+        casePicked: false,
+        ambushActive: false,
+        ammo: 6,
+        reserveAmmo: ESC_STARTING_RESERVE,
+        isReloading: false,
+        hp: 100,
+        hostilesAlive: clubEnv.hostiles.length,
+        hostilesTotal: clubEnv.hostiles.length,
+        isAds: false,
+        aimingHostile: false,
+        hitMarker: 'NONE',
+        hurtFlash: false,
+        combatDead: false,
+      });
+      escCarDoorOpen = false;
+      escCasePlacedInCar = false;
+      escCarDoorClose = false;
+      escKeyAcc = false;
+      escStarterStarted = false;
+      escEngineRunning = false;
+      escCompleteTriggered = false;
+      stopCarEngineIdleSound();
+      if (escapeFadeRef.current) {
+        escapeFadeRef.current.style.opacity = '0';
+      }
+    };
+
+    const resetExplorationState = () => {
+      fpPos.set(0, STANDING_EYE_Y, 41.0);
+      fpYaw = 0;
+      fpPitch = -0.02;
+      fpVelX = 0;
+      fpVelZ = 0;
+      fpStrideDist = 0;
+      fpStepAccum = 0.65;
+      fpStepIsRight = false;
+      doorOpenTarget = 0;
+      doorOpenProgress = 0;
+      exitDoorOpenTarget = 0;
+      exitDoorOpenProgress = 0;
+      isSittingAnim = false;
+      sitTriggeredRound = false;
+      triggeredCorridorLore = false;
+      triggeredDoorLore = false;
+      lastExplorePromptKey = '';
+      setExplorePrompt(null);
+      setEscapeStageUi('AUTO');
+      escGunPicked = false;
+      escCasePicked = false;
+      escAmbushTriggered = false;
+      escCombatDead = false;
+      escIsAdsMouse = false;
+      touchAdsActiveRef.current = false;
+      ar.wasEscapeCombatDeath = false;
+      ar.hasThumpedEscapeDeath = false;
+      gunGroup.scale.setScalar(1.0);
+      clubEnv.suitcaseGroup.scale.setScalar(1.0);
+      stopCarEngineIdleSound();
+      clubEnv.setCorridorDoorVisualState(0);
+      clubEnv.resetEscapeEnvironment();
+      if (escapeFadeRef.current) {
+        escapeFadeRef.current.style.opacity = '0';
+      }
+    };
+
+    let currentExploreTarget: {
+      interactType:
+        | 'STEEL_DOOR'
+        | 'SIT_TABLE'
+        | 'NPC'
+        | 'STAND_UP'
+        | 'REVOLVER'
+        | 'DROPPED_REVOLVER'
+        | 'SUITCASE'
+        | 'EXIT_DOORS'
+        | 'CAR_DOOR'
+        | 'CAR_IGNITION'
+        | 'CAR_SHIFTER';
+      npc?: ClubNpcRecord;
+      droppedRevolver?: DroppedRevolverRecord;
+    } | null = null;
+
+    const isEscapeSeatLooking = () =>
+      stateRef.current.gameState === 'ESCAPING' &&
+      (escapeStage === 'WAIT_STAND' || escapeStage === 'IN_CAR_OFF' || escapeStage === 'ENGINE_RUNNING');
+
+    const isFpControlsActive = () =>
+      (stateRef.current.gameState === 'EXPLORING' && !isSittingAnim) ||
+      (stateRef.current.gameState === 'ESCAPING' &&
+        !escCombatDead &&
+        (escapeStage === 'WAIT_STAND' ||
+          escapeStage === 'ON_FOOT' ||
+          escapeStage === 'IN_CAR_OFF' ||
+          escapeStage === 'ENGINE_RUNNING'));
+
+    const applyFpLookDelta = (deltaYaw: number, deltaPitch: number) => {
+      fpYaw += deltaYaw;
+      fpPitch += deltaPitch;
+      if (stateRef.current.gameState === 'ESCAPING') {
+        if (escapeStage === 'WAIT_STAND') {
+          fpYaw = THREE.MathUtils.clamp(fpYaw, -0.85, 0.85);
+          fpPitch = THREE.MathUtils.clamp(fpPitch, -0.58, 0.42);
+        } else if (escapeStage === 'IN_CAR_OFF' || escapeStage === 'ENGINE_RUNNING') {
+          const baseYaw = -Math.PI * 0.5;
+          fpYaw = THREE.MathUtils.clamp(fpYaw, baseYaw - 0.95, baseYaw + 0.95);
+          fpPitch = THREE.MathUtils.clamp(fpPitch, -0.68, 0.42);
+        } else {
+          fpPitch = THREE.MathUtils.clamp(fpPitch, -1.15, 1.15);
+        }
+      } else {
+        fpPitch = THREE.MathUtils.clamp(fpPitch, -1.15, 1.15);
+      }
+    };
+
+    const startEscapeReload = () => {
+      if (
+        stateRef.current.gameState !== 'ESCAPING' ||
+        escapeStage !== 'ON_FOOT' ||
+        !escGunPicked ||
+        escIsReloading ||
+        escAmmo >= 6 ||
+        escCombatDead
+      ) {
+        return;
+      }
+      if (escReserveAmmo <= 0) {
+        playEmptyClick();
+        vibrateGamepad('click');
+        const nowWarn = performance.now();
+        if (nowWarn - escEmptyWarnMs > 2600) {
+          escEmptyWarnMs = nowWarn;
+          queueSubtitleSequence([
+            {
+              speaker: 'YOU',
+              text: "Pockets are dry. Loot a dropped revolver off the floor.",
+              durationMs: 2600,
+            },
+          ]);
+        }
+        return;
+      }
+      escReloadStartAmmo = escAmmo;
+      escReloadRoundsToAdd = Math.min(6 - escAmmo, escReserveAmmo);
+      escIsReloading = true;
+      escReloadStartMs = performance.now();
+      escReloadStage = 0;
+      escReloadLoadedCount = 0;
+      playCylinderLatchSound('open');
+      vibrateGamepad('click');
+
+      gunGroup.updateMatrixWorld(true);
+      const ejectOrigin = new THREE.Vector3(-0.14, 0.12, -0.08).applyMatrix4(gunGroup.matrixWorld);
+      const spentEjectCount = Math.max(1, 6 - escAmmo);
+      for (let s = 0; s < spentEjectCount; s++) {
+        spawnParticles(ejectOrigin, 0xb58900, 1, 0.14, 0.0038, 'SHELL');
+      }
+      playShellCasingClatterSound();
+      syncEscapeChambers();
+    };
+    triggerEscapeReloadRef.current = startEscapeReload;
+
+    const triggerEscapeFire = () => {
+      const latest = stateRef.current;
+      if (
+        latest.gameState !== 'ESCAPING' ||
+        escapeStage !== 'ON_FOOT' ||
+        !escGunPicked ||
+        escIsReloading ||
+        escCombatDead
+      ) {
+        return;
+      }
+      const nowMs = performance.now();
+      if (nowMs - escLastShotMs < 235) return;
+      escLastShotMs = nowMs;
+
+      if (escAmmo <= 0) {
+        playEmptyClick();
+        ar.revolverTriggerPull = 1.0;
+        vibrateGamepad('click');
+        if (escReserveAmmo > 0) {
+          startEscapeReload();
+        } else if (nowMs - escEmptyWarnMs > 2400) {
+          escEmptyWarnMs = nowMs;
+          queueSubtitleSequence([
+            {
+              speaker: 'YOU',
+              text: "Click—dry cylinder. Grab spare rounds from a dropped revolver!",
+              durationMs: 2600,
+            },
+          ]);
+        }
+        return;
+      }
+
+      escAmmo = Math.max(0, escAmmo - 1);
+      syncEscapeChambers();
+
+      playGunshot();
+      ar.muzzleFlashIntensity = 18.0;
+      ar.revolverTriggerPull = 1.0;
+      hammerPivotGroup.rotation.x = -0.68;
+      cylinderSpinGroup.rotation.z += (Math.PI * 2) / 6;
+
+      const isAimingNow = escIsAdsMouse || touchAdsActiveRef.current || escAdsAlpha > 0.55;
+      escRecoilPitch = Math.min(0.20, escRecoilPitch + (isAimingNow ? 0.065 : 0.095));
+      escRecoilZ = 0.048;
+      applyFpLookDelta((Math.random() - 0.5) * (isAimingNow ? 0.008 : 0.015), isAimingNow ? 0.014 : 0.022);
+      vibrateGamepad('jolt', { duration: 130, weak: 0.65, strong: 0.95 });
+
+      camera.updateMatrixWorld(true);
+      gunGroup.updateMatrixWorld(true);
+      const aimDir = new THREE.Vector3();
+      camera.getWorldDirection(aimDir);
+      const spread = isAimingNow ? 0.003 : 0.014;
+      const spreadNDC = new THREE.Vector2((Math.random() - 0.5) * spread, (Math.random() - 0.5) * spread);
+
+      const muzzleWorld = new THREE.Vector3(0, 0.208, 0.90).applyMatrix4(gunGroup.matrixWorld);
+      muzzleFlashLight.position.copy(muzzleWorld);
+      spawnParticles(muzzleWorld, 0xffaa33, 10, 0.22, 0.001, 'SPARK', aimDir);
+      spawnParticles(muzzleWorld, 0xbdbdbd, 5, 0.04, -0.0003, 'SMOKE', aimDir);
+      spawnParticles(muzzleWorld, 0xffd27a, 1, 0.45, 0.0001, 'BULLET', aimDir);
+
+      // Raycast against living smugglers & rival dealers
+      const aliveTargets: THREE.Object3D[] = [];
+      for (let i = 0; i < clubEnv.hostiles.length; i++) {
+        const h = clubEnv.hostiles[i];
+        if (h.alive) {
+          aliveTargets.push(h.headHitMesh, h.bodyHitMesh);
+        }
+      }
+      if (aliveTargets.length === 0) return;
+
+      raycaster.setFromCamera(spreadNDC, camera);
+      const hits = raycaster.intersectObjects(aliveTargets, false);
+      if (hits.length === 0 || hits[0].distance > 48) return;
+
+      const hit = hits[0];
+      if (
+        clubEnv.segmentBlockedByWall(
+          fpPos.x,
+          fpPos.z,
+          hit.point.x,
+          hit.point.z,
+          doorOpenProgress,
+          exitDoorOpenProgress
+        )
+      ) {
+        spawnParticles(hit.point.clone(), 0xffaa00, 8, 0.16, 0.002, 'SPARK');
+        return;
+      }
+
+      const ud = hit.object.userData;
+      const hostile = clubEnv.hostiles.find((h) => h.id === ud.hostileId && h.alive);
+      if (!hostile) return;
+
+      const isHeadshot = ud.hitZone === 'HEAD';
+      const dmg = isHeadshot ? hostile.maxHealth + 25 : 48;
+      hostile.health = Math.max(0, hostile.health - dmg);
+      hostile.flinchTimer = 0.24;
+      escHitMarkerTimer = hostile.health <= 0 ? 0.22 : 0.14;
+      escHitMarkerKill = hostile.health <= 0;
+
+      playFleshImpactGoreSound(isHeadshot);
+      const impactDir = hit.point.clone().sub(fpPos).normalize();
+      const closeKill = hit.distance < 3.8;
+
+      // Multi-stage visceral blood spray: entry mist + high-velocity arterial exit jet + heavy dark clots
+      const bloodCount = isHeadshot ? (closeKill ? 155 : 108) : (closeKill ? 132 : 68);
+      // 1) Entry aerosol blood mist
+      spawnParticles(
+        hit.point.clone(),
+        0x360202,
+        Math.round(bloodCount * 0.45),
+        isHeadshot ? 0.20 : 0.14,
+        0.0028,
+        'BLOOD',
+        impactDir.clone().multiplyScalar(-0.45).add(new THREE.Vector3((Math.random() - 0.5) * 0.6, 0.35, (Math.random() - 0.5) * 0.6)).normalize()
+      );
+      // 2) High-velocity arterial exit cone spraying out the far side of the wound
+      const exitOrigin = hit.point.clone().addScaledVector(impactDir, 0.30);
+      spawnParticles(
+        exitOrigin,
+        0x260000,
+        bloodCount,
+        isHeadshot ? 0.42 : 0.33,
+        0.0038,
+        'BLOOD',
+        impactDir.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.14, isHeadshot ? 0.26 : 0.16, (Math.random() - 0.5) * 0.14)).normalize()
+      );
+      // 3) Heavy dark arterial gobbets arcing outward and slamming down onto concrete
+      spawnParticles(
+        exitOrigin.clone().add(new THREE.Vector3(0, -0.05, 0)),
+        0x160000,
+        isHeadshot ? 38 : 24,
+        isHeadshot ? 0.24 : 0.19,
+        0.0056,
+        'BLOOD',
+        impactDir.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.45, 0.44, (Math.random() - 0.5) * 0.45)).normalize()
+      );
+      if (closeKill) {
+        gunBloodGroup.visible = true;
+        frontGunBloodGroup.visible = true;
+        ar.gunBloodyUntil = Date.now() + 9000;
+        spawnScreenSplat();
+      }
+
+      // Reveal 3D low-poly gore wound rigs on enemy mesh
+      if (isHeadshot) {
+        hostile.headGoreGroup.visible = true;
+        hostile.headMesh.visible = false;
+        hostile.censorSquare.visible = false;
+        hostile.innerCensor.visible = false;
+      } else {
+        hostile.chestWoundGroup.visible = true;
+        if (hostile.health <= hostile.maxHealth * 0.65) {
+          hostile.bellyWoundGroup.visible = true;
+        }
+      }
+
+      // Directional arterial splatter trail sprayed onto concrete behind target
+      const splashPos = new THREE.Vector3(
+        hostile.pos.x + impactDir.x * 0.92,
+        -0.891,
+        hostile.pos.z + impactDir.z * 0.92
+      );
+      const coreIdx = addLandedSplat(
+        'CORE',
+        splashPos,
+        Math.atan2(impactDir.x, impactDir.z),
+        new THREE.Vector3(0.42 + Math.random() * 0.25, 0.0012, 0.64 + Math.random() * 0.36),
+        0x2a0000
+      );
+      if (coreIdx >= 0 && activeBloodPools.length < 48) {
+        activeBloodPools.push({ idx: coreIdx, age: 0, maxAge: 2.8 });
+      }
+      const dropletCount = isHeadshot ? 6 : 4;
+      for (let d = 0; d < dropletCount; d++) {
+        const distBack = 0.55 + d * 0.42 + Math.random() * 0.3;
+        const spreadSide = (Math.random() - 0.5) * (0.35 + d * 0.16);
+        const dropPos = new THREE.Vector3(
+          hostile.pos.x + impactDir.x * distBack - impactDir.z * spreadSide,
+          -0.8906 + d * 0.00012,
+          hostile.pos.z + impactDir.z * distBack + impactDir.x * spreadSide
+        );
+        addLandedSplat(
+          d % 2 === 0 ? 'DARK' : 'CORE',
+          dropPos,
+          Math.atan2(impactDir.x, impactDir.z) + (Math.random() - 0.5) * 0.45,
+          new THREE.Vector3(0.14 + Math.random() * 0.16, 0.0013, 0.24 + Math.random() * 0.26),
+          d % 2 === 0 ? 0x1a0000 : 0x2c0101
+        );
+      }
+
+      if (hostile.health <= 0) {
+        // Trigger realistic articulated ragdoll collapse & detach clattering revolver
+        clubEnv.killHostile(hostile, impactDir, isHeadshot ? 'HEAD' : 'BODY', hit.point);
+
+        // Lethal finishing crimson exit spray burst
+        spawnParticles(
+          exitOrigin,
+          0x280000,
+          isHeadshot ? 95 : 55,
+          isHeadshot ? 0.46 : 0.34,
+          0.0042,
+          'BLOOD',
+          impactDir.clone().add(new THREE.Vector3(0, isHeadshot ? 0.34 : 0.22, 0)).normalize()
+        );
+
+        const remaining = clubEnv.hostiles.filter((x) => x.alive).length;
+        if (remaining === 0 && !escAllClearSubShown) {
+          escAllClearSubShown = true;
+          queueSubtitleSequence([{ speaker: 'YOU', text: "Last one's down. Out the loading exit—now.", durationMs: 3400 }]);
+        }
+      }
+    };
+    triggerEscapeFireRef.current = triggerEscapeFire;
+
+    const executeExploreInteraction = () => {
+      const gs = stateRef.current.gameState;
+      if (gs === 'EXPLORING') {
+        if (isSittingAnim) return;
+        const target = currentExploreTarget;
+        if (!target) return;
+
+        if (target.interactType === 'STEEL_DOOR') {
+          doorOpenTarget = doorOpenTarget > 0.5 ? 0 : 1;
+          playSteelDoorOpenSound();
+          vibrateGamepad('click');
+          if (doorOpenTarget > 0.5 && !triggeredDoorLore) {
+            triggeredDoorLore = true;
+            queueSubtitleSequence(EXPLORATION_LORE_CUES.DOOR_OPENED);
+          }
+        } else if (target.interactType === 'SIT_TABLE') {
+          isSittingAnim = true;
+          sitAnimStart = performance.now();
+          sitStartPos.copy(camera.position);
+          sitStartYaw = fpYaw;
+          sitStartPitch = fpPitch;
+          sitTriggeredRound = false;
+          setExplorePrompt(null);
+          playChairSitSound();
+          vibrateGamepad('click');
+          queueSubtitleSequence(EXPLORATION_LORE_CUES.SEATED_INTRO);
+          if (document.pointerLockElement === activeCanvas) {
+            try { document.exitPointerLock?.(); } catch {}
+          }
+        } else if (target.interactType === 'NPC' && target.npc) {
+          const npc = target.npc;
+          const pool = CLUB_NPC_LINES[npc.role] || CLUB_NPC_LINES.PATRON;
+          const cue = pool[npc.lineCursor % pool.length];
+          npc.lineCursor = (npc.lineCursor + 1) % pool.length;
+          playTapSound();
+          queueSubtitleSequence([{ ...cue, durationMs: 4200 }]);
+        }
+        return;
+      }
+
+      if (gs === 'ESCAPING') {
+        if (escCombatDead) return;
+        if (escapeStage === 'WAIT_STAND') {
+          escapeStage = 'STANDING_UP';
+          escapeStageStartMs = performance.now();
+          setEscapeStageUi('AUTO');
+          escapeActionStartPos.copy(camera.position);
+          escapeActionStartYaw = fpYaw;
+          escapeActionStartPitch = fpPitch;
+          setExplorePrompt(null);
+          lastExplorePromptKey = '';
+          playChairSitSound();
+          vibrateGamepad('click');
+          return;
+        }
+
+        if (escapeStage === 'ON_FOOT') {
+          const target = currentExploreTarget;
+          if (!target) return;
+
+          if (target.interactType === 'REVOLVER' && !escGunPicked) {
+            escGunPicked = true;
+            escAmmo = 6;
+            escReserveAmmo = ESC_STARTING_RESERVE;
+            ar.isDealerDeathGunDropping = false;
+            syncEscapeChambers();
+            playCockSound();
+            playCylinderLatchSound('close');
+            vibrateGamepad('click');
+            queueSubtitleSequence([
+              {
+                speaker: 'YOU',
+                text: escCasePicked
+                  ? "Six in the wheel, twelve loose rounds in my coat. Make every shot count."
+                  : "Six in the cylinder, twelve spare rounds. Grab the sixty grand off the crate.",
+                durationMs: 3200,
+              },
+            ]);
+            return;
+          }
+
+          if (target.interactType === 'DROPPED_REVOLVER' && target.droppedRevolver && !target.droppedRevolver.looted) {
+            const drop = target.droppedRevolver;
+            const gained = drop.ammoRemaining;
+            drop.looted = true;
+            drop.hitMesh.visible = false;
+            escReserveAmmo += gained;
+            playBulletLoad();
+            playShellCasingClatterSound();
+            vibrateGamepad('click');
+            queueSubtitleSequence([
+              {
+                speaker: 'YOU',
+                text: `Stripped +${gained} live rounds from his revolver.`,
+                durationMs: 2200,
+              },
+            ]);
+            return;
+          }
+
+          if (target.interactType === 'SUITCASE' && !escCasePicked) {
+            escapeStage = 'GRABBING_CASE';
+            escapeStageStartMs = performance.now();
+            setEscapeStageUi('AUTO');
+            escapeActionStartPos.copy(fpPos);
+            escapeActionStartYaw = fpYaw;
+            escapeActionStartPitch = fpPitch;
+            escCaseLatched = false;
+            setExplorePrompt(null);
+            lastExplorePromptKey = '';
+            vibrateGamepad('click');
+            return;
+          }
+
+          if (target.interactType === 'STEEL_DOOR') {
+            if (!escGunPicked || !escCasePicked) {
+              playTapSound();
+              queueSubtitleSequence([
+                {
+                  speaker: 'YOU',
+                  text: !escGunPicked && !escCasePicked
+                    ? "Grab the revolver and the sixty grand before stepping out."
+                    : !escGunPicked
+                      ? "Not walking out there unarmed. Grab the revolver."
+                      : "Not leaving sixty grand behind. Grab the briefcase.",
+                  durationMs: 2800,
+                },
+              ]);
+              return;
+            }
+            doorOpenTarget = doorOpenTarget > 0.5 ? 0 : 1;
+            playSteelDoorOpenSound();
+            vibrateGamepad('click');
+            return;
+          }
+
+          if (target.interactType === 'EXIT_DOORS') {
+            if (!escCasePicked || !escGunPicked) {
+              playTapSound();
+              queueSubtitleSequence([{ speaker: 'YOU', text: "Grab the revolver and the cash first.", durationMs: 2600 }]);
+              return;
+            }
+            const aliveLeft = clubEnv.hostiles.filter((h) => h.alive).length;
+            if (aliveLeft > 0) {
+              playEmptyClick();
+              queueSubtitleSequence([
+                {
+                  speaker: 'YOU',
+                  text: `Can't turn my back on them—${aliveLeft} ${aliveLeft === 1 ? 'gunman' : 'gunmen'} still standing.`,
+                  durationMs: 2600,
+                },
+              ]);
+              return;
+            }
+            if (exitDoorOpenTarget < 0.5) {
+              exitDoorOpenTarget = 1;
+              playSteelDoorOpenSound();
+              vibrateGamepad('click');
+            }
+            return;
+          }
+
+          if (target.interactType === 'CAR_DOOR') {
+            if (!escCasePicked || !escGunPicked) {
+              playTapSound();
+              queueSubtitleSequence([{ speaker: 'YOU', text: "Grab the revolver and the briefcase first.", durationMs: 2600 }]);
+              return;
+            }
+            const aliveLeft = clubEnv.hostiles.filter((h) => h.alive).length;
+            if (aliveLeft > 0) {
+              playTapSound();
+              queueSubtitleSequence([{ speaker: 'YOU', text: "Clear everyone inside first.", durationMs: 2400 }]);
+              return;
+            }
+            escapeStage = 'ENTERING_CAR';
+            escapeStageStartMs = performance.now();
+            setEscapeStageUi('AUTO');
+            escapeActionStartPos.copy(fpPos);
+            escapeActionStartYaw = fpYaw;
+            escapeActionStartPitch = fpPitch;
+            escCarDoorOpen = false;
+            escCasePlacedInCar = false;
+            escGunPlacedInCar = false;
+            escCarDoorClose = false;
+            escIsAdsMouse = false;
+            touchAdsActiveRef.current = false;
+            setExplorePrompt(null);
+            lastExplorePromptKey = '';
+            if (document.pointerLockElement === activeCanvas) {
+              try { document.exitPointerLock?.(); } catch {}
+            }
+            vibrateGamepad('click');
+            return;
+          }
+        }
+
+        if (escapeStage === 'IN_CAR_OFF') {
+          escapeStage = 'CRANKING_ENGINE';
+          escapeStageStartMs = performance.now();
+          setEscapeStageUi('AUTO');
+          escapeActionStartYaw = fpYaw;
+          escapeActionStartPitch = fpPitch;
+          escKeyAcc = false;
+          escStarterStarted = false;
+          escEngineRunning = false;
+          setExplorePrompt(null);
+          lastExplorePromptKey = '';
+          playCarKeyTurnSound();
+          vibrateGamepad('click');
+          return;
+        }
+
+        if (escapeStage === 'ENGINE_RUNNING') {
+          escapeStage = 'DRIVING_OFF';
+          escapeStageStartMs = performance.now();
+          setEscapeStageUi('AUTO');
+          escapeActionStartYaw = fpYaw;
+          escapeActionStartPitch = fpPitch;
+          setExplorePrompt(null);
+          lastExplorePromptKey = '';
+          playCarGearShiftSound();
+          playCarPeelOffSound();
+          vibrateGamepad('jolt', { duration: 240, weak: 0.7, strong: 0.9 });
+          queueSubtitleSequence([{ speaker: 'YOU', text: "Never coming back.", durationMs: 2400 }]);
+          return;
+        }
+      }
+    };
+    triggerExploreActionRef.current = executeExploreInteraction;
+
+    const handleMouseDown = (e: MouseEvent) => {
+      if (stateRef.current.gameState === 'MENU') return;
+      if (isSyntheticMouseFromTouch()) return;
+      if (!isFpControlsActive()) return;
+      if (document.querySelector('.settings-panel')) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (!targetEl || targetEl.closest('button, input, select, label, a, [data-ui], .settings-panel')) return;
+
+      isMouseDragLooking = true;
+      lastDragX = e.clientX;
+      lastDragY = e.clientY;
+
+      if (stateRef.current.gameState === 'ESCAPING' && escapeStage === 'ON_FOOT' && escGunPicked) {
+        if (e.button === 2) {
+          escIsAdsMouse = true;
+        } else if (e.button === 0) {
+          const aliveHostilesLeft = clubEnv.hostiles.some((h) => h.alive);
+          const isPreAmbushInteract =
+            (!escAmbushTriggered || !aliveHostilesLeft) &&
+            currentExploreTarget &&
+            (currentExploreTarget.interactType === 'REVOLVER' ||
+              currentExploreTarget.interactType === 'SUITCASE' ||
+              currentExploreTarget.interactType === 'STEEL_DOOR' ||
+              currentExploreTarget.interactType === 'EXIT_DOORS' ||
+              currentExploreTarget.interactType === 'CAR_DOOR');
+          if (isPreAmbushInteract && !escCrosshairHostileHover) {
+            executeExploreInteraction();
+          } else {
+            triggerEscapeFire();
+          }
+        }
+      } else if (e.button === 0 && (currentExploreTarget || isEscapeSeatLooking())) {
+        executeExploreInteraction();
+      }
+      if (document.pointerLockElement !== activeCanvas && activeCanvas.requestPointerLock) {
+        try {
+          const maybePromise = activeCanvas.requestPointerLock() as unknown as Promise<void> | undefined;
+          if (maybePromise && typeof maybePromise.catch === 'function') {
+            maybePromise.catch(() => {});
+          }
+        } catch {}
+      }
+    };
+
     const handleMouseMove = (e: MouseEvent) => {
+      if (stateRef.current.gameState === 'MENU') return;
       if (isSyntheticMouseFromTouch()) return;
       markMouseOrKeyActivity();
 
@@ -3849,6 +5199,23 @@ export function Arena3D({
       mouseInactivityTimerRef.current = setTimeout(() => {
         setShowKeyboardHud(true);
       }, 3000);
+
+      if (isFpControlsActive()) {
+        if (document.querySelector('.settings-panel')) return;
+        const lookSens = 0.0026;
+        if (document.pointerLockElement === activeCanvas) {
+          applyFpLookDelta(-(e.movementX || 0) * lookSens, -(e.movementY || 0) * lookSens);
+        } else if (isMouseDragLooking) {
+          const dx = e.clientX - lastDragX;
+          const dy = e.clientY - lastDragY;
+          lastDragX = e.clientX;
+          lastDragY = e.clientY;
+          applyFpLookDelta(-dx * lookSens * 1.45, -dy * lookSens * 1.45);
+        }
+        return;
+      }
+
+      if (stateRef.current.gameState === 'ESCAPING') return;
 
       const targetEl = e.target as HTMLElement | null;
       if (
@@ -3886,7 +5253,13 @@ export function Arena3D({
     };
 
     const handleMouseUp = (e: MouseEvent) => {
+      isMouseDragLooking = false;
+      if (e.button === 2) {
+        escIsAdsMouse = false;
+      }
+      if (stateRef.current.gameState === 'MENU') return;
       if (isSyntheticMouseFromTouch()) return;
+      if (stateRef.current.gameState === 'EXPLORING' || stateRef.current.gameState === 'ESCAPING') return;
       const targetEl = e.target as HTMLElement | null;
       if (
         !targetEl ||
@@ -3931,6 +5304,7 @@ export function Arena3D({
     };
 
     const handleTouchStart = (e: TouchEvent) => {
+      if (stateRef.current.gameState === 'MENU') return;
       markTouchActivity();
       if (document.querySelector('.settings-panel')) return;
       const targetEl = e.target as HTMLElement | null;
@@ -3949,6 +5323,7 @@ export function Arena3D({
     };
 
     const handleTouchMove = (e: TouchEvent) => {
+      if (stateRef.current.gameState === 'MENU') return;
       if (touchActiveId === null) return;
       let touch: Touch | undefined;
       for (let i = 0; i < e.changedTouches.length; i++) {
@@ -3965,6 +5340,15 @@ export function Arena3D({
       touchLastX = touch.clientX;
       touchLastY = touch.clientY;
 
+      if (isFpControlsActive()) {
+        if (e.cancelable) e.preventDefault();
+        const touchSens = (getControllerSettings().touchLookSensitivity ?? 1.0) * 0.0046;
+        applyFpLookDelta(-dx * touchSens, -dy * touchSens);
+        return;
+      }
+
+      if (stateRef.current.gameState === 'ESCAPING') return;
+
       if (touchMovedDist > 6) {
         if (e.cancelable) e.preventDefault();
         const rect = activeCanvas.getBoundingClientRect();
@@ -3977,6 +5361,10 @@ export function Arena3D({
     };
 
     const handleTouchEnd = (e: TouchEvent) => {
+      if (stateRef.current.gameState === 'MENU') {
+        touchActiveId = null;
+        return;
+      }
       if (touchActiveId === null) return;
       let touch: Touch | undefined;
       for (let i = 0; i < e.changedTouches.length; i++) {
@@ -3998,6 +5386,14 @@ export function Arena3D({
       if (document.querySelector('.settings-panel')) return;
 
       markTouchActivity();
+      if (isFpControlsActive()) {
+        if (currentExploreTarget || isEscapeSeatLooking()) {
+          executeExploreInteraction();
+        }
+        return;
+      }
+      if (stateRef.current.gameState === 'ESCAPING') return;
+
       const tapped = getIntersectionTargetRaw(touch.clientX, touch.clientY);
       if (tapped) {
         if (hoveredMesh === tapped) {
@@ -4044,7 +5440,21 @@ export function Arena3D({
       touchActiveId = null;
     };
 
+    const handleKeyUp = (e: KeyboardEvent) => {
+      pressedKeys.delete(e.code);
+    };
+
+    const handleBlur = () => {
+      pressedKeys.clear();
+      isMouseDragLooking = false;
+      escIsAdsMouse = false;
+      touchAdsActiveRef.current = false;
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (stateRef.current.gameState === 'MENU') return;
+      pressedKeys.add(e.code);
+
       // Pressing any key shows the keyboard shortcuts HUD immediately
       if (mouseInactivityTimerRef.current) {
         clearTimeout(mouseInactivityTimerRef.current);
@@ -4068,6 +5478,36 @@ export function Arena3D({
       const code = e.code;
       const lowerKey = key.toLowerCase();
       const latest = stateRef.current;
+
+      if (latest.gameState === 'EXPLORING') {
+        if (!isSittingAnim && (lowerKey === 'e' || lowerKey === 'f' || code === 'Space' || code === 'Enter')) {
+          if (currentExploreTarget) {
+            e.preventDefault();
+            executeExploreInteraction();
+          }
+        }
+        return;
+      }
+
+      if (latest.gameState === 'ESCAPING') {
+        if (escapeStage === 'ENGINE_RUNNING' && (code === 'KeyW' || code === 'ArrowUp')) {
+          e.preventDefault();
+          executeExploreInteraction();
+          return;
+        }
+        if (escapeStage === 'ON_FOOT' && lowerKey === 'r') {
+          e.preventDefault();
+          startEscapeReload();
+          return;
+        }
+        if (isFpControlsActive() && (lowerKey === 'e' || lowerKey === 'f' || code === 'Space' || code === 'Enter')) {
+          if (currentExploreTarget || isEscapeSeatLooking()) {
+            e.preventDefault();
+            executeExploreInteraction();
+          }
+        }
+        return;
+      }
 
       // 1. Market / Shop View Toggle
       if (lowerKey === 'q' || lowerKey === 'e' || lowerKey === 'b') {
@@ -4225,9 +5665,12 @@ export function Arena3D({
       }
     };
 
+    window.addEventListener('mousedown', handleMouseDown);
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
     window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlur);
     container.addEventListener('touchstart', handleTouchStart, { passive: true });
     container.addEventListener('touchmove', handleTouchMove, { passive: false });
     container.addEventListener('touchend', handleTouchEnd, { passive: true });
@@ -4266,6 +5709,62 @@ export function Arena3D({
         return; // Halt render engine if critical error occurs (WebGL fallback failed)
       }
       const now = performance.now();
+      const latest = stateRef.current;
+
+      // Keep renderer, scene, and compiled WGSL/GLSL pipelines warm while parked on Main Menu with zero GPU/CPU draw overhead
+      if (latest.gameState === 'MENU') {
+        if (ar.previousGameState !== 'MENU') {
+          stopAmbientDrone();
+          stopClubMusic();
+          stopCarEngineIdleSound();
+          clearSubtitles();
+          resetExplorationState();
+          clearBloodSplatters();
+          if (document.pointerLockElement === activeCanvas) {
+            try { document.exitPointerLock?.(); } catch {}
+          }
+          pressedKeys.clear();
+          isMouseDragLooking = false;
+          escIsAdsMouse = false;
+          touchAdsActiveRef.current = false;
+          isLookingAtShopRef.current = false;
+          isTargetingActive = false;
+          hoveredMesh = null;
+          setHoveredInfo(null);
+          document.body.style.cursor = '';
+          const parkedCursorEl = document.getElementById('virtual-cursor');
+          if (parkedCursorEl) parkedCursorEl.style.display = 'none';
+          ar.isFirstShotAfterLoad = false;
+          ar.animSuppressCockAudio = false;
+          ar.pliersEjectChamberIdx = -1;
+          ar.wasPlayerDead = false;
+          ar.wasDealerDead = false;
+          ar.wasEscapeCombatDeath = false;
+          ar.hasThumpedEscapeDeath = false;
+          ar.deathAnimStartTime = 0;
+          ar.cameraShakeIntensity = 0;
+          ar.cameraKickPitch = 0;
+          ar.cameraKickRoll = 0;
+          ar.aimProgress = 0;
+          gunGroup.scale.setScalar(1.0);
+          clubEnv.suitcaseGroup.scale.setScalar(1.0);
+          ar.previousRoundsSurvived = latest.roundsSurvived;
+          ar.isPlayerDeathGunDropping = false;
+          ar.isDealerDeathGunDropping = false;
+          ar.wasPlayerSelfLiveShot = false;
+          ar.wasDealerSelfLiveShot = false;
+          ar.gunFallSettled = false;
+          ar.gunFallBounceCount = 0;
+          ar.gunFallTableBounced = false;
+          ar.gunFallSettleFrames = 0;
+          ar.previousGameState = 'MENU';
+          watchdog.grantGracePeriod(2500);
+        }
+        lastFrameTime = now;
+        lastRawFrameTime = now;
+        return;
+      }
+
       const rawIntervalMs = now - lastRawFrameTime;
       lastRawFrameTime = now;
       let frameDiffMs = now - lastFrameTime;
@@ -4288,8 +5787,6 @@ export function Arena3D({
         const clampedFactor = Math.min(0.999, Math.max(0.001, factor));
         return 1 - Math.pow(1 - clampedFactor, deltaScale);
       };
-
-      const latest = stateRef.current;
 
       // Update progressive blood oxidation & drying aging system
       if (ar.tickCount % 2 === 0) {
@@ -4332,7 +5829,7 @@ export function Arena3D({
       const cursorEl = document.getElementById('virtual-cursor');
       const settingsOpenNow = Boolean(document.querySelector('.settings-panel'));
 
-      if (gp && !settingsOpenNow) {
+      if (gp && !settingsOpenNow && latest.gameState !== 'EXPLORING' && latest.gameState !== 'ESCAPING') {
         const gpSettings = getControllerSettings();
         const sem = readSemanticGamepad(gp, gpSettings.controllerLayout);
 
@@ -4565,29 +6062,80 @@ export function Arena3D({
       // 2. The player respawns after dying (wasPlayerDead is true and now starts a new game / LOADING)
       // 3. Starting a new round (after defeating the dealer: wasDealerDead is true and now LOADING next round, or roundsSurvived increases)
       if (latest.gameState !== ar.previousGameState) {
+        if (ar.previousGameState === 'MENU') {
+          watchdog.grantGracePeriod(2500);
+          isLookingAtShopRef.current = false;
+          hoveredMesh = null;
+          setHoveredInfo(null);
+          ar.deathAnimStartTime = 0;
+          if (typeof handleResize === 'function') {
+            handleResize();
+          }
+        }
         if (latest.gameState === 'MENU' || latest.gameState === 'GAME_OVER') {
           ar.isFirstShotAfterLoad = false;
           ar.animSuppressCockAudio = false;
           ar.pliersEjectChamberIdx = -1;
         }
-        if (latest.gameState === 'MENU') {
+        if (latest.gameState === 'EXPLORING') {
+          isLookingAtShopRef.current = false;
+          hoveredMesh = null;
+          setHoveredInfo(null);
+          ar.deathAnimStartTime = 0;
+          resetExplorationState();
+          startClubMusic();
+          setClubMusicMuffle(1.0, 0.9);
+          queueSubtitleSequence(EXPLORATION_LORE_CUES.SPAWN);
+        }
+        if (latest.gameState === 'ESCAPING') {
+          stopAmbientDrone();
+          startClubMusic();
+          clearSubtitles();
+          resetEscapeTimeline();
+          escapeGunStartPos.copy(gunGroup.position);
+          escapeGunStartQuat.copy(gunGroup.quaternion);
+          escapeCamStartPos.copy(camera.position);
+          escapeLookStart.copy(stateRef.current.lookTargetVec || new THREE.Vector3(0, 0.6, -1));
+          setExplorePrompt(null);
+          setHoveredInfo(null);
+          if (document.pointerLockElement === activeCanvas) {
+            try { document.exitPointerLock?.(); } catch {}
+          }
+        }
+        if (latest.gameState === 'VICTORY') {
+          stopAmbientDrone();
+          stopClubMusic();
+          stopCarEngineIdleSound();
+          clearSubtitles();
+          setEscapeStageUi('AUTO');
+          setExplorePrompt(null);
+          if (escapeFadeRef.current) escapeFadeRef.current.style.opacity = '0';
+        }
+        if (latest.gameState === 'LOADING') {
+          isSittingAnim = false;
+          isLookingAtShopRef.current = false;
+          hoveredMesh = null;
+          setHoveredInfo(null);
+          setExplorePrompt(null);
+          clearSubtitles();
+          clubEnv.resetEscapeEnvironment();
+          startClubMusic();
           clearBloodSplatters();
-          ar.wasPlayerDead = false;
-          ar.wasDealerDead = false;
-          ar.previousRoundsSurvived = latest.roundsSurvived;
-          ar.isPlayerDeathGunDropping = false;
-          ar.wasPlayerSelfLiveShot = false;
-          ar.gunFallSettled = false;
-          ar.gunFallBounceCount = 0;
-          ar.gunFallSettleFrames = 0;
-        } else if (latest.gameState === 'LOADING') {
           ar.isFirstShotAfterLoad = true;
           ar.animSuppressCockAudio = false;
           ar.pliersEjectChamberIdx = -1;
+          ar.wasEscapeCombatDeath = false;
+          ar.hasThumpedEscapeDeath = false;
+          ar.deathAnimStartTime = 0;
+          gunGroup.scale.setScalar(1.0);
+          clubEnv.suitcaseGroup.scale.setScalar(1.0);
           ar.isPlayerDeathGunDropping = false;
+          ar.isDealerDeathGunDropping = false;
           ar.wasPlayerSelfLiveShot = false;
+          ar.wasDealerSelfLiveShot = false;
           ar.gunFallSettled = false;
           ar.gunFallBounceCount = 0;
+          ar.gunFallTableBounced = false;
           ar.gunFallSettleFrames = 0;
           const isRespawnAfterDeath = ar.wasPlayerDead && latest.player.health > 0;
           const isNewRoundAfterWin = ar.wasDealerDead || (latest.roundsSurvived > ar.previousRoundsSurvived);
@@ -4603,6 +6151,538 @@ export function Arena3D({
           // Blood stains on table and floor remain completely untouched and continue aging naturally!
         }
         ar.previousGameState = latest.gameState;
+      }
+
+      // Animate Club Patrons, Subwoofers, Black Face Censors & Door Swing
+      const liveGraphicsCtrl = getControllerSettings();
+      const isLowPerfActive =
+        liveGraphicsCtrl.graphicsPreset === 'Low' ||
+        (liveGraphicsCtrl.shadowQuality === 'low' && liveGraphicsCtrl.postProcessing === 'low');
+      const beatState = getClubBeatState();
+      doorOpenProgress += (doorOpenTarget - doorOpenProgress) * Math.min(1, rawDt * 6.5);
+      exitDoorOpenProgress += (exitDoorOpenTarget - exitDoorOpenProgress) * Math.min(1, rawDt * 5.8);
+      clubEnv.setExitDoorsVisualState(exitDoorOpenProgress);
+      const clubTrackPos =
+        latest.gameState === 'ESCAPING' && escapeStage === 'ON_FOOT' ? fpPos : camera.position;
+      clubEnv.updateClubAnimation(
+        time,
+        rawDt,
+        beatState,
+        camera.position,
+        clubTrackPos,
+        latest.gameState === 'EXPLORING' || latest.gameState === 'ESCAPING',
+        doorOpenProgress,
+        (npcX, npcZ, isHeavy) => {
+          if (latest.gameState !== 'EXPLORING') return;
+          const ndx = npcX - fpPos.x;
+          const ndz = npcZ - fpPos.z;
+          const nDist = Math.hypot(ndx, ndz) || 0.001;
+          if (nDist > 22) return;
+          const rgtX = Math.cos(fpYaw);
+          const rgtZ = -Math.sin(fpYaw);
+          const pan = THREE.MathUtils.clamp((ndx / nDist) * rgtX + (ndz / nDist) * rgtZ, -0.95, 0.95);
+          const blocked = clubEnv.segmentBlockedByWall(fpPos.x, fpPos.z, npcX, npcZ, doorOpenProgress, exitDoorOpenProgress);
+          playNpcFootstepSound(isHeavy ? nDist * 0.82 : nDist * 1.05, pan, blocked);
+        },
+        isLowPerfActive
+      );
+
+      // Spatial Audio Muffle & Scene Fog Density based on player room position
+      if (latest.gameState === 'EXPLORING') {
+        if (fpPos.z >= 16.0) {
+          setClubMusicMuffle(1.0, 0.88);
+        } else if (fpPos.x >= 7.4) {
+          const tCor = THREE.MathUtils.clamp((fpPos.z - 2.0) / 14.0, 0, 1);
+          setClubMusicMuffle(0.14 + 0.68 * tCor, 0.42 + 0.36 * tCor);
+        } else {
+          const openLeak = doorOpenProgress > 0.25 ? 0.16 * doorOpenProgress : 0.03;
+          const volLeak = doorOpenProgress > 0.25 ? 0.24 : 0.11;
+          setClubMusicMuffle(openLeak, volLeak);
+        }
+        if (scene.fog instanceof THREE.FogExp2) {
+          const desiredFog = fpPos.z > 14.0 ? 0.020 : 0.035;
+          scene.fog.density += (desiredFog - scene.fog.density) * Math.min(1, rawDt * 3.5);
+        }
+      } else if (latest.gameState === 'ESCAPING') {
+        const pZ = camera.position.z;
+        const pX = camera.position.x;
+        if (escAmbushTriggered) {
+          // Music & party cut off: keep club readable under emergency lights while staying atmospheric
+          if (scene.fog instanceof THREE.FogExp2) {
+            const desiredFog = pZ >= 44.2 ? 0.014 : 0.012;
+            scene.fog.density += (desiredFog - scene.fog.density) * Math.min(1, rawDt * 3.0);
+          }
+        } else if (pZ >= 44.2) {
+          const driveFade =
+            escapeStage === 'DRIVING_OFF'
+              ? Math.max(0, 1 - (performance.now() - escapeStageStartMs) / 2200)
+              : 1;
+          setClubMusicMuffle(0.05, 0.16 * driveFade);
+          if (scene.fog instanceof THREE.FogExp2) {
+            scene.fog.density += (0.015 - scene.fog.density) * Math.min(1, rawDt * 3.0);
+          }
+        } else if (pZ >= 16.0) {
+          setClubMusicMuffle(0.96, 0.86);
+          if (scene.fog instanceof THREE.FogExp2) {
+            scene.fog.density += (0.020 - scene.fog.density) * Math.min(1, rawDt * 3.0);
+          }
+        } else if (pX >= 7.4) {
+          const tCor = THREE.MathUtils.clamp((pZ - 2.0) / 14.0, 0, 1);
+          setClubMusicMuffle(0.22 + 0.68 * tCor, 0.44 + 0.38 * tCor);
+        } else {
+          const openLeak = Math.max(0.16, 0.34 * doorOpenProgress);
+          setClubMusicMuffle(openLeak, 0.28 + 0.14 * doorOpenProgress);
+        }
+      } else if (latest.gameState !== 'MENU' && latest.gameState !== 'VICTORY') {
+        // Seated in hidden room: party club music is audibly muffled & quieter through concrete wall
+        setClubMusicMuffle(0.16, 0.28);
+        if (scene.fog instanceof THREE.FogExp2) {
+          scene.fog.density += (0.035 - scene.fog.density) * Math.min(1, rawDt * 4.0);
+        }
+      }
+
+      // First-Person Club Exploration & Tactile Escape Movement, Look, Footsteps & Raycast Prompt
+      if (latest.gameState === 'EXPLORING' || latest.gameState === 'ESCAPING') {
+        if (cursorEl) cursorEl.style.display = 'none';
+
+        if (latest.gameState === 'EXPLORING' && isSittingAnim) {
+          const sitT = Math.min(1, (performance.now() - sitAnimStart) / 820);
+          const ease = sitT * sitT * (3 - 2 * sitT);
+          const endPos = new THREE.Vector3(0, 3.4, 5.5);
+          fpPos.lerpVectors(sitStartPos, endPos, ease);
+          if (sitT >= 0.99 && !sitTriggeredRound) {
+            sitTriggeredRound = true;
+            if (!stateRef.current.camPosVec) stateRef.current.camPosVec = endPos.clone();
+            else stateRef.current.camPosVec.copy(endPos);
+            if (!stateRef.current.lookTargetVec) stateRef.current.lookTargetVec = new THREE.Vector3(0, 0.6, -1);
+            else stateRef.current.lookTargetVec.set(0, 0.6, -1);
+            enterTableRef.current?.();
+          }
+        } else if (!settingsOpenNow && isFpControlsActive()) {
+          const canWalk = latest.gameState === 'EXPLORING' || escapeStage === 'ON_FOOT';
+
+          // Unified grounded walk + surface-aware realistic boot footsteps (shared across KBM, Touch & Gamepad)
+          const stepFirstPersonWalk = (moveForward: number, moveRight: number, sprint: boolean, isAdsWalk: boolean) => {
+            const moveMag = Math.hypot(moveForward, moveRight);
+            if (moveMag > 1) {
+              moveForward /= moveMag;
+              moveRight /= moveMag;
+            }
+
+            const fwdX = -Math.sin(fpYaw);
+            const fwdZ = -Math.cos(fpYaw);
+            const rgtX = Math.cos(fpYaw);
+            const rgtZ = -Math.sin(fpYaw);
+            const speed = sprint ? 7.3 : (isAdsWalk ? 3.5 : 5.0);
+            const targetVx = (fwdX * moveForward + rgtX * moveRight) * speed;
+            const targetVz = (fwdZ * moveForward + rgtZ * moveRight) * speed;
+            const accel = 1 - Math.exp(-12.0 * rawDt);
+            fpVelX += (targetVx - fpVelX) * accel;
+            fpVelZ += (targetVz - fpVelZ) * accel;
+
+            const prevX = fpPos.x;
+            const prevZ = fpPos.z;
+            fpPos.x += fpVelX * rawDt;
+            fpPos.z += fpVelZ * rawDt;
+            clubEnv.resolvePlayerCollision(
+              fpPos,
+              0.48,
+              doorOpenProgress,
+              exitDoorOpenProgress,
+              latest.gameState === 'ESCAPING'
+            );
+
+            const stepDist = Math.min(0.65, Math.hypot(fpPos.x - prevX, fpPos.z - prevZ));
+            fpStrideDist += stepDist;
+            if (stepDist > 0.001) {
+              fpStepAccum += stepDist;
+              const stepThreshold = sprint ? 1.48 : isAdsWalk ? 0.94 : 1.16;
+              if (fpStepAccum >= stepThreshold) {
+                fpStepAccum = Math.min(fpStepAccum - stepThreshold, stepThreshold * 0.45);
+                fpStepIsRight = !fpStepIsRight;
+                const surface: 'asphalt' | 'club' | 'concrete' =
+                  fpPos.z > 44.0 ? 'asphalt' : fpPos.z > 15.8 ? 'club' : 'concrete';
+                playFootstepSound(surface, {
+                  sprint,
+                  crouch: isAdsWalk,
+                  pan: fpStepIsRight ? 0.12 : -0.12,
+                });
+              }
+            }
+            const headBob = Math.min(1, Math.hypot(fpVelX, fpVelZ) / 3.5) * Math.sin(fpStrideDist * 2.65) * 0.045;
+            fpPos.y = STANDING_EYE_Y + headBob;
+          };
+
+          if (gp) {
+            const gpSet = getControllerSettings();
+            const sem = readSemanticGamepad(gp, gpSet.controllerLayout);
+            const rSens = (gpSet.rightStickSensitivity ?? 1.0) * 2.2;
+            if (Math.abs(sem.rStickX) > 0.04 || Math.abs(sem.rStickY) > 0.04) {
+              applyFpLookDelta(
+                Math.abs(sem.rStickX) > 0.04 ? -sem.rStickX * rSens * rawDt : 0,
+                Math.abs(sem.rStickY) > 0.04 ? -sem.rStickY * rSens * 0.85 * rawDt : 0
+              );
+            }
+
+            if (canWalk) {
+              let moveForward = 0;
+              let moveRight = 0;
+              const isHoldingGunFoot = latest.gameState === 'ESCAPING' && escGunPicked;
+              const isGpAds = isHoldingGunFoot && sem.lt;
+              const isAdsWalk = isGpAds || (isHoldingGunFoot && (escIsAdsMouse || touchAdsActiveRef.current));
+              const sprint = (pressedKeys.has('ShiftLeft') || pressedKeys.has('ShiftRight') || (!isHoldingGunFoot && sem.lt)) && !isAdsWalk;
+              if (pressedKeys.has('KeyW') || pressedKeys.has('ArrowUp')) moveForward += 1;
+              if (pressedKeys.has('KeyS') || pressedKeys.has('ArrowDown')) moveForward -= 1;
+              if (pressedKeys.has('KeyD') || pressedKeys.has('ArrowRight')) moveRight += 1;
+              if (pressedKeys.has('KeyA') || pressedKeys.has('ArrowLeft')) moveRight -= 1;
+              if (touchMoveVecRef.current.active) {
+                moveRight += touchMoveVecRef.current.x;
+                moveForward += touchMoveVecRef.current.y;
+              }
+              if (Math.abs(sem.stickX) > 0.08) moveRight += sem.stickX;
+              if (Math.abs(sem.stickY) > 0.08) moveForward -= sem.stickY;
+
+              stepFirstPersonWalk(moveForward, moveRight, sprint, isAdsWalk);
+
+              if (latest.gameState === 'ESCAPING') {
+                if (sem.west && !lastEscapeGamepadWest) {
+                  startEscapeReload();
+                }
+                lastEscapeGamepadWest = sem.west;
+
+                if (sem.rt && !lastEscapeGamepadRt && escGunPicked) {
+                  triggerEscapeFire();
+                }
+                lastEscapeGamepadRt = sem.rt;
+              }
+            } else {
+              lastEscapeGamepadWest = false;
+              lastEscapeGamepadRt = false;
+              // Seated in chair or car: RT acts as gas pedal when engine is running
+              const gasOrConfirm = sem.confirm || (escapeStage === 'ENGINE_RUNNING' && sem.rt);
+              if (gasOrConfirm && !lastExploreGamepadConfirm) {
+                executeExploreInteraction();
+              }
+              lastExploreGamepadConfirm = gasOrConfirm;
+            }
+
+            if (canWalk) {
+              if (sem.confirm && !lastExploreGamepadConfirm && currentExploreTarget) {
+                executeExploreInteraction();
+              }
+              lastExploreGamepadConfirm = sem.confirm;
+            }
+          } else {
+            lastExploreGamepadConfirm = false;
+            lastEscapeGamepadWest = false;
+            lastEscapeGamepadRt = false;
+            if (canWalk) {
+              let moveForward = 0;
+              let moveRight = 0;
+              const isHoldingGunFoot = latest.gameState === 'ESCAPING' && escGunPicked;
+              const isAdsWalk = isHoldingGunFoot && (escIsAdsMouse || touchAdsActiveRef.current);
+              const sprint = (pressedKeys.has('ShiftLeft') || pressedKeys.has('ShiftRight')) && !isAdsWalk;
+              if (pressedKeys.has('KeyW') || pressedKeys.has('ArrowUp')) moveForward += 1;
+              if (pressedKeys.has('KeyS') || pressedKeys.has('ArrowDown')) moveForward -= 1;
+              if (pressedKeys.has('KeyD') || pressedKeys.has('ArrowRight')) moveRight += 1;
+              if (pressedKeys.has('KeyA') || pressedKeys.has('ArrowLeft')) moveRight -= 1;
+              if (touchMoveVecRef.current.active) {
+                moveRight += touchMoveVecRef.current.x;
+                moveForward += touchMoveVecRef.current.y;
+              }
+              stepFirstPersonWalk(moveForward, moveRight, sprint, isAdsWalk);
+            }
+          }
+
+          if (latest.gameState === 'EXPLORING' && !triggeredCorridorLore && fpPos.z < 16.2 && fpPos.x > 7.6) {
+            triggeredCorridorLore = true;
+            queueSubtitleSequence(EXPLORATION_LORE_CUES.CORRIDOR_ENTRY);
+          }
+
+          // ESCAPE GATE: warn / stop player from walking out corridor unarmed before collecting BOTH revolver + briefcase
+          if (latest.gameState === 'ESCAPING' && escapeStage === 'ON_FOOT' && (!escGunPicked || !escCasePicked) && fpPos.x >= 7.1) {
+            fpPos.x = Math.min(fpPos.x, 7.05);
+            const nowWarn = performance.now();
+            if (nowWarn - escUnarmedWarnedMs > 2800) {
+              escUnarmedWarnedMs = nowWarn;
+              queueSubtitleSequence([
+                {
+                  speaker: 'YOU',
+                  text: !escGunPicked && !escCasePicked
+                    ? "Grab the revolver and the sixty grand before stepping out."
+                    : !escGunPicked
+                      ? "Not walking out there unarmed. Grab the revolver."
+                      : "Grab the sixty grand off the crate first.",
+                  durationMs: 2600,
+                },
+              ]);
+            }
+          }
+
+          // TRIGGER POWER CUT & ARMED AMBUSH AS SOON AS PLAYER STEPS OUT OF DEALER'S ROOM
+          if (
+            latest.gameState === 'ESCAPING' &&
+            escapeStage === 'ON_FOOT' &&
+            !escAmbushTriggered &&
+            escGunPicked &&
+            escCasePicked &&
+            fpPos.x >= 7.65
+          ) {
+            escAmbushTriggered = true;
+            playClubPowerCutSound();
+            clubEnv.setClubAmbushMode(true);
+            ar.cameraShakeIntensity = 0.65;
+            vibrateGamepad('jolt', { duration: 220, weak: 0.75, strong: 0.9 });
+            queueSubtitleSequence([
+              {
+                speaker: 'RIVAL DEALER',
+                text: "He iced the boss and took the case! Cut the lights—drop this bastard!",
+                durationMs: 4400,
+              },
+            ]);
+          }
+
+          // Update camera temporarily so center-dot raycast uses live orientation
+          camera.position.copy(fpPos);
+          camera.rotation.order = 'YXZ';
+          camera.rotation.y = fpYaw;
+          camera.rotation.x = fpPitch;
+          camera.rotation.z = 0;
+          camera.updateMatrixWorld(true);
+          raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+
+          let nextTarget: typeof currentExploreTarget = null;
+          let nextPrompt: { label: string; actionHint: string; interactType: string } | null = null;
+          escCrosshairHostileHover = false;
+
+          if (latest.gameState === 'EXPLORING') {
+            const exploreTargets: THREE.Object3D[] = [
+              clubEnv.doorHitMesh,
+              clubEnv.tableSitHitMesh,
+              ...clubEnv.npcHitMeshes,
+            ];
+            const hits = raycaster.intersectObjects(exploreTargets, false);
+            if (hits.length > 0) {
+              const hit = hits[0];
+              const ud = hit.object.userData;
+              if (ud.interactType === 'STEEL_DOOR' && hit.distance <= 5.2) {
+                nextTarget = { interactType: 'STEEL_DOOR' };
+                nextPrompt = {
+                  label: doorOpenTarget > 0.5 ? 'CLOSE STEEL DOOR' : 'OPEN STEEL DOOR',
+                  actionHint: doorOpenTarget > 0.5 ? 'CLOSE' : 'OPEN',
+                  interactType: 'STEEL_DOOR',
+                };
+              } else if (ud.interactType === 'SIT_TABLE' && hit.distance <= 6.5 && fpPos.x < 7.3) {
+                nextTarget = { interactType: 'SIT_TABLE' };
+                nextPrompt = {
+                  label: 'SIT AT TABLE',
+                  actionHint: 'SIT',
+                  interactType: 'SIT_TABLE',
+                };
+              } else if (ud.interactType === 'NPC' && hit.distance <= 4.6) {
+                const npcRec = clubEnv.npcs.find((n) => n.id === ud.npcId);
+                if (npcRec) {
+                  nextTarget = { interactType: 'NPC', npc: npcRec };
+                  nextPrompt = {
+                    label: `TALK · ${npcRec.label}`,
+                    actionHint: 'TALK',
+                    interactType: 'NPC',
+                  };
+                }
+              }
+            }
+            if (!nextTarget) {
+              const distDoor = Math.hypot(fpPos.x - 7.5, fpPos.z - 3.6);
+              const distSeat = Math.hypot(fpPos.x - 0, fpPos.z - 4.7);
+              if (distDoor < 2.6) {
+                nextTarget = { interactType: 'STEEL_DOOR' };
+                nextPrompt = {
+                  label: doorOpenTarget > 0.5 ? 'CLOSE STEEL DOOR' : 'OPEN STEEL DOOR',
+                  actionHint: doorOpenTarget > 0.5 ? 'CLOSE' : 'OPEN',
+                  interactType: 'STEEL_DOOR',
+                };
+              } else if (distSeat < 2.5 && fpPos.x < 6.5) {
+                nextTarget = { interactType: 'SIT_TABLE' };
+                nextPrompt = {
+                  label: 'SIT AT TABLE',
+                  actionHint: 'SIT',
+                  interactType: 'SIT_TABLE',
+                };
+              }
+            }
+          } else if (escapeStage === 'WAIT_STAND') {
+            nextTarget = { interactType: 'STAND_UP' };
+            nextPrompt = { label: 'STAND UP', actionHint: 'STAND UP', interactType: 'STAND_UP' };
+          } else if (escapeStage === 'ON_FOOT') {
+            if (escAmbushTriggered && escGunPicked) {
+              const aliveMeshes: THREE.Object3D[] = [];
+              for (let i = 0; i < clubEnv.hostiles.length; i++) {
+                const h = clubEnv.hostiles[i];
+                if (h.alive) aliveMeshes.push(h.headHitMesh, h.bodyHitMesh);
+              }
+              if (aliveMeshes.length > 0) {
+                const aimHits = raycaster.intersectObjects(aliveMeshes, false);
+                if (
+                  aimHits.length > 0 &&
+                  aimHits[0].distance <= 45 &&
+                  !clubEnv.segmentBlockedByWall(fpPos.x, fpPos.z, aimHits[0].point.x, aimHits[0].point.z, doorOpenProgress, exitDoorOpenProgress)
+                ) {
+                  escCrosshairHostileHover = true;
+                }
+              }
+            }
+
+            const activeDroppedMeshes: THREE.Object3D[] = [];
+            for (let i = 0; i < clubEnv.droppedRevolvers.length; i++) {
+              const dr = clubEnv.droppedRevolvers[i];
+              if (dr.active && !dr.looted && dr.ammoRemaining > 0) {
+                activeDroppedMeshes.push(dr.hitMesh);
+              }
+            }
+
+            const escTargets: THREE.Object3D[] = [
+              ...(escGunPicked ? [] : [revolverPickupHitMesh]),
+              ...(escCasePicked ? [] : [clubEnv.suitcaseHitMesh]),
+              ...activeDroppedMeshes,
+              clubEnv.doorHitMesh,
+              clubEnv.exitDoorHitMesh,
+              clubEnv.carDoorHitMesh,
+            ];
+            const hits = raycaster.intersectObjects(escTargets, false);
+            const gunWorldPos = new THREE.Vector3();
+            gunGroup.getWorldPosition(gunWorldPos);
+            const aliveLeft = clubEnv.hostiles.filter((h) => h.alive).length;
+
+            if (hits.length > 0) {
+              const hit = hits[0];
+              const ud = hit.object.userData;
+              if (ud.interactType === 'REVOLVER' && !escGunPicked && hit.distance <= 4.6) {
+                nextTarget = { interactType: 'REVOLVER' };
+                nextPrompt = { label: 'GRAB REVOLVER', actionHint: 'GRAB', interactType: 'REVOLVER' };
+              } else if (ud.interactType === 'DROPPED_REVOLVER' && hit.distance <= 3.8) {
+                const dropRec = clubEnv.droppedRevolvers.find((d) => d.id === ud.droppedId && d.active && !d.looted);
+                if (dropRec) {
+                  nextTarget = { interactType: 'DROPPED_REVOLVER', droppedRevolver: dropRec };
+                  nextPrompt = {
+                    label: `LOOT .38 ROUNDS (+${dropRec.ammoRemaining})`,
+                    actionHint: 'LOOT',
+                    interactType: 'DROPPED_REVOLVER',
+                  };
+                }
+              } else if (ud.interactType === 'SUITCASE' && !escCasePicked && hit.distance <= 4.8) {
+                nextTarget = { interactType: 'SUITCASE' };
+                nextPrompt = { label: 'CLOSE & GRAB BRIEFCASE', actionHint: 'GRAB', interactType: 'SUITCASE' };
+              } else if (ud.interactType === 'STEEL_DOOR' && hit.distance <= 5.2) {
+                nextTarget = { interactType: 'STEEL_DOOR' };
+                nextPrompt = {
+                  label: !escGunPicked || !escCasePicked
+                    ? 'GRAB GUN & BRIEFCASE FIRST'
+                    : doorOpenTarget > 0.5 ? 'CLOSE STEEL DOOR' : 'OPEN STEEL DOOR',
+                  actionHint: doorOpenTarget > 0.5 ? 'CLOSE' : 'OPEN',
+                  interactType: 'STEEL_DOOR',
+                };
+              } else if (ud.interactType === 'EXIT_DOORS' && hit.distance <= 5.6 && exitDoorOpenTarget < 0.5) {
+                nextTarget = { interactType: 'EXIT_DOORS' };
+                nextPrompt = {
+                  label: !escGunPicked || !escCasePicked
+                    ? 'GRAB GUN & BRIEFCASE FIRST'
+                    : aliveLeft > 0
+                      ? `CLEAR HOSTILES FIRST (${aliveLeft} LEFT)`
+                      : 'PUSH EXIT DOORS',
+                  actionHint: 'EXIT',
+                  interactType: 'EXIT_DOORS',
+                };
+              } else if (ud.interactType === 'CAR_DOOR' && hit.distance <= 5.2 && fpPos.z >= 44.0) {
+                nextTarget = { interactType: 'CAR_DOOR' };
+                nextPrompt = {
+                  label: aliveLeft > 0
+                    ? `CLEAR HOSTILES FIRST (${aliveLeft} LEFT)`
+                    : escCasePicked && escGunPicked
+                      ? 'OPEN DOOR & ENTER CAR'
+                      : 'GRAB GUN & BRIEFCASE FIRST',
+                  actionHint: 'ENTER',
+                  interactType: 'CAR_DOOR',
+                };
+              }
+            }
+            if (!nextTarget) {
+              const distGun = Math.hypot(fpPos.x - gunWorldPos.x, fpPos.z - gunWorldPos.z);
+              const distCase = Math.hypot(fpPos.x - 3.85, fpPos.z - -2.25);
+              const distDoor = Math.hypot(fpPos.x - 7.5, fpPos.z - 3.6);
+              const distExit = Math.hypot(fpPos.x - 0, fpPos.z - 44.0);
+              const distCar = Math.hypot(fpPos.x - -2.35, fpPos.z - 48.2);
+              let closestDrop: DroppedRevolverRecord | null = null;
+              let closestDropDist = 2.4;
+              for (let i = 0; i < clubEnv.droppedRevolvers.length; i++) {
+                const dr = clubEnv.droppedRevolvers[i];
+                if (!dr.active || dr.looted || dr.ammoRemaining <= 0) continue;
+                const dDist = Math.hypot(fpPos.x - dr.pos.x, fpPos.z - dr.pos.z);
+                if (dDist < closestDropDist) {
+                  closestDropDist = dDist;
+                  closestDrop = dr;
+                }
+              }
+              if (!escGunPicked && distGun < 2.65) {
+                nextTarget = { interactType: 'REVOLVER' };
+                nextPrompt = { label: 'GRAB REVOLVER', actionHint: 'GRAB', interactType: 'REVOLVER' };
+              } else if (!escCasePicked && distCase < 2.75) {
+                nextTarget = { interactType: 'SUITCASE' };
+                nextPrompt = { label: 'CLOSE & GRAB BRIEFCASE', actionHint: 'GRAB', interactType: 'SUITCASE' };
+              } else if (closestDrop) {
+                nextTarget = { interactType: 'DROPPED_REVOLVER', droppedRevolver: closestDrop };
+                nextPrompt = {
+                  label: `LOOT .38 ROUNDS (+${closestDrop.ammoRemaining})`,
+                  actionHint: 'LOOT',
+                  interactType: 'DROPPED_REVOLVER',
+                };
+              } else if (distDoor < 2.6) {
+                nextTarget = { interactType: 'STEEL_DOOR' };
+                nextPrompt = {
+                  label: !escGunPicked || !escCasePicked
+                    ? 'GRAB GUN & BRIEFCASE FIRST'
+                    : doorOpenTarget > 0.5 ? 'CLOSE STEEL DOOR' : 'OPEN STEEL DOOR',
+                  actionHint: doorOpenTarget > 0.5 ? 'CLOSE' : 'OPEN',
+                  interactType: 'STEEL_DOOR',
+                };
+              } else if (exitDoorOpenTarget < 0.5 && distExit < 3.1) {
+                nextTarget = { interactType: 'EXIT_DOORS' };
+                nextPrompt = {
+                  label: !escGunPicked || !escCasePicked
+                    ? 'GRAB GUN & BRIEFCASE FIRST'
+                    : aliveLeft > 0
+                      ? `CLEAR HOSTILES FIRST (${aliveLeft} LEFT)`
+                      : 'PUSH EXIT DOORS',
+                  actionHint: 'EXIT',
+                  interactType: 'EXIT_DOORS',
+                };
+              } else if (fpPos.z >= 44.0 && distCar < 2.9) {
+                nextTarget = { interactType: 'CAR_DOOR' };
+                nextPrompt = {
+                  label: aliveLeft > 0
+                    ? `CLEAR HOSTILES FIRST (${aliveLeft} LEFT)`
+                    : escCasePicked && escGunPicked
+                      ? 'OPEN DOOR & ENTER CAR'
+                      : 'GRAB GUN & BRIEFCASE FIRST',
+                  actionHint: 'ENTER',
+                  interactType: 'CAR_DOOR',
+                };
+              }
+            }
+          } else if (escapeStage === 'IN_CAR_OFF') {
+            nextTarget = { interactType: 'CAR_IGNITION' };
+            nextPrompt = { label: 'TURN IGNITION KEY', actionHint: 'START', interactType: 'CAR_IGNITION' };
+          } else if (escapeStage === 'ENGINE_RUNNING') {
+            nextTarget = { interactType: 'CAR_SHIFTER' };
+            nextPrompt = { label: 'SHIFT TO DRIVE & GO', actionHint: 'DRIVE', interactType: 'CAR_SHIFTER' };
+          }
+
+          currentExploreTarget = nextTarget;
+          const promptKey = nextPrompt ? `${nextPrompt.interactType}:${nextPrompt.label}` : '';
+          if (promptKey !== lastExplorePromptKey) {
+            lastExplorePromptKey = promptKey;
+            setExplorePrompt(nextPrompt);
+          }
+        }
       }
 
       // Also detect if roundsSurvived increments while in game
@@ -4637,10 +6717,10 @@ export function Arena3D({
       bulbMesh.rotation.z = Math.sin(time * 0.7) * 0.08;
       wireMesh.rotation.z = Math.sin(time * 0.7) * 0.04;
 
-      // Fixed baseline lighting (100% brightness)
+      // Fixed baseline lighting calibrated across all quality presets
       const bMult = 1.0;
-      ambientLight.intensity = 1.2 * bMult;
-      fillLight.intensity = 1.5 * bMult;
+      ambientLight.intensity = 0.95 * bMult;
+      fillLight.intensity = 1.15 * bMult;
 
       // Dim light flickering
       if (Math.random() < 0.012 * deltaScale) {
@@ -4696,11 +6776,13 @@ export function Arena3D({
 
       // Check if the gun barrel needs to show as sawed-off (double damage active or active scalpel cut)
       const isCuttingScalpel = ar.activeItemAnimType === 'SCALPEL';
-      if (!latest.doubleDamageActive && !isCuttingScalpel) {
+      if ((!latest.doubleDamageActive && !isCuttingScalpel) || latest.gameState === 'ESCAPING') {
         animRef.current.isSawedOff = false;
         animRef.current.hasSpawnedSeveredBarrel = false;
       }
-      const isSawedActive = !!latest.doubleDamageActive || (isCuttingScalpel && animRef.current.isSawedOff);
+      const isSawedActive =
+        latest.gameState !== 'ESCAPING' &&
+        (!!latest.doubleDamageActive || (isCuttingScalpel && animRef.current.isSawedOff));
       if (animRef.current.gunBarrelFrontGroup) {
         animRef.current.gunBarrelFrontGroup.visible = !isSawedActive;
       }
@@ -4900,7 +6982,15 @@ export function Arena3D({
         const msgLower = latest.message.toLowerCase();
         const subLower = (latest.subMessage || "").toLowerCase();
         
-        const isBlankOutcome = msgLower.includes("empty") || msgLower.includes("click") || subLower.includes("empty") || subLower.includes("click");
+        const isBlankOutcome =
+          msgLower.includes("empty") ||
+          msgLower.includes("click") ||
+          msgLower.includes("dry") ||
+          msgLower.includes("blank") ||
+          subLower.includes("empty") ||
+          subLower.includes("click") ||
+          subLower.includes("dry") ||
+          subLower.includes("blank");
         const playerIsDead = latest.gameState === 'GAME_OVER' && latest.player.health <= 0;
         
         // 1. Explicit message instructions to smile or stretch grin
@@ -5226,8 +7316,8 @@ export function Arena3D({
         return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis));
       };
 
-      const stepPlayerDeathGunFall = () => {
-        if (!ar.isPlayerDeathGunDropping) return;
+      const stepDeathGunFall = () => {
+        if (!ar.isPlayerDeathGunDropping && !ar.isDealerDeathGunDropping) return;
         if (!ar.gunFallSettled) {
           const isSawedFall = !!latest.doubleDamageActive || ar.isSawedOff;
           const tipZ = isSawedFall ? 0.38 : 0.90;
@@ -5294,10 +7384,10 @@ export function Arena3D({
                 if (vContactY < -0.02) {
                   const impactSpeed = -vContactY;
                   const restitution =
-                    impactSpeed < 0.72 || ar.gunFallBounceCount >= 3
+                    impactSpeed < 0.72 || (!overTableXZ && ar.gunFallBounceCount >= 3)
                       ? 0
                       : overTableXZ
-                        ? Math.max(0, 0.22 - ar.gunFallBounceCount * 0.08)
+                        ? 0.22
                         : Math.max(0, 0.28 - ar.gunFallBounceCount * 0.10);
 
                   const denom = invMass + invInertia * (r.x * r.x + r.z * r.z);
@@ -5327,31 +7417,46 @@ export function Arena3D({
                     ar.gunFallAngVel.z += -r.y * fx * invInertia * 0.75;
                   }
 
-                  // Hard-capped clatter audio: at most 3 distinct impacts within 1.8s, never endlessly repeating
+                  // Hard-capped clatter audio: at most 1 table-edge graze + 3 concrete floor impacts, never endlessly repeating
                   const nowImpactMs = Date.now();
-                  const minImpactThreshold = ar.gunFallBounceCount === 0 ? 0.58 : 0.92;
-                  const minClatterGapMs = 95 + ar.gunFallBounceCount * 45;
-                  if (
-                    ar.gunFallBounceCount < 3 &&
-                    fallElapsedMs < 1800 &&
-                    impactSpeed > minImpactThreshold &&
-                    nowImpactMs - ar.gunFallLastClatterMs > minClatterGapMs
-                  ) {
-                    ar.gunFallLastClatterMs = nowImpactMs;
-                    const soundIntensity = Math.min(1.05, impactSpeed / 6.2);
-                    if (overTableXZ) {
+                  if (overTableXZ) {
+                    if (
+                      !ar.gunFallTableBounced &&
+                      fallElapsedMs < 2400 &&
+                      impactSpeed > 0.58 &&
+                      nowImpactMs - ar.gunFallLastClatterMs > 95
+                    ) {
+                      ar.gunFallLastClatterMs = nowImpactMs;
+                      ar.gunFallTableBounced = true;
                       playGunDropSound();
-                    } else {
-                      playGunFloorClatter(soundIntensity, ar.gunFallBounceCount);
-                    }
-                    if (impactSpeed > 1.8 && ar.gunFallBounceCount === 0) {
-                      vibrateGamepad('jolt', { duration: 65, weak: 0.35, strong: 0.45 });
-                      spawnParticles(wp.clone(), 0x888888, 6, 0.13, 0.0025, 'SPARK');
-                      if (ar.gunBloodyUntil > nowImpactMs) {
-                        spawnParticles(wp.clone(), 0x2a0000, 10, 0.10, 0.003, 'BLOOD');
+                      if (impactSpeed > 1.6) {
+                        spawnParticles(wp.clone(), 0x888888, 5, 0.12, 0.0025, 'SPARK');
+                        if (ar.gunBloodyUntil > nowImpactMs) {
+                          spawnParticles(wp.clone(), 0x2a0000, 8, 0.09, 0.003, 'BLOOD');
+                        }
                       }
                     }
-                    ar.gunFallBounceCount++;
+                  } else {
+                    const minImpactThreshold = ar.gunFallBounceCount === 0 ? 0.58 : 0.92;
+                    const minClatterGapMs = 95 + ar.gunFallBounceCount * 45;
+                    if (
+                      ar.gunFallBounceCount < 3 &&
+                      fallElapsedMs < 2400 &&
+                      impactSpeed > minImpactThreshold &&
+                      nowImpactMs - ar.gunFallLastClatterMs > minClatterGapMs
+                    ) {
+                      ar.gunFallLastClatterMs = nowImpactMs;
+                      const soundIntensity = Math.min(1.05, impactSpeed / 6.2);
+                      playGunFloorClatter(soundIntensity, ar.gunFallBounceCount);
+                      if (impactSpeed > 1.8 && ar.gunFallBounceCount === 0) {
+                        vibrateGamepad('jolt', { duration: 65, weak: 0.35, strong: 0.45 });
+                        spawnParticles(wp.clone(), 0x888888, 6, 0.13, 0.0025, 'SPARK');
+                        if (ar.gunBloodyUntil > nowImpactMs) {
+                          spawnParticles(wp.clone(), 0x2a0000, 10, 0.10, 0.003, 'BLOOD');
+                        }
+                      }
+                      ar.gunFallBounceCount++;
+                    }
                   }
                 }
               }
@@ -5383,8 +7488,8 @@ export function Arena3D({
 
           if (
             ar.gunFallSettleFrames >= 6 ||
-            (hadFloorContact && fallElapsedMs > 1700) ||
-            fallElapsedMs > 2800
+            (hadFloorContact && fallElapsedMs > 2200) ||
+            fallElapsedMs > 3000
           ) {
             ar.gunFallSettled = true;
             ar.gunFallVel.set(0, 0, 0);
@@ -5402,6 +7507,7 @@ export function Arena3D({
         ar.isPlayerDeathGunDropping = true;
         ar.gunFallSettled = false;
         ar.gunFallBounceCount = 0;
+        ar.gunFallTableBounced = false;
         ar.gunFallSettleFrames = 0;
         ar.gunFallLastClatterMs = 0;
         ar.gunFallStartTime = Date.now();
@@ -5419,15 +7525,51 @@ export function Arena3D({
         );
       };
 
+      const initDealerDeathGunDrop = () => {
+        ar.isDealerDeathGunDropping = true;
+        ar.gunFallSettled = false;
+        ar.gunFallBounceCount = 0;
+        ar.gunFallTableBounced = false;
+        ar.gunFallSettleFrames = 0;
+        ar.gunFallLastClatterMs = 0;
+        ar.gunFallStartTime = Date.now();
+        ar.gunFallPos.copy(gunGroup.position);
+        ar.gunFallQuat.copy(gunGroup.quaternion);
+        ar.gunFallVel.set(
+          (Math.random() > 0.5 ? 1 : -1) * (0.55 + Math.random() * 0.45),
+          0.68 + Math.random() * 0.28,
+          -3.65 - Math.random() * 0.55
+        );
+        ar.gunFallAngVel.set(
+          -3.6 + (Math.random() - 0.5) * 2.4,
+          (Math.random() - 0.5) * 4.5,
+          (Math.random() > 0.5 ? 1 : -1) * (5.6 + Math.random() * 2.4)
+        );
+      };
+
       if (latest.player.health > 0) {
         if (ar.isPlayerDeathGunDropping) {
           ar.isPlayerDeathGunDropping = false;
           ar.gunFallSettled = false;
           ar.gunFallBounceCount = 0;
+          ar.gunFallTableBounced = false;
           ar.gunFallSettleFrames = 0;
         }
         if (latest.gameState !== 'SHOOTING') {
           ar.wasPlayerSelfLiveShot = false;
+        }
+      }
+
+      if (latest.dealer.health > 0) {
+        if (ar.isDealerDeathGunDropping) {
+          ar.isDealerDeathGunDropping = false;
+          ar.gunFallSettled = false;
+          ar.gunFallBounceCount = 0;
+          ar.gunFallTableBounced = false;
+          ar.gunFallSettleFrames = 0;
+        }
+        if (latest.gameState !== 'SHOOTING') {
+          ar.wasDealerSelfLiveShot = false;
         }
       }
 
@@ -5446,6 +7588,8 @@ export function Arena3D({
           ar.animIsLive = latest.chambers[latest.currentChamberIndex]?.isLive || false;
           ar.wasPlayerSelfLiveShot =
             ar.animShooter === 'player' && ar.animTarget === 'player' && ar.animIsLive;
+          ar.wasDealerSelfLiveShot =
+            ar.animShooter === 'dealer' && ar.animTarget === 'dealer' && ar.animIsLive;
         }
 
         updateChambersState(latest.chambers, null);
@@ -5736,7 +7880,7 @@ export function Arena3D({
           // --- RECOIL SETTLE AND RETURNING HOME ---
           const recoilAge = Math.max(0, elapsedMs - 1800);
 
-          // On lethal self-shot by the player, limp fingers release the revolver right after the recoil jolt
+          // On lethal self-shot by the player or dealer, limp fingers release the revolver right after the recoil jolt
           if (
             !ar.isPlayerDeathGunDropping &&
             ar.animShooter === 'player' &&
@@ -5749,8 +7893,20 @@ export function Arena3D({
             initPlayerDeathGunDrop();
           }
 
-          if (ar.isPlayerDeathGunDropping) {
-            stepPlayerDeathGunFall();
+          if (
+            !ar.isDealerDeathGunDropping &&
+            ar.animShooter === 'dealer' &&
+            ar.animTarget === 'dealer' &&
+            ar.hasDischarged &&
+            ar.lastFireIsLive &&
+            latest.dealer.health <= 0 &&
+            recoilAge >= 65
+          ) {
+            initDealerDeathGunDrop();
+          }
+
+          if (ar.isPlayerDeathGunDropping || ar.isDealerDeathGunDropping) {
+            stepDeathGunFall();
           } else if (recoilAge < 520) {
             const barrelForwardWorld = new THREE.Vector3(0, 0, 1).applyQuaternion(finalAimQuat).normalize();
             const gunRightWorld = new THREE.Vector3(1, 0, 0).applyQuaternion(finalAimQuat).normalize();
@@ -5832,11 +7988,13 @@ export function Arena3D({
 
         // Maintain barrel visibility based on sawed-off / double damage state
         const isCuttingScalpelResting = ar.activeItemAnimType === 'SCALPEL';
-        if (!latest.doubleDamageActive && !isCuttingScalpelResting) {
+        if ((!latest.doubleDamageActive && !isCuttingScalpelResting) || latest.gameState === 'ESCAPING') {
           ar.isSawedOff = false;
           ar.hasSpawnedSeveredBarrel = false;
         }
-        const isSawedActiveResting = !!latest.doubleDamageActive || (isCuttingScalpelResting && ar.isSawedOff);
+        const isSawedActiveResting =
+          latest.gameState !== 'ESCAPING' &&
+          (!!latest.doubleDamageActive || (isCuttingScalpelResting && ar.isSawedOff));
         if (ar.gunBarrelFrontGroup) {
           ar.gunBarrelFrontGroup.visible = !isSawedActiveResting;
         }
@@ -5850,9 +8008,24 @@ export function Arena3D({
           initPlayerDeathGunDrop();
         }
 
-        if (ar.isPlayerDeathGunDropping && latest.player.health <= 0 && latest.gameState !== 'MENU' && latest.gameState !== 'LOADING') {
-          stepPlayerDeathGunFall();
-        } else if (!isGunControlledByItem && latest.gameState !== 'LOADING') {
+        if (
+          !ar.isDealerDeathGunDropping &&
+          latest.gameState === 'GAME_OVER' &&
+          latest.dealer.health <= 0 &&
+          ar.wasDealerSelfLiveShot
+        ) {
+          initDealerDeathGunDrop();
+        }
+
+        if (
+          ((ar.isPlayerDeathGunDropping && latest.player.health <= 0) ||
+            (ar.isDealerDeathGunDropping && (latest.dealer.health <= 0 || (latest.gameState === 'ESCAPING' && !escGunPicked)))) &&
+          latest.gameState !== 'MENU' &&
+          latest.gameState !== 'LOADING' &&
+          latest.gameState !== 'VICTORY'
+        ) {
+          stepDeathGunFall();
+        } else if (!isGunControlledByItem && latest.gameState !== 'LOADING' && latest.gameState !== 'ESCAPING') {
           // Perfectly flat wooden table top resting orientation via quaternion slerp (prevents Euler gimbal spinning)
           gunGroup.position.lerp(initialGunPos, damp(0.16));
           gunGroup.quaternion.slerp(initialGunQuat, damp(0.18));
@@ -5972,20 +8145,9 @@ export function Arena3D({
       // --- IMMERSIVE REALISTIC ITEM ANIMATIONS ENGINE ---
       if (latest.gameState === 'ITEM_USE') {
         if (!ar.activeItemAnimType) {
-          // Parse which item is being used from latest.message
-          // Format is: "You used MIRROR." or "The Dealer used MIRROR."
-          const msg = latest.message;
-          const userStr = msg.includes("The Dealer") ? 'dealer' : 'player';
-          
-          let foundType: ItemType | null = null;
-          const itemsList: ItemType[] = ['MIRROR', 'PLIERS', 'WHISKEY', 'TOURNIQUET', 'PENTAGRAM', 'CIGARETTE', 'SCALPEL', 'DEFIBRILLATOR', 'SYRINGE', 'RAZORBLADE', 'MEDKIT'];
-          for (const item of itemsList) {
-            if (msg.includes(item)) {
-              foundType = item;
-              break;
-            }
-          }
-          
+          const foundType: ItemType | null = latest.activeItemType || null;
+          const userStr: 'player' | 'dealer' = latest.activeItemUser || 'player';
+
           if (foundType) {
             ar.activeItemAnimType = foundType;
             ar.hasEjectedPliers = false;
@@ -6357,9 +8519,8 @@ export function Arena3D({
                 vibrateGamepad('rumble', { duration: 140, weak: 0.9, strong: 0.35 });
                 spawnParticles(cylinderRimWorld, 0xdd8833, 10, 0.09, 0.002, 'SPARK');
 
-                const brassGeo = new THREE.CylinderGeometry(0.022, 0.022, 0.12, 8);
-                const brassMatOnEject = new THREE.MeshStandardMaterial({ color: 0xcca300, metalness: 0.9, roughness: 0.2 });
-                const brassC = new THREE.Mesh(brassGeo, brassMatOnEject);
+                const brassC = new THREE.Mesh(unitShellCylinderGeo, sharedBrassShellMat);
+                brassC.scale.set(0.044, 0.12, 0.044);
                 brassC.position.copy(cylinderRimWorld);
                 scene.add(brassC);
 
@@ -8641,24 +10802,14 @@ export function Arena3D({
               if (pt.type === 'DEBRIS' && pt.mesh.userData?.itemType === 'WHISKEY' && pt.bounceCount === 0) {
                 import('../audio').then(a => a.playGlassBreakSound());
                 
-                // Realistically shatter into glass shards
+                // Realistically shatter into glass shards using pre-warmed geometry & material (zero pipeline stalls)
                 const numShards = 8 + Math.floor(Math.random() * 8);
-                const glassMat = new THREE.MeshStandardMaterial({
-                  color: 0x4a2a10,
-                  roughness: 0.1,
-                  metalness: 0.1,
-                  transparent: true,
-                  opacity: 0.8
-                });
-                
                 for (let s = 0; s < numShards; s++) {
-                  // Random shard geometry
                   const w = 0.02 + Math.random() * 0.06;
                   const h = 0.02 + Math.random() * 0.08;
                   const d = 0.01 + Math.random() * 0.03;
-                  const shardGeo = new THREE.BoxGeometry(w, h, d);
-                  // Give it some random jagged vertices if possible, but box is fine if rotated
-                  const shardMesh = new THREE.Mesh(shardGeo, glassMat);
+                  const shardMesh = new THREE.Mesh(unitBoxGeo, sharedGlassShardMat);
+                  shardMesh.scale.set(w, h, d);
                   shardMesh.position.copy(pt.mesh.position);
                   shardMesh.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
                   
@@ -8775,7 +10926,12 @@ export function Arena3D({
             alpha = Math.pow(1.0 - (ageRatio - 0.12) / 0.88, 1.6);
           }
 
-          if (pt.mesh.material && 'opacity' in pt.mesh.material) {
+          if (
+            pt.mesh.material &&
+            !Array.isArray(pt.mesh.material) &&
+            'opacity' in pt.mesh.material &&
+            pt.mesh.material.userData?.smokePoolTier
+          ) {
             const baseOp = pt.mesh.userData.baseOpacity || 0.12;
             (pt.mesh.material as THREE.Material).opacity = Math.max(0, baseOp * alpha);
           }
@@ -8805,34 +10961,7 @@ export function Arena3D({
           const fadeStartLife = pt.maxLife * 0.8;
           if (pt.life > fadeStartLife) {
             const fade = Math.max(0, 1.0 - (pt.life - fadeStartLife) / (pt.maxLife - fadeStartLife));
-            pt.mesh.traverse((child) => {
-              if ((child as THREE.Mesh).isMesh) {
-                const cMesh = child as THREE.Mesh;
-                if (cMesh.material) {
-                  const applyFade = (mat: THREE.Material, idx?: number) => {
-                    if (!mat.userData.isFadingClone) {
-                      const clonedMat = mat.clone();
-                      clonedMat.userData.isFadingClone = true;
-                      if (idx !== undefined && Array.isArray(cMesh.material)) {
-                        cMesh.material[idx] = clonedMat;
-                      } else {
-                        cMesh.material = clonedMat;
-                      }
-                      mat = clonedMat;
-                    }
-                    mat.transparent = true;
-                    mat.opacity = fade;
-                  };
-
-                  if (Array.isArray(cMesh.material)) {
-                    cMesh.material.forEach((m, i) => applyFade(m, i));
-                  } else {
-                    applyFade(cMesh.material as THREE.Material);
-                  }
-                }
-              }
-            });
-            
+            // Smoothly shrink to zero without cloning materials or flipping transparent (avoids synchronous WebGPU pipeline compiles)
             if (pt.mesh.userData.baseScaleBeforeFadeX === undefined) {
               pt.mesh.userData.baseScaleBeforeFadeX = pt.mesh.scale.x;
               pt.mesh.userData.baseScaleBeforeFadeY = pt.mesh.scale.y;
@@ -8857,6 +10986,8 @@ export function Arena3D({
           if (pt.mesh.userData?.isPooled) {
             pt.mesh.visible = false;
             airborneBloodPool.push(pt.mesh);
+          } else if (pt.type === 'SMOKE') {
+            releaseSmokeMat(pt.mesh.material);
           } else {
             if (pt.mesh.geometry && !sharedGeometries.has(pt.mesh.geometry)) {
               pt.mesh.geometry.dispose();
@@ -8881,7 +11012,7 @@ export function Arena3D({
 
       // --- CAMERA DECELERATIONS AND SHAKE KICKS ---
       // --- PLAYER DEATH ANIMATION: INSTANT HEAVY PHYSICS & RAGDOLL POV COLLAPSE ---
-      if (latest.player.health <= 0) {
+      if (latest.player.health <= 0 && !ar.wasEscapeCombatDeath) {
         if (ar.deathAnimStartTime === 0) {
           ar.deathAnimStartTime = Date.now();
           // Instant visceral blood spray burst right in front of POV camera
@@ -8997,7 +11128,811 @@ export function Arena3D({
           camera.rotation.x = -0.20 + mouseLookY * 0.15;
           ar.lookTargetY = 0.05 + mouseLookY * 0.25;
         }
+      } else if (latest.player.health <= 0 && ar.wasEscapeCombatDeath) {
+        // Settled on-the-spot club/corridor floor ragdoll pose during GAME_OVER overlay
+        ar.smoothMouseX += (mouse.x - ar.smoothMouseX) * damp(0.03);
+        ar.smoothMouseY += (mouse.y - ar.smoothMouseY) * damp(0.03);
+        camera.position.set(
+          ar.escapeDeathPos.x + ar.smoothMouseX * 0.06,
+          -0.68 + ar.smoothMouseY * 0.03,
+          ar.escapeDeathPos.z
+        );
+        camera.rotation.order = 'YXZ';
+        camera.rotation.y = ar.escapeDeathYaw + ar.smoothMouseX * 0.04;
+        camera.rotation.x = ar.escapeDeathPitch - 0.18 + ar.smoothMouseY * 0.05;
+        camera.rotation.z = -1.48 + ar.smoothMouseX * 0.06;
+        clubEnv.updateHostilesVisuals(time, rawDt, camera.position, escAmbushTriggered);
+      } else if (latest.gameState === 'ESCAPING') {
+        if (cursorEl) cursorEl.style.display = 'none';
+        const stT = (performance.now() - escapeStageStartMs) / 1000;
+        const smooth = (a: number, b: number, x: number) => {
+          const u = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1);
+          return u * u * (3 - 2 * u);
+        };
+        const carX = clubEnv.getawayCarGroup.position.x;
+        const carY = clubEnv.getawayCarGroup.position.y;
+        const carZ = clubEnv.getawayCarGroup.position.z;
+        const cabinEyePos = new THREE.Vector3(carX - 0.28, carY + 1.26, carZ - 0.44);
+        const lookTarget = stateRef.current.lookTargetVec || new THREE.Vector3(0, 0.58, -0.45);
+
+        if (escapeStage === 'PUT_GUN_DOWN') {
+          if (!escIntroSub && stT >= 0.04) {
+            escIntroSub = true;
+            queueSubtitleSequence([{ speaker: 'YOU', text: "He's down. Stand up, take the gun and the cash.", durationMs: 2400 }]);
+          }
+          const p = smooth(0.05, 0.68, stT);
+          const fromPos = escapeGunStartPos.y < 0.45
+            ? new THREE.Vector3(0.05, 0.92, 0.35)
+            : escapeGunStartPos;
+          const gPos = new THREE.Vector3().lerpVectors(fromPos, initialGunPos, p);
+          gPos.y += Math.sin(p * Math.PI) * 0.14;
+          gunGroup.position.copy(gPos);
+          gunGroup.quaternion.slerpQuaternions(escapeGunStartQuat, initialGunQuat, p);
+          cylinderSwingGroup.rotation.z = THREE.MathUtils.damp(cylinderSwingGroup.rotation.z, 0, 14.0, rawDt);
+          hammerPivotGroup.rotation.x = THREE.MathUtils.damp(hammerPivotGroup.rotation.x, 0, 14.0, rawDt);
+          if (stT >= 0.58 && !escGunDown) {
+            escGunDown = true;
+            playGunDropSound();
+          }
+          const camP = smooth(0, 0.85, stT);
+          camera.position.lerpVectors(escapeCamStartPos, new THREE.Vector3(0, 3.32, 5.38), camP);
+          lookTarget.lerpVectors(escapeLookStart, new THREE.Vector3(0, 0.58, -0.45), smooth(0, 0.72, stT));
+          camera.rotation.order = 'XYZ';
+          camera.lookAt(lookTarget);
+
+          if (stT >= 0.92) {
+            fpPos.set(0, 3.32, 5.38);
+            fpYaw = 0;
+            fpPitch = -0.43;
+            escapeStage = 'WAIT_STAND';
+            setEscapeStageUi('WAIT_STAND');
+          }
+        } else if (escapeStage === 'WAIT_STAND') {
+          if (!ar.isDealerDeathGunDropping) {
+            gunGroup.position.copy(initialGunPos);
+            gunGroup.quaternion.copy(initialGunQuat);
+          }
+          fpPos.set(0, 3.32, 5.38);
+          camera.position.copy(fpPos);
+          camera.rotation.order = 'YXZ';
+          camera.rotation.y = fpYaw;
+          camera.rotation.x = fpPitch;
+          camera.rotation.z = 0;
+        } else if (escapeStage === 'STANDING_UP') {
+          if (!ar.isDealerDeathGunDropping) {
+            gunGroup.position.copy(initialGunPos);
+            gunGroup.quaternion.copy(initialGunQuat);
+          }
+          const s = smooth(0, 0.72, stT);
+          fpPos.lerpVectors(escapeActionStartPos, new THREE.Vector3(0.95, STANDING_EYE_Y, 4.45), s);
+          camera.position.copy(fpPos);
+          camera.rotation.order = 'YXZ';
+          camera.rotation.y = THREE.MathUtils.lerp(escapeActionStartYaw, -0.41, s);
+          camera.rotation.x = THREE.MathUtils.lerp(escapeActionStartPitch, -0.14, s);
+          camera.rotation.z = 0;
+
+          if (stT >= 0.56 && !escStandUpFootPlanted) {
+            escStandUpFootPlanted = true;
+            playFootstepSound('concrete', { heavy: true, pan: 0.1 });
+          }
+
+          if (stT >= 0.74) {
+            fpPos.set(0.95, STANDING_EYE_Y, 4.45);
+            fpYaw = -0.41;
+            fpPitch = -0.14;
+            fpVelX = 0;
+            fpVelZ = 0;
+            fpStrideDist = 0;
+            fpStepAccum = 0.78;
+            fpStepIsRight = true;
+            escapeStage = 'ON_FOOT';
+            setEscapeStageUi('ON_FOOT');
+            queueSubtitleSequence([{ speaker: 'YOU', text: "Grab the revolver and the cash before stepping out.", durationMs: 3200 }]);
+          }
+        } else if (escapeStage === 'ON_FOOT') {
+          if (escCombatDead) {
+            if (escDeathStartMs === 0) escDeathStartMs = performance.now();
+            const rawEscDeath = (performance.now() - escDeathStartMs) / 1000;
+            const fwdDropX = -Math.sin(ar.escapeDeathYaw) * 0.38;
+            const fwdDropZ = -Math.cos(ar.escapeDeathYaw) * 0.38;
+
+            camera.rotation.order = 'YXZ';
+            if (rawEscDeath < 0.24) {
+              // Phase 1: Kinetic shot stagger & knees buckle on the spot
+              const t1 = rawEscDeath / 0.24;
+              const ease1 = t1 * t1;
+              camera.position.set(
+                fpPos.x,
+                THREE.MathUtils.lerp(STANDING_EYE_Y, STANDING_EYE_Y - 0.55, ease1),
+                fpPos.z
+              );
+              camera.rotation.y = ar.escapeDeathYaw;
+              camera.rotation.x = ar.escapeDeathPitch + 0.24 * ease1;
+              camera.rotation.z = -0.20 * ease1;
+            } else if (rawEscDeath < 0.92) {
+              // Phase 2: Heavy gravitational collapse straight down onto the club floor
+              const t2 = (rawEscDeath - 0.24) / 0.68;
+              const ease2 = Math.pow(t2, 2.2);
+              const curX = THREE.MathUtils.lerp(fpPos.x, ar.escapeDeathPos.x, ease2);
+              const curZ = THREE.MathUtils.lerp(fpPos.z, ar.escapeDeathPos.z, ease2);
+              camera.position.set(
+                curX,
+                THREE.MathUtils.lerp(STANDING_EYE_Y - 0.55, -0.68, ease2),
+                curZ
+              );
+              camera.rotation.y = ar.escapeDeathYaw;
+              camera.rotation.x = THREE.MathUtils.lerp(ar.escapeDeathPitch + 0.24, ar.escapeDeathPitch - 0.18, ease2);
+              camera.rotation.z = THREE.MathUtils.lerp(-0.20, -1.48, ease2);
+
+              if (t2 >= 0.88 && !ar.hasThumpedEscapeDeath) {
+                ar.hasThumpedEscapeDeath = true;
+                import('../audio').then((a) => a.playThumpSound());
+                playBloodImpactSplatter(0.75);
+                vibrateGamepad('jolt', { duration: 240, weak: 1.0, strong: 1.0 });
+                spawnScreenSplat();
+                spawnParticles(new THREE.Vector3(curX, -0.78, curZ), 0x2a0000, 55, 0.18, 0.003, 'BLOOD');
+                addLandedSplat('CORE', new THREE.Vector3(curX, -0.892, curZ), Math.random() * Math.PI * 2, new THREE.Vector3(0.85, 0.0012, 0.95), 0x240000);
+              }
+            } else {
+              // Phase 3: Damped concrete floor bounce & settle right where you fell
+              const t3 = rawEscDeath - 0.92;
+              const bounce = Math.exp(-6.5 * t3) * Math.sin(14 * t3) * 0.05;
+              camera.position.set(ar.escapeDeathPos.x, -0.68 + bounce, ar.escapeDeathPos.z);
+              camera.rotation.y = ar.escapeDeathYaw;
+              camera.rotation.x = ar.escapeDeathPitch - 0.18;
+              camera.rotation.z = -1.48 - bounce * 0.5;
+              if (escGunPicked && !escGunPlacedInCar) {
+                gunGroup.position.set(ar.escapeDeathPos.x + fwdDropX * 0.6 + 0.22, -0.86, ar.escapeDeathPos.z + fwdDropZ * 0.6);
+                gunGroup.rotation.set(Math.PI * 0.5, ar.escapeDeathYaw + 0.4, 0);
+              }
+              if (escCasePicked && !escCasePlacedInCar) {
+                clubEnv.suitcaseGroup.position.set(ar.escapeDeathPos.x - 0.28, -0.84, ar.escapeDeathPos.z + 0.15);
+                clubEnv.suitcaseGroup.rotation.set(Math.PI * 0.5, ar.escapeDeathYaw - 0.3, 0);
+              }
+            }
+
+            if (rawEscDeath >= 1.24 && !escDeathHandled) {
+              escDeathHandled = true;
+              onEscapeFailedRef.current?.();
+            }
+          } else {
+            camera.position.copy(fpPos);
+            camera.rotation.order = 'YXZ';
+            camera.rotation.y = fpYaw;
+            camera.rotation.x = fpPitch;
+            camera.rotation.z = 0;
+          }
+        } else if (escapeStage === 'GRABBING_CASE') {
+          const grabP = smooth(0, 0.42, stT);
+          const liftP = smooth(0.45, 0.85, stT);
+          const duckY = THREE.MathUtils.lerp(STANDING_EYE_Y, 1.98, grabP * (1 - liftP));
+          fpPos.set(escapeActionStartPos.x, duckY, escapeActionStartPos.z);
+          camera.position.copy(fpPos);
+          camera.rotation.order = 'YXZ';
+          camera.rotation.y = escapeActionStartYaw;
+          camera.rotation.x = THREE.MathUtils.lerp(escapeActionStartPitch, -0.58, grabP * (1 - liftP));
+          camera.rotation.z = 0;
+
+          const lidClose = smooth(0.05, 0.36, stT);
+          clubEnv.suitcaseLidPivot.rotation.x = THREE.MathUtils.lerp(-1.28, 0, lidClose);
+          if (stT >= 0.34 && !escCaseLatched) {
+            escCaseLatched = true;
+            playSuitcaseLatchSound();
+          }
+          if (stT >= 0.48 && !escCasePicked) {
+            escCasePicked = true;
+            queueSubtitleSequence([
+              {
+                speaker: 'YOU',
+                text: escGunPicked
+                  ? "Briefcase in my left, revolver in my right. Out through the club."
+                  : "Sixty grand secured. Now grab the revolver before stepping out.",
+                durationMs: 3200,
+              },
+            ]);
+          }
+          if (stT >= 0.86) {
+            fpPos.y = STANDING_EYE_Y;
+            fpVelX = 0;
+            fpVelZ = 0;
+            fpStepAccum = 0.65;
+            escapeStage = 'ON_FOOT';
+            setEscapeStageUi('ON_FOOT');
+          }
+        } else if (escapeStage === 'ENTERING_CAR') {
+          if (!escCarDoorOpen) {
+            escCarDoorOpen = true;
+            playCarDoorSound(false);
+          }
+          const doorOpenU = stT < 0.96 ? smooth(0.0, 0.45, stT) : 1 - smooth(0.96, 1.38, stT);
+          clubEnv.carDriverDoorPivot.rotation.y = doorOpenU * 1.18;
+
+          const seatInP = smooth(0.32, 1.02, stT);
+          fpPos.lerpVectors(escapeActionStartPos, cabinEyePos, seatInP);
+          camera.position.copy(fpPos);
+          camera.rotation.order = 'YXZ';
+          let yawDiff = -Math.PI * 0.5 - escapeActionStartYaw;
+          while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+          while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+          camera.rotation.y = escapeActionStartYaw + yawDiff * seatInP;
+          camera.rotation.x = THREE.MathUtils.lerp(escapeActionStartPitch, -0.22, seatInP);
+          camera.rotation.z = 0;
+
+          if (stT >= 0.82 && !escCasePlacedInCar) {
+            escCasePlacedInCar = true;
+            clubEnv.suitcaseGroup.scale.setScalar(0.62);
+            clubEnv.suitcaseGroup.position.set(carX - 0.18, carY + 0.64, carZ + 0.44);
+            clubEnv.suitcaseGroup.rotation.set(0, Math.PI * 0.5, 0);
+          }
+          if (stT >= 0.82 && !escGunPlacedInCar) {
+            escGunPlacedInCar = true;
+            gunGroup.scale.setScalar(0.28);
+            gunGroup.position.set(carX + 0.14, carY + 0.81, carZ);
+            gunGroup.rotation.set(0.05, Math.PI * 0.15, Math.PI * 0.5);
+          }
+          if (stT >= 1.12 && !escCarDoorClose) {
+            escCarDoorClose = true;
+            playCarDoorSound(true);
+          }
+          if (stT >= 1.45) {
+            fpPos.copy(cabinEyePos);
+            fpYaw = -Math.PI * 0.5;
+            fpPitch = -0.22;
+            escapeStage = 'IN_CAR_OFF';
+            setEscapeStageUi('IN_CAR_OFF');
+            queueSubtitleSequence([{ speaker: 'YOU', text: "Turn the key. Let's disappear.", durationMs: 2600 }]);
+          }
+        } else if (escapeStage === 'IN_CAR_OFF') {
+          clubEnv.carDriverDoorPivot.rotation.y = 0;
+          fpPos.copy(cabinEyePos);
+          camera.position.copy(fpPos);
+          camera.rotation.order = 'YXZ';
+          camera.rotation.y = fpYaw;
+          camera.rotation.x = fpPitch;
+          camera.rotation.z = 0;
+        } else if (escapeStage === 'CRANKING_ENGINE') {
+          const lookU = smooth(0, 0.35, stT);
+          camera.position.copy(cabinEyePos);
+          if (stT >= 0.32 && stT < 1.12) {
+            camera.position.x += Math.sin(time * 48) * 0.0055;
+            camera.position.y += Math.cos(time * 54) * 0.0045;
+          }
+          camera.rotation.order = 'YXZ';
+          camera.rotation.y = THREE.MathUtils.lerp(escapeActionStartYaw, -Math.PI * 0.5 - 0.06, lookU);
+          camera.rotation.x = THREE.MathUtils.lerp(escapeActionStartPitch, -0.25, lookU);
+          camera.rotation.z = 0;
+
+          if (stT >= 0.14 && !escKeyAcc) {
+            escKeyAcc = true;
+            clubEnv.setCarDashboardState(true, 0.02, 0);
+          }
+          if (stT >= 0.32 && !escStarterStarted) {
+            escStarterStarted = true;
+            playCarStarterAndIdleSound();
+          }
+          if (stT >= 1.10 && !escEngineRunning) {
+            escEngineRunning = true;
+            clubEnv.carHeadlightLight.intensity = 28;
+            clubEnv.setCarDashboardState(true, 0.24, 0);
+          }
+
+          if (stT < 0.30) {
+            clubEnv.carIgnitionKeyPivot.rotation.z = THREE.MathUtils.lerp(0, -0.52, smooth(0, 0.25, stT));
+          } else if (stT < 1.08) {
+            clubEnv.carIgnitionKeyPivot.rotation.z = -0.96;
+            const crankPulse = 0.08 + Math.abs(Math.sin((stT - 0.32) * 15)) * 0.08;
+            clubEnv.setCarDashboardState(true, crankPulse, 0);
+          } else {
+            clubEnv.carIgnitionKeyPivot.rotation.z = THREE.MathUtils.lerp(-0.96, -0.52, smooth(1.08, 1.28, stT));
+            clubEnv.setCarDashboardState(true, 0.17, 0);
+          }
+
+          if (stT >= 1.38) {
+            fpYaw = -Math.PI * 0.5 - 0.06;
+            fpPitch = -0.20;
+            escapeRpmFrac = 0.15;
+            escapeStage = 'ENGINE_RUNNING';
+            setEscapeStageUi('ENGINE_RUNNING');
+          }
+        } else if (escapeStage === 'ENGINE_RUNNING') {
+          const idleVibration = Math.sin(time * 34) * 0.0024;
+          fpPos.set(cabinEyePos.x, cabinEyePos.y + idleVibration, cabinEyePos.z);
+          camera.position.copy(fpPos);
+          camera.rotation.order = 'YXZ';
+          camera.rotation.y = fpYaw;
+          camera.rotation.x = fpPitch;
+          camera.rotation.z = 0;
+          clubEnv.setCarDashboardState(true, 0.14 + Math.sin(time * 22) * 0.015, 0);
+        } else if (escapeStage === 'DRIVING_OFF') {
+          clubEnv.carShifterPivot.rotation.z = THREE.MathUtils.lerp(0, -0.34, smooth(0, 0.24, stT));
+          clubEnv.carHeadlightLight.intensity = 28;
+
+          const targetSpeed = Math.min(28, 3.5 + stT * 11.2);
+          escapeCarSpeed += (targetSpeed - escapeCarSpeed) * Math.min(1, rawDt * 4.8);
+          clubEnv.getawayCarGroup.position.x += escapeCarSpeed * rawDt;
+
+          for (const wheel of clubEnv.carWheels) {
+            wheel.rotation.z -= (escapeCarSpeed * rawDt) / 0.38;
+          }
+
+          clubEnv.getawayCarGroup.rotation.z = THREE.MathUtils.clamp(stT < 1.35 ? 0.018 : 0.008, 0, 0.025);
+          const roadBob = Math.sin(time * 28.0) * 0.012 * Math.min(1, escapeCarSpeed / 14);
+          const speedMph = escapeCarSpeed * 2.237;
+          escapeRpmFrac = Math.min(0.88, 0.22 + (escapeCarSpeed / 28) * 0.62);
+          clubEnv.setCarDashboardState(true, escapeRpmFrac, speedMph);
+
+          const curCarX = clubEnv.getawayCarGroup.position.x;
+          camera.position.set(curCarX - 0.28, carY + 1.26 + roadBob, carZ - 0.44);
+          clubEnv.suitcaseGroup.position.set(curCarX - 0.18, carY + 0.64, carZ + 0.44);
+          gunGroup.position.set(curCarX + 0.14, carY + 0.81, carZ);
+
+          const lookU = smooth(0, 0.45, stT);
+          camera.rotation.order = 'YXZ';
+          camera.rotation.y = THREE.MathUtils.lerp(escapeActionStartYaw, -Math.PI * 0.5, lookU);
+          camera.rotation.x = THREE.MathUtils.lerp(escapeActionStartPitch, -0.05, lookU);
+          camera.rotation.z = 0;
+
+          if (escapeFadeRef.current) {
+            const fadeOpacity = smooth(1.65, 2.85, stT);
+            escapeFadeRef.current.style.opacity = fadeOpacity.toFixed(3);
+          }
+
+          if (stT >= 2.95 && !escCompleteTriggered) {
+            escCompleteTriggered = true;
+            onEscapeCompleteRef.current?.();
+          }
+        }
+
+        // --- PRE-AMBUSH STALKING FOOTSTEPS OUTSIDE DEALER'S ROOM (RIGHT AFTER KILLING DEALER) ---
+        if (!escAmbushTriggered && !escCombatDead && escapeStage !== 'PUT_GUN_DOWN' && fpPos.x < 7.65) {
+          escPreAmbushStepTimer -= rawDt;
+          if (escPreAmbushStepTimer <= 0) {
+            escPreAmbushStepTimer = 0.48 + Math.random() * 0.58;
+            const ghostX = 8.8 + Math.random() * 2.4;
+            const ghostZ = 4.2 + Math.random() * 12.0;
+            const gdx = ghostX - fpPos.x;
+            const gdz = ghostZ - fpPos.z;
+            const gDist = Math.hypot(gdx, gdz) || 1;
+            const rgtX = Math.cos(fpYaw);
+            const rgtZ = -Math.sin(fpYaw);
+            const gPan = THREE.MathUtils.clamp((gdx / gDist) * rgtX + (gdz / gDist) * rgtZ, -0.95, 0.95);
+            playNpcFootstepSound(Math.max(4.5, gDist * 0.72), gPan, doorOpenProgress < 0.35);
+          }
+        }
+
+        // --- HOSTILE SMUGGLERS & RIVAL DEALERS COMBAT AI ---
+        if (escAmbushTriggered && escapeStage === 'ON_FOOT' && !escCombatDead) {
+          const camRightX = Math.cos(fpYaw);
+          const camRightZ = -Math.sin(fpYaw);
+
+          for (let i = 0; i < clubEnv.hostiles.length; i++) {
+            const h = clubEnv.hostiles[i];
+            if (!h.alive) continue;
+
+            const dx = fpPos.x - h.pos.x;
+            const dz = fpPos.z - h.pos.z;
+            const dist = Math.hypot(dx, dz) || 0.001;
+            const desiredYaw = Math.atan2(dx, dz);
+            let yawDiff = desiredYaw - h.yaw;
+            while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+            while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+            h.yaw += yawDiff * Math.min(1, rawDt * 7.5);
+
+            const hasLos = !clubEnv.segmentBlockedByWall(
+              h.pos.x,
+              h.pos.z,
+              fpPos.x,
+              fpPos.z,
+              doorOpenProgress,
+              exitDoorOpenProgress
+            );
+
+            // Advance toward player or tactically sidestep in combat so enemies stay visible & produce footsteps
+            const prevHx = h.pos.x;
+            const prevHz = h.pos.z;
+            h.isMoving = false;
+            h.strafeTimer -= rawDt;
+            if (h.strafeTimer <= 0) {
+              h.strafeTimer = 1.4 + Math.random() * 1.8;
+              h.strafeDir = -h.strafeDir;
+            }
+
+            if (!hasLos || dist > 9.5) {
+              const stepSpeed = h.role === 'RIVAL_DEALER' ? 2.65 : 2.35;
+              const moveX = (dx / dist) * stepSpeed * rawDt;
+              const moveZ = (dz / dist) * stepSpeed * rawDt;
+              h.pos.x += moveX;
+              h.pos.z += moveZ;
+              clubEnv.resolvePlayerCollision(
+                h.pos,
+                h.radius,
+                doorOpenProgress,
+                exitDoorOpenProgress,
+                false,
+                true
+              );
+              // Keep hostiles out of the interrogation room behind x=7.5
+              if (h.pos.x < 8.1 && h.pos.z < 15.8) {
+                h.pos.x = 8.1;
+              }
+            } else if (dist > 4.2 && dist < 18.0) {
+              // Subtle combat strafe so hostiles shift angles and emit audible footsteps on the club floor
+              const strafeSpeed = h.role === 'RIVAL_DEALER' ? 1.35 : 1.15;
+              const perpX = -(dz / dist) * h.strafeDir;
+              const perpZ = (dx / dist) * h.strafeDir;
+              h.pos.x += perpX * strafeSpeed * rawDt;
+              h.pos.z += perpZ * strafeSpeed * rawDt;
+              clubEnv.resolvePlayerCollision(
+                h.pos,
+                h.radius,
+                doorOpenProgress,
+                exitDoorOpenProgress,
+                false,
+                true
+              );
+              if (h.pos.x < 8.1 && h.pos.z < 15.8) {
+                h.pos.x = 8.1;
+              }
+            }
+
+            const movedDist = Math.hypot(h.pos.x - prevHx, h.pos.z - prevHz);
+            if (movedDist > 0.002) {
+              h.isMoving = true;
+              h.stepAccum += movedDist;
+              if (h.stepAccum >= 0.82) {
+                h.stepAccum -= 0.82;
+                const toEnemyX = (h.pos.x - fpPos.x) / dist;
+                const toEnemyZ = (h.pos.z - fpPos.z) / dist;
+                const pan = THREE.MathUtils.clamp(toEnemyX * camRightX + toEnemyZ * camRightZ, -0.95, 0.95);
+                playNpcFootstepSound(dist, pan, !hasLos);
+              }
+            }
+
+            if (hasLos && dist < 28.0) {
+              h.shootCooldown -= rawDt;
+              if (h.shootCooldown <= 0) {
+                h.shootCooldown = h.role === 'RIVAL_DEALER' ? 1.15 + Math.random() * 0.75 : 1.55 + Math.random() * 0.85;
+                h.muzzleFlashTimer = 0.12;
+
+                const toEnemyX = (h.pos.x - fpPos.x) / dist;
+                const toEnemyZ = (h.pos.z - fpPos.z) / dist;
+                const pan = THREE.MathUtils.clamp(toEnemyX * camRightX + toEnemyZ * camRightZ, -0.95, 0.95);
+                playEnemyGunshotSound(dist, pan);
+
+                const muzzleOrigin = new THREE.Vector3(h.pos.x, 1.02, h.pos.z).add(
+                  new THREE.Vector3((dx / dist) * 0.58, 0, (dz / dist) * 0.58)
+                );
+                clubEnv.triggerEnemyMuzzleFlash(muzzleOrigin);
+                const shotVec = new THREE.Vector3(
+                  fpPos.x - muzzleOrigin.x + (Math.random() - 0.5) * 0.65,
+                  fpPos.y - 0.18 - muzzleOrigin.y + (Math.random() - 0.5) * 0.35,
+                  fpPos.z - muzzleOrigin.z + (Math.random() - 0.5) * 0.65
+                ).normalize();
+                spawnParticles(muzzleOrigin, 0xffaa33, 8, 0.18, 0.001, 'SPARK', shotVec);
+                spawnParticles(muzzleOrigin, 0xffe48a, 1, 0.52, 0.0001, 'BULLET', shotVec);
+
+                const playerSpeed = Math.hypot(fpVelX, fpVelZ);
+                const hitChance = Math.max(0.18, 0.68 - dist * 0.024) * (playerSpeed > 2.2 ? 0.60 : 1.0);
+                if (Math.random() < hitChance) {
+                  const dmg = h.role === 'RIVAL_DEALER' ? 15 : 11;
+                  escPlayerHp = Math.max(0, escPlayerHp - dmg);
+                  escHurtFlash = 1.0;
+                  playPlayerHitSound();
+                  spawnScreenSplat();
+                  applyFpLookDelta((Math.random() - 0.5) * 0.05, 0.04);
+                  vibrateGamepad('jolt', { duration: 150, weak: 0.75, strong: 0.9 });
+
+                  if (escPlayerHp <= 0) {
+                    escCombatDead = true;
+                    escDeathStartMs = performance.now();
+                    ar.wasEscapeCombatDeath = true;
+                    ar.hasThumpedEscapeDeath = false;
+                    ar.escapeDeathYaw = fpYaw;
+                    ar.escapeDeathPitch = fpPitch;
+                    const slumpTarget = fpPos.clone().add(
+                      new THREE.Vector3(-Math.sin(fpYaw) * 0.34, 0, -Math.cos(fpYaw) * 0.34)
+                    );
+                    clubEnv.resolvePlayerCollision(
+                      slumpTarget,
+                      0.45,
+                      doorOpenProgress,
+                      exitDoorOpenProgress,
+                      true,
+                      true
+                    );
+                    ar.escapeDeathPos.copy(slumpTarget);
+                    stopClubMusic();
+                    spawnScreenSplat();
+                    spawnScreenSplat();
+                    spawnParticles(
+                      new THREE.Vector3(fpPos.x, fpPos.y - 0.18, fpPos.z),
+                      0x4a0000,
+                      55,
+                      0.26,
+                      -0.002,
+                      'BLOOD'
+                    );
+                    vibrateGamepad('jolt', { duration: 350, weak: 1.0, strong: 1.0 });
+                  }
+                }
+              }
+            }
+          }
+        }
+        clubEnv.updateHostilesVisuals(time, rawDt, camera.position, escAmbushTriggered, {
+          onBodyImpact: (bx, bz, intensity, isSecondary) => {
+            const dx = bx - fpPos.x;
+            const dz = bz - fpPos.z;
+            const dist = Math.hypot(dx, dz) || 0.001;
+            const pan = THREE.MathUtils.clamp(
+              (dx / dist) * Math.cos(fpYaw) + (dz / dist) * -Math.sin(fpYaw),
+              -0.95,
+              0.95
+            );
+            playEnemyDeathSound(dist, pan, intensity, isSecondary);
+            if (!isSecondary) {
+              playBloodImpactSplatter(Math.min(0.65, 0.32 * intensity));
+            }
+          },
+          onRevolverClatter: (gx, gz, intensity, bounceIndex) => {
+            const dx = gx - fpPos.x;
+            const dz = gz - fpPos.z;
+            const dist = Math.hypot(dx, dz) || 0.001;
+            const pan = THREE.MathUtils.clamp(
+              (dx / dist) * Math.cos(fpYaw) + (dz / dist) * -Math.sin(fpYaw),
+              -0.95,
+              0.95
+            );
+            playDroppedGunClatterSound(dist, pan, bounceIndex, intensity);
+          },
+          onRagdollBloodSpurt: (worldPos, dir, isPool) => {
+            if (isPool) {
+              // Arterial splash + expanding dark crimson death pool directly beneath the collapsed corpse
+              spawnParticles(worldPos, 0x260000, 34, 0.16, 0.0044, 'BLOOD', dir);
+              const poolPos = new THREE.Vector3(worldPos.x, -0.892, worldPos.z);
+              const deathIdx = addLandedSplat(
+                'CORE',
+                poolPos,
+                Math.random() * Math.PI * 2,
+                new THREE.Vector3(0.82, 0.0012, 0.96),
+                0x240000
+              );
+              if (deathIdx >= 0 && activeBloodPools.length < 48) {
+                activeBloodPools.push({ idx: deathIdx, age: 0, maxAge: 3.8 });
+              }
+            } else {
+              // Post-mortem pulsing arterial bleed jetting from wound as ragdoll collapses
+              spawnParticles(worldPos, 0x2c0101, 22, 0.21, 0.0048, 'BLOOD', dir);
+              addLandedSplat(
+                'DARK',
+                new THREE.Vector3(
+                  worldPos.x + dir.x * 0.35 + (Math.random() - 0.5) * 0.2,
+                  -0.8908,
+                  worldPos.z + dir.z * 0.35 + (Math.random() - 0.5) * 0.2
+                ),
+                Math.random() * Math.PI * 2,
+                new THREE.Vector3(0.24, 0.0013, 0.30),
+                0x1b0000
+              );
+            }
+          },
+        });
+
+        // --- FIRST-PERSON DUAL-WIELD VIEWMODELS ---
+        const ESCAPE_CASE_SCALE = 0.62;
+        const ESCAPE_GUN_SCALE = 0.28;
+
+        // Left hand: carried black cash briefcase (hidden during death collapse once dropped)
+        if (escCasePicked && !escCasePlacedInCar && !escCombatDead) {
+          camera.updateMatrixWorld(true);
+          const cFwd = new THREE.Vector3();
+          camera.getWorldDirection(cFwd);
+          const cRgt = new THREE.Vector3().crossVectors(cFwd, new THREE.Vector3(0, 1, 0)).normalize();
+          const cUp = new THREE.Vector3().crossVectors(cRgt, cFwd).normalize();
+          const carryBob = Math.sin(fpStrideDist * 2.65) * 0.02 * Math.min(1, Math.hypot(fpVelX, fpVelZ) / 3.5);
+          clubEnv.suitcaseGroup.scale.setScalar(ESCAPE_CASE_SCALE);
+          clubEnv.suitcaseGroup.position
+            .copy(camera.position)
+            .addScaledVector(cFwd, 0.48)
+            .addScaledVector(cRgt, -0.34)
+            .addScaledVector(cUp, -0.35 + carryBob);
+          clubEnv.suitcaseGroup.rotation.set(
+            0.12 + Math.sin(fpStrideDist * 2.65) * 0.06,
+            Math.atan2(cFwd.x, cFwd.z) + Math.PI * 0.5,
+            -0.12
+          );
+        }
+
+        // Right hand: realistically scaled 6-round revolver viewmodel with ADS & swing-out cylinder reload
+        if (escGunPicked && !escGunPlacedInCar && !escCombatDead) {
+          camera.updateMatrixWorld(true);
+          const cFwd = new THREE.Vector3();
+          camera.getWorldDirection(cFwd);
+          const cRgt = new THREE.Vector3().crossVectors(cFwd, new THREE.Vector3(0, 1, 0)).normalize();
+          const cUp = new THREE.Vector3().crossVectors(cRgt, cFwd).normalize();
+          gunGroup.scale.setScalar(ESCAPE_GUN_SCALE);
+
+          const wantAds =
+            !escIsReloading &&
+            !escCombatDead &&
+            escapeStage === 'ON_FOOT' &&
+            (escIsAdsMouse || touchAdsActiveRef.current || (gp ? readSemanticGamepad(gp, getControllerSettings().controllerLayout).lt : false));
+
+          escAdsAlpha = THREE.MathUtils.damp(escAdsAlpha, wantAds ? 1 : 0, 15.0, rawDt);
+          escRecoilPitch = THREE.MathUtils.damp(escRecoilPitch, 0, 13.0, rawDt);
+          escRecoilZ = THREE.MathUtils.damp(escRecoilZ, 0, 16.0, rawDt);
+          escHurtFlash = Math.max(0, escHurtFlash - rawDt * 2.4);
+
+          ar.actionFovOffset = THREE.MathUtils.lerp(0, -9.5, escAdsAlpha);
+
+          // Swing-out cylinder reload timeline
+          let reloadForwardOffset = 0;
+          let reloadUpOffset = 0;
+          let reloadRightOffset = 0;
+          let reloadTiltRight = 0;
+
+          if (escIsReloading) {
+            const relElapsed = (performance.now() - escReloadStartMs) / 1000;
+            const roundsToLoad = Math.max(1, escReloadRoundsToAdd);
+            const loadDur = Math.max(0.32, roundsToLoad * 0.175);
+            const loadEnd = 0.28 + loadDur;
+            const closeEnd = loadEnd + 0.34;
+            if (relElapsed < 0.28) {
+              const p = smooth(0, 0.28, relElapsed);
+              cylinderSwingGroup.rotation.z = THREE.MathUtils.lerp(0, 1.28, p);
+              cylinderLatchMesh.position.z = THREE.MathUtils.lerp(-0.315, -0.265, p);
+              reloadForwardOffset = 0.03 * p;
+              reloadUpOffset = 0.015 * p;
+              reloadRightOffset = -0.045 * p;
+              reloadTiltRight = 0.72 * p;
+            } else if (relElapsed < loadEnd) {
+              escReloadStage = 1;
+              cylinderSwingGroup.rotation.z = 1.28;
+              cylinderLatchMesh.position.z = -0.265;
+              const shellTime = (relElapsed - 0.28) / loadDur;
+              const targetLoaded = Math.min(roundsToLoad, Math.floor(shellTime * roundsToLoad) + 1);
+              while (escReloadLoadedCount < targetLoaded) {
+                escReloadLoadedCount++;
+                playBulletLoad();
+                vibrateGamepad('jolt', { duration: 32, weak: 0.12, strong: 0.65 });
+              }
+              syncEscapeChambers();
+              const frac = shellTime * roundsToLoad - Math.floor(shellTime * roundsToLoad);
+              const totalNow = Math.min(6, escReloadStartAmmo + escReloadLoadedCount);
+              for (let c = 0; c < chamberCartridges.length; c++) {
+                if (c < totalNow - 1) {
+                  chamberCartridges[c].position.z = 0;
+                } else if (c === totalNow - 1) {
+                  chamberCartridges[c].position.z = THREE.MathUtils.lerp(-0.24, 0, Math.min(1, frac * 1.4));
+                } else {
+                  chamberCartridges[c].position.z = -0.24;
+                }
+              }
+              cylinderSpinGroup.rotation.z += 0.10 * deltaScale;
+              reloadForwardOffset = 0.03;
+              reloadUpOffset = 0.015 - Math.abs(Math.sin(shellTime * Math.PI * roundsToLoad)) * 0.008;
+              reloadRightOffset = -0.045;
+              reloadTiltRight = 0.72;
+            } else if (relElapsed < closeEnd) {
+              if (escReloadStage < 2) {
+                escReloadStage = 2;
+                playCylinderLatchSound('close');
+                playCockSound();
+                vibrateGamepad('click');
+              }
+              const closeP = smooth(loadEnd, closeEnd, relElapsed);
+              cylinderSwingGroup.rotation.z = THREE.MathUtils.lerp(1.28, 0, closeP);
+              cylinderLatchMesh.position.z = THREE.MathUtils.lerp(-0.265, -0.315, closeP);
+              for (let c = 0; c < chamberCartridges.length; c++) {
+                chamberCartridges[c].position.z = 0;
+              }
+              reloadForwardOffset = 0.03 * (1 - closeP);
+              reloadUpOffset = 0.015 * (1 - closeP);
+              reloadRightOffset = -0.045 * (1 - closeP);
+              reloadTiltRight = 0.72 * (1 - closeP);
+            } else {
+              escIsReloading = false;
+              const added = Math.min(6 - escReloadStartAmmo, escReserveAmmo, roundsToLoad);
+              escAmmo = Math.min(6, escReloadStartAmmo + added);
+              escReserveAmmo = Math.max(0, escReserveAmmo - added);
+              cylinderSwingGroup.rotation.z = 0;
+              cylinderLatchMesh.position.z = -0.315;
+              syncEscapeChambers();
+              for (let c = 0; c < chamberCartridges.length; c++) {
+                chamberCartridges[c].position.z = 0;
+              }
+            }
+          } else {
+            cylinderSwingGroup.rotation.z = THREE.MathUtils.damp(cylinderSwingGroup.rotation.z, 0, 14.0, rawDt);
+            cylinderLatchMesh.position.z = THREE.MathUtils.damp(cylinderLatchMesh.position.z, -0.315, 14.0, rawDt);
+            hammerPivotGroup.rotation.x = THREE.MathUtils.damp(hammerPivotGroup.rotation.x, 0, 18.0, rawDt);
+            for (let c = 0; c < chamberCartridges.length; c++) {
+              chamberCartridges[c].position.z = 0;
+            }
+          }
+
+          const moveBobAmt = Math.min(1, Math.hypot(fpVelX, fpVelZ) / 3.5) * (1 - escAdsAlpha * 0.75);
+          const walkBobY = Math.sin(fpStrideDist * 2.65) * 0.008 * moveBobAmt;
+          const walkSwayX = Math.cos(fpStrideDist * 1.325) * 0.006 * moveBobAmt;
+
+          const hipFwd = 0.42;
+          const hipRight = 0.175;
+          const hipUp = -0.175;
+          const adsFwd = 0.40;
+          const adsRight = 0.0;
+          const adsUp = -0.1022;
+
+          gunGroup.position
+            .copy(camera.position)
+            .addScaledVector(cFwd, THREE.MathUtils.lerp(hipFwd, adsFwd, escAdsAlpha) - escRecoilZ + reloadForwardOffset)
+            .addScaledVector(cRgt, THREE.MathUtils.lerp(hipRight, adsRight, escAdsAlpha) + walkSwayX + reloadRightOffset)
+            .addScaledVector(cUp, THREE.MathUtils.lerp(hipUp, adsUp, escAdsAlpha) + walkBobY + reloadUpOffset);
+
+          const gunFwd = cFwd
+            .clone()
+            .addScaledVector(cUp, escRecoilPitch)
+            .addScaledVector(cRgt, reloadTiltRight * 0.65)
+            .normalize();
+          const gunUp = cUp
+            .clone()
+            .addScaledVector(cRgt, -reloadTiltRight * 0.55)
+            .normalize();
+          gunGroup.quaternion.copy(makeGunBasisQuat(gunFwd, gunUp));
+        } else {
+          escHurtFlash = Math.max(0, escHurtFlash - rawDt * 2.4);
+          ar.actionFovOffset = THREE.MathUtils.damp(ar.actionFovOffset, 0, 10.0, rawDt);
+        }
+
+        // Sync Escape Combat HUD only when discrete state changes
+        if (escHitMarkerTimer > 0) {
+          escHitMarkerTimer = Math.max(0, escHitMarkerTimer - rawDt);
+        }
+        const hostilesAliveNow = clubEnv.hostiles.filter((h) => h.alive).length;
+        const isAdsUi = escAdsAlpha > 0.35;
+        const hurtUi = escHurtFlash > 0.15;
+        const hitMarkerUi: 'NONE' | 'HIT' | 'KILL' =
+          escHitMarkerTimer > 0 ? (escHitMarkerKill ? 'KILL' : 'HIT') : 'NONE';
+        const nextHudSig = `${escGunPicked}|${escCasePicked}|${escAmbushTriggered}|${escAmmo}|${escReserveAmmo}|${escIsReloading}|${escPlayerHp}|${hostilesAliveNow}|${isAdsUi}|${escCrosshairHostileHover}|${hitMarkerUi}|${hurtUi}|${escCombatDead}`;
+        if (nextHudSig !== lastCombatHudSig) {
+          lastCombatHudSig = nextHudSig;
+          setEscapeCombatHud({
+            gunPicked: escGunPicked,
+            casePicked: escCasePicked,
+            ambushActive: escAmbushTriggered,
+            ammo: escAmmo,
+            reserveAmmo: escReserveAmmo,
+            isReloading: escIsReloading,
+            hp: escPlayerHp,
+            hostilesAlive: hostilesAliveNow,
+            hostilesTotal: clubEnv.hostiles.length,
+            isAds: isAdsUi,
+            aimingHostile: escCrosshairHostileHover,
+            hitMarker: hitMarkerUi,
+            hurtFlash: hurtUi,
+            combatDead: escCombatDead,
+          });
+        }
+
+        stateRef.current.lookTargetVec = lookTarget;
+      } else if (latest.gameState === 'EXPLORING') {
+        camera.position.copy(fpPos);
+        if (isSittingAnim) {
+          camera.rotation.order = 'XYZ';
+          const sitT = Math.min(1, (performance.now() - sitAnimStart) / 820);
+          const ease = sitT * sitT * (3 - 2 * sitT);
+          const fwdStart = new THREE.Vector3(-Math.sin(sitStartYaw) * Math.cos(sitStartPitch), Math.sin(sitStartPitch), -Math.cos(sitStartYaw) * Math.cos(sitStartPitch));
+          const startLook = sitStartPos.clone().addScaledVector(fwdStart, 6.0);
+          const endLook = new THREE.Vector3(0, 0.6, -1);
+          if (!stateRef.current.lookTargetVec) stateRef.current.lookTargetVec = startLook.clone();
+          stateRef.current.lookTargetVec.lerpVectors(startLook, endLook, ease);
+        } else {
+          camera.rotation.order = 'YXZ';
+          camera.rotation.y = fpYaw;
+          camera.rotation.x = fpPitch;
+          camera.rotation.z = 0;
+        }
       } else {
+        camera.rotation.order = 'XYZ';
         ar.deathAnimStartTime = 0;
         ar.hasThumpedPlayerFall = false;
         ar.hasThumpedPlayerTable = false;
@@ -9236,6 +12171,7 @@ export function Arena3D({
 
       const isHoldFov =
         latest.gameState === 'SHOOTING' ||
+        (latest.gameState === 'ESCAPING' && escapeStage === 'ON_FOOT' && escGunPicked) ||
         (latest.gameState === 'ITEM_USE' &&
           (ar.activeItemAnimType === 'SCALPEL' ||
             ar.activeItemAnimType === 'SYRINGE' ||
@@ -9251,16 +12187,18 @@ export function Arena3D({
         camera.updateProjectionMatrix();
       }
 
-      if (stateRef.current.lookTargetVec) {
-         camera.lookAt(stateRef.current.lookTargetVec);
-      } else {
-         camera.lookAt(0, 0.5, -1);
-      }
+      if ((latest.gameState !== 'EXPLORING' || isSittingAnim) && latest.gameState !== 'ESCAPING' && !ar.wasEscapeCombatDeath) {
+        if (stateRef.current.lookTargetVec) {
+           camera.lookAt(stateRef.current.lookTargetVec);
+        } else {
+           camera.lookAt(0, 0.5, -1);
+        }
 
-      // Apply rotational kickback pitch & roll to camera orientation
-      if (ar.cameraKickPitch || ar.cameraKickRoll) {
-        camera.rotation.x += ar.cameraKickPitch;
-        camera.rotation.z += ar.cameraKickRoll;
+        // Apply rotational kickback pitch & roll to camera orientation
+        if (ar.cameraKickPitch || ar.cameraKickRoll) {
+          camera.rotation.x += ar.cameraKickPitch;
+          camera.rotation.z += ar.cameraKickRoll;
+        }
       }
 
       // Skip rendering during mid-gameplay WebGPU -> WebGL emergency swap while keeping gameplay/animations synchronized
@@ -9268,28 +12206,27 @@ export function Arena3D({
         return;
       }
 
-      // Update WebGPU Compute Systems
-      if (!activeIsWebGLSession) {
-        if (computeBloodSystem && renderer) {
-          try {
-            computeBloodSystem.update(renderer, rawDt, time);
-          } catch (e) {
-            watchdog.recordRenderError(e);
-          }
+      // Update Blood, Sparks, and Atmospheric Smoke Systems on both WebGPU (WGSL compute) and WebGL 2.0 (GLSL instanced physics)
+      const computeEnabledNow = liveGraphicsCtrl.gpuComputePhysics !== false;
+      if (computeEnabledNow && computeBloodSystem && renderer) {
+        try {
+          computeBloodSystem.update(renderer, rawDt, time);
+        } catch (e) {
+          if (!activeIsWebGLSession) watchdog.recordRenderError(e);
         }
-        if (computeSparksSystem && renderer) {
-          try {
-            computeSparksSystem.update(renderer, rawDt);
-          } catch (e) {
-            watchdog.recordRenderError(e);
-          }
+      }
+      if (computeEnabledNow && computeSparksSystem && renderer) {
+        try {
+          computeSparksSystem.update(renderer, rawDt);
+        } catch (e) {
+          if (!activeIsWebGLSession) watchdog.recordRenderError(e);
         }
-        if (volumetricSmokeSystem && renderer) {
-          try {
-            volumetricSmokeSystem.update(renderer, rawDt, time, camera);
-          } catch (e) {
-            watchdog.recordRenderError(e);
-          }
+      }
+      if (liveGraphicsCtrl.volumetricSmokeEnabled !== false && volumetricSmokeSystem && renderer) {
+        try {
+          volumetricSmokeSystem.update(renderer, rawDt, time, camera);
+        } catch (e) {
+          if (!activeIsWebGLSession) watchdog.recordRenderError(e);
         }
       }
 
@@ -9395,17 +12332,19 @@ export function Arena3D({
       reportProgress: (stage: string, progress: number, compiled?: number, total?: number) => void
     ) => {
       const ctrlSettings = getControllerSettings();
-      let compiledMeshes = 0;
-      let totalMeshes = 0;
 
-      r.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      const initIsLow =
+        ctrlSettings.graphicsPreset === 'Low' ||
+        (ctrlSettings.shadowQuality === 'low' && (ctrlSettings.postProcessing || 'low') === 'low');
+      const initMaxDpr = initIsLow ? 1.0 : ctrlSettings.graphicsPreset === 'Medium' ? 1.5 : 2.0;
+      r.setPixelRatio(Math.min(window.devicePixelRatio || 1, initMaxDpr));
       r.setClearColor(0x0c0404);
       r.outputColorSpace = THREE.SRGBColorSpace;
       r.toneMapping = THREE.ACESFilmicToneMapping;
       r.toneMappingExposure = 1.0;
       if (r.shadowMap) {
         r.shadowMap.enabled = true;
-        r.shadowMap.type = THREE.PCFSoftShadowMap;
+        r.shadowMap.type = initIsLow ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
       }
 
       // Clear any previous backend shadow map RenderTargets and refresh material cache flags on emergency recompile
@@ -9429,27 +12368,27 @@ export function Arena3D({
             });
           }
         });
+      }
 
-        // Swap WebGPU planar reflector TSL node for a safe WebGL metallic silver surface
-        if (mirrorReflectorMesh) {
-          if (mirrorReflectorNode && typeof mirrorReflectorNode.dispose === 'function') {
-            try { mirrorReflectorNode.dispose(); } catch (e) {}
-          }
-          if (mirrorReflectorNode?.target && mirrorReflectorMesh.children.includes(mirrorReflectorNode.target)) {
-            mirrorReflectorMesh.remove(mirrorReflectorNode.target);
-          }
-          mirrorReflectorNode = null;
-          if (mirrorReflectorMat) {
-            try { mirrorReflectorMat.dispose(); } catch (e) {}
-          }
-          mirrorReflectorMat = new THREE.MeshStandardMaterial({
-            color: 0xcfd6de,
-            metalness: 0.96,
-            roughness: 0.08,
-            envMapIntensity: 1.35,
-          });
-          mirrorReflectorMesh.material = mirrorReflectorMat;
+      // Swap planar reflector TSL node for a safe metallic silver surface on WebGL 2.0 (prevents recursive FBO/MRT conflicts)
+      if (isWebGLMode && mirrorReflectorMesh && mirrorReflectorNode) {
+        if (typeof mirrorReflectorNode.dispose === 'function') {
+          try { mirrorReflectorNode.dispose(); } catch (e) {}
         }
+        if (mirrorReflectorNode?.target && mirrorReflectorMesh.children.includes(mirrorReflectorNode.target)) {
+          mirrorReflectorMesh.remove(mirrorReflectorNode.target);
+        }
+        mirrorReflectorNode = null;
+        if (mirrorReflectorMat) {
+          try { mirrorReflectorMat.dispose(); } catch (e) {}
+        }
+        mirrorReflectorMat = new THREE.MeshStandardMaterial({
+          color: 0xcfd6de,
+          metalness: 0.96,
+          roughness: 0.08,
+          envMapIntensity: 1.35,
+        });
+        mirrorReflectorMesh.material = mirrorReflectorMat;
       }
 
       reportProgress('BAKING ENVIRONMENT PROBES', 12, 0, 0);
@@ -9462,7 +12401,7 @@ export function Arena3D({
         const envScene = createArenaEnvironmentScene();
         pmremEnvTarget = pmremGenerator.fromScene(envScene, 0.04);
         scene.environment = pmremEnvTarget.texture;
-        scene.environmentIntensity = 0.9;
+        scene.environmentIntensity = 0.24;
         envScene.traverse((obj) => {
           if (obj instanceof THREE.Mesh) {
             obj.geometry?.dispose();
@@ -9475,19 +12414,32 @@ export function Arena3D({
       }
 
       try {
-        scenePass = pass(scene, camera);
-        renderPipeline = new RenderPipeline(r);
         advancedPipeline = new WebGPUAdvancedPipeline(r, scene, camera);
-        if (!isWebGLMode) {
-          computeBloodSystem = new WebGPUComputeBloodSystem(scene);
-          computeSparksSystem = new WebGPUComputeSparksSystem(scene);
-          volumetricSmokeSystem = new WebGPUVolumetricSmokeSystem(scene);
-          computeBloodSystem.setQuality(ctrlSettings.computePhysicsQuality || 'low');
-          computeSparksSystem.setQuality(ctrlSettings.computePhysicsQuality || 'low');
-          volumetricSmokeSystem.setQuality(ctrlSettings.volumetricSmokeQuality || 'low');
+        if (!advancedPipeline.renderPipeline) {
+          scenePass = pass(scene, camera);
+          renderPipeline = new RenderPipeline(r);
+          renderPipeline.outputNode = scenePass;
         }
+        computeBloodSystem = new WebGPUComputeBloodSystem(scene, isWebGLMode ? 4096 : 8192, isWebGLMode);
+        computeSparksSystem = new WebGPUComputeSparksSystem(scene, isWebGLMode ? 2048 : 4096, isWebGLMode);
+        volumetricSmokeSystem = new WebGPUVolumetricSmokeSystem(scene, isWebGLMode);
+        const initComputeOn = ctrlSettings.gpuComputePhysics !== false;
+        const initSmokeOn = ctrlSettings.volumetricSmokeEnabled !== false;
+        computeBloodSystem.setEnabled(initComputeOn);
+        computeBloodSystem.setQuality(ctrlSettings.computePhysicsQuality || 'low');
+        computeSparksSystem.setEnabled(initComputeOn);
+        computeSparksSystem.setQuality(ctrlSettings.computePhysicsQuality || 'low');
+        volumetricSmokeSystem.setEnabled(initSmokeOn);
+        volumetricSmokeSystem.setQuality(ctrlSettings.volumetricSmokeQuality || 'low');
       } catch (e) {
-        console.warn('WebGPU Advanced Pipeline / Compute setup error:', e);
+        console.warn('Advanced Pipeline / Particle Physics setup error:', e);
+        if (!renderPipeline) {
+          try {
+            scenePass = pass(scene, camera);
+            renderPipeline = new RenderPipeline(r);
+            renderPipeline.outputNode = scenePass;
+          } catch (e2) {}
+        }
       }
 
       if (!(r as any).getCurrentViewport) {
@@ -9515,6 +12467,10 @@ export function Arena3D({
 
       // Bind renderer reference temporarily for handleResize configuration
       renderer = r;
+      lastAppliedResizeW = -1;
+      lastAppliedResizeH = -1;
+      lastAppliedResizeDpr = -1;
+      lastAppliedGraphicsKey = '';
       const width = container.clientWidth;
       const height = container.clientHeight;
       if (width && height) {
@@ -9536,9 +12492,24 @@ export function Arena3D({
       const prevWristVisible = wristWound.group.visible;
       const prevMedkitArmVisible = medkitArm.group.visible;
       const prevReflectorVisible = mirrorReflectorMesh ? mirrorReflectorMesh.visible : false;
+      const prevHostileRootVisible = clubEnv.hostileRootGroup.visible;
+      const firstHostile = clubEnv.hostiles[0];
+      const prevFirstHostileStates = firstHostile
+        ? {
+            chest: firstHostile.chestWoundGroup.visible,
+            belly: firstHostile.bellyWoundGroup.visible,
+            headGore: firstHostile.headGoreGroup.visible,
+            muzzle: firstHostile.muzzleFlashMesh.visible,
+          }
+        : null;
+      const firstDropped = clubEnv.droppedRevolvers[0];
+      const prevFirstDroppedVisible = firstDropped ? firstDropped.group.visible : false;
       const prevCoreCount = landedCoreBloodIM.count;
       const prevDarkCount = landedDarkBloodIM.count;
       const prevBrightCount = landedBrightBloodIM.count;
+      const prevComputeBloodVis = computeBloodSystem?.mesh ? computeBloodSystem.mesh.visible : false;
+      const prevComputeSparksVis = computeSparksSystem?.mesh ? computeSparksSystem.mesh.visible : false;
+      const prevVolSmokeVis = volumetricSmokeSystem?.cigaretteSmokeMesh ? volumetricSmokeSystem.cigaretteSmokeMesh.visible : false;
 
       const shaderWarmupGroup = new THREE.Group();
       shaderWarmupGroup.name = 'shaderWarmupGroup';
@@ -9552,8 +12523,11 @@ export function Arena3D({
       shaderWarmupGroup.add(new THREE.Mesh(unitBoxGeo, sharedSparkMat));
       shaderWarmupGroup.add(new THREE.Mesh(unitSmokeQuadGeo, sharedSmokeMat));
       shaderWarmupGroup.add(new THREE.Mesh(unitSmokeQuadGeo, sharedHighSmokeMat));
+      if (lowSmokeMatPool[0]) shaderWarmupGroup.add(new THREE.Mesh(unitSmokeQuadGeo, lowSmokeMatPool[0]));
+      if (highSmokeMatPool[0]) shaderWarmupGroup.add(new THREE.Mesh(unitSmokeQuadGeo, highSmokeMatPool[0]));
       shaderWarmupGroup.add(new THREE.Mesh(unitBoxGeo, sharedLiquidMat));
       shaderWarmupGroup.add(new THREE.Mesh(unitBoxGeo, sharedDebrisMat));
+      shaderWarmupGroup.add(new THREE.Mesh(unitBoxGeo, sharedGlassShardMat));
       shaderWarmupGroup.add(new THREE.Mesh(unitPixelSplatGeo, sharedSplatMat));
       shaderWarmupGroup.add(new THREE.Mesh(unitShellCylinderGeo, sharedBrassShellMat));
       shaderWarmupGroup.add(new THREE.Mesh(unitShellCylinderGeo, sharedBlankShellMat));
@@ -9567,6 +12541,19 @@ export function Arena3D({
       frontGunBloodGroup.visible = true;
       wristWound.group.visible = true;
       medkitArm.group.visible = true;
+      clubEnv.hostileRootGroup.visible = true;
+      if (computeBloodSystem?.mesh) computeBloodSystem.mesh.visible = true;
+      if (computeSparksSystem?.mesh) computeSparksSystem.mesh.visible = true;
+      if (volumetricSmokeSystem?.cigaretteSmokeMesh) volumetricSmokeSystem.cigaretteSmokeMesh.visible = true;
+      if (firstHostile) {
+        firstHostile.chestWoundGroup.visible = true;
+        firstHostile.bellyWoundGroup.visible = true;
+        firstHostile.headGoreGroup.visible = true;
+        firstHostile.muzzleFlashMesh.visible = true;
+      }
+      if (firstDropped) {
+        firstDropped.group.visible = true;
+      }
       if (ar.activeItemAnimType !== 'MEDKIT') {
         medkitArm.setTreatmentState(0.5, 0.5);
       }
@@ -9579,27 +12566,29 @@ export function Arena3D({
       landedDarkBloodIM.count = Math.max(1, prevDarkCount);
       landedBrightBloodIM.count = Math.max(1, prevBrightCount);
 
-      const compileNodes: THREE.Object3D[] = [];
-      const compileMeshCounts: number[] = [];
+      // Reset lazy compute precompile tracking for this renderer instance
+      computeBloodPrecompiled = false;
+      computeSparksPrecompiled = false;
+      volumetricSmokePrecompiled = false;
 
+      let totalMeshes = 0;
       for (const child of scene.children) {
-        let meshCount = 0;
         child.traverse((obj) => {
           savedFrustumCulled.set(obj, obj.frustumCulled);
           obj.frustumCulled = false;
           if ((obj as any).isMesh) {
-            meshCount += 1;
+            totalMeshes += 1;
           }
         });
-        if (meshCount > 0) {
-          compileNodes.push(child);
-          compileMeshCounts.push(meshCount);
-          totalMeshes += meshCount;
-        }
       }
       scene.updateMatrixWorld(true);
 
-      reportProgress('COMPILING SCENE SHADERS', 24, 0, totalMeshes);
+      reportProgress(
+        isWebGLMode ? 'COMPILING GLSL SHADER PIPELINES' : 'COMPILING WGSL SHADER PIPELINES',
+        26,
+        0,
+        totalMeshes
+      );
       await yieldToMain();
 
       const restoreStagedScene = () => {
@@ -9614,6 +12603,19 @@ export function Arena3D({
         gunBloodGroup.visible = prevGunBloodVisible;
         frontGunBloodGroup.visible = prevFrontBloodVisible;
         wristWound.group.visible = prevWristVisible;
+        clubEnv.hostileRootGroup.visible = prevHostileRootVisible;
+        if (computeBloodSystem?.mesh) computeBloodSystem.mesh.visible = prevComputeBloodVis;
+        if (computeSparksSystem?.mesh) computeSparksSystem.mesh.visible = prevComputeSparksVis;
+        if (volumetricSmokeSystem?.cigaretteSmokeMesh) volumetricSmokeSystem.cigaretteSmokeMesh.visible = prevVolSmokeVis;
+        if (firstHostile && prevFirstHostileStates) {
+          firstHostile.chestWoundGroup.visible = prevFirstHostileStates.chest;
+          firstHostile.bellyWoundGroup.visible = prevFirstHostileStates.belly;
+          firstHostile.headGoreGroup.visible = prevFirstHostileStates.headGore;
+          firstHostile.muzzleFlashMesh.visible = prevFirstHostileStates.muzzle;
+        }
+        if (firstDropped) {
+          firstDropped.group.visible = prevFirstDroppedVisible;
+        }
         if (ar.activeItemAnimType !== 'MEDKIT') {
           medkitArm.reset();
         }
@@ -9636,21 +12638,36 @@ export function Arena3D({
         return;
       }
 
+      // Single parallel scene compilation pass (lets WebGPU createRenderPipelineAsync & WebGL KHR_parallel_shader_compile run across threads without redundant per-node passes)
       if (typeof (r as any).compileAsync === 'function') {
-        for (let i = 0; i < compileNodes.length; i++) {
-          if (isCancelled) break;
-          const node = compileNodes[i];
-          const weight = compileMeshCounts[i];
-          await (r as any).compileAsync(node, camera, scene);
-          compiledMeshes += weight;
-          const frac = totalMeshes > 0 ? compiledMeshes / totalMeshes : (i + 1) / Math.max(1, compileNodes.length);
-          reportProgress('COMPILING SCENE SHADERS', 24 + frac * 48, compiledMeshes, totalMeshes);
-          await yieldToMain();
-        }
+        let smoothPct = 28;
+        const progressTicker = setInterval(() => {
+          if (isCancelled) return;
+          smoothPct = Math.min(76, smoothPct + (76 - smoothPct) * 0.14);
+          const estCompiled = Math.min(
+            totalMeshes,
+            Math.round(((smoothPct - 26) / 52) * totalMeshes)
+          );
+          reportProgress(
+            isWebGLMode ? 'COMPILING GLSL SHADER PIPELINES' : 'COMPILING WGSL SHADER PIPELINES',
+            smoothPct,
+            estCompiled,
+            totalMeshes
+          );
+        }, 80);
 
-        if (!isCancelled) {
-          reportProgress('LINKING SCENE LIGHTING PIPELINES', 74, totalMeshes, totalMeshes);
+        try {
           await (r as any).compileAsync(scene, camera);
+        } finally {
+          clearInterval(progressTicker);
+        }
+        if (!isCancelled) {
+          reportProgress(
+            isWebGLMode ? 'GLSL PIPELINES COMPILED' : 'WGSL PIPELINES COMPILED',
+            78,
+            totalMeshes,
+            totalMeshes
+          );
         }
       }
 
@@ -9659,29 +12676,34 @@ export function Arena3D({
         return;
       }
 
+      // Only precompile WebGPU compute kernels that are active for the current graphics settings, in parallel
       if (!isWebGLMode) {
-        reportProgress('COMPILING COMPUTE KERNELS', 78, totalMeshes, totalMeshes);
-        await yieldToMain();
-        if (computeBloodSystem) {
-          await computeBloodSystem.precompile(r);
+        const initComputeOn = ctrlSettings.gpuComputePhysics !== false;
+        const initSmokeOn = ctrlSettings.volumetricSmokeEnabled !== false;
+        const computeTasks: Promise<void>[] = [];
+        if (initComputeOn && computeBloodSystem) {
+          computeBloodPrecompiled = true;
+          computeTasks.push(computeBloodSystem.precompile(r));
         }
-        reportProgress('COMPILING COMPUTE KERNELS', 81, totalMeshes, totalMeshes);
-        if (computeSparksSystem) {
-          await computeSparksSystem.precompile(r);
+        if (initComputeOn && computeSparksSystem) {
+          computeSparksPrecompiled = true;
+          computeTasks.push(computeSparksSystem.precompile(r));
         }
-        if (volumetricSmokeSystem) {
-          await volumetricSmokeSystem.precompile(r);
+        if (initSmokeOn && volumetricSmokeSystem) {
+          volumetricSmokePrecompiled = true;
+          computeTasks.push(volumetricSmokeSystem.precompile(r));
         }
-        reportProgress('COMPILING COMPUTE KERNELS', 84, totalMeshes, totalMeshes);
-        await yieldToMain();
-        if (isCancelled) {
-          restoreStagedScene();
-          return;
+        if (computeTasks.length > 0) {
+          reportProgress('COMPILING COMPUTE KERNELS', 82, totalMeshes, totalMeshes);
+          await Promise.all(computeTasks);
+          if (isCancelled) {
+            restoreStagedScene();
+            return;
+          }
         }
       }
 
-      reportProgress('COMPILING POST-PROCESSING GRAPH', 88, totalMeshes, totalMeshes);
-      await yieldToMain();
+      reportProgress('WARMING POST-PROCESSING GRAPH', 88, totalMeshes, totalMeshes);
       if (isCancelled) {
         restoreStagedScene();
         return;
@@ -9710,11 +12732,9 @@ export function Arena3D({
         const device = (r as any).backend?.device;
         if (device?.queue && typeof device.queue.onSubmittedWorkDone === 'function') {
           await device.queue.onSubmittedWorkDone();
-        } else {
-          await yieldToMain();
         }
       } catch (e) {
-        await yieldToMain();
+        // Ignore synchronization fallback errors
       }
 
       restoreStagedScene();
@@ -9722,6 +12742,18 @@ export function Arena3D({
 
     const triggerEmergencyWebGLFallback = async (report: WebGPUFailureReport) => {
       if (isCancelled || isFallbackTransitioning || activeIsWebGLSession) return;
+
+      // For non-fatal stalls (fps_collapse / queue_hang), verify WebGL 2.0 actually works BEFORE disposing WebGPU
+      if (
+        (report.category === 'fps_collapse' || report.category === 'queue_hang') &&
+        !canAcquireWebGL2Context()
+      ) {
+        console.warn(
+          `[WebGPUWatchdog] Keeping WebGPU active (${report.reason}) because WebGL 2.0 context is unavailable on this browser.`
+        );
+        return;
+      }
+
       isFallbackTransitioning = true;
       watchdog.detach();
       console.warn(`[WebGPUWatchdog] Emergency WebGL fallback triggered: ${report.reason} — ${report.details}`);
@@ -9741,11 +12773,26 @@ export function Arena3D({
       await yieldToMain();
       if (isCancelled) return;
 
+      // Briefly let any pending WebGPU validation error scopes settle before destroying device
+      try {
+        const pendingDevice = (renderer as any)?.backend?.device;
+        if (pendingDevice?.queue && typeof pendingDevice.queue.onSubmittedWorkDone === 'function') {
+          await Promise.race([
+            pendingDevice.queue.onSubmittedWorkDone().catch(() => {}),
+            new Promise((resolve) => setTimeout(resolve, 160)),
+          ]);
+        }
+      } catch (e) {}
+
       // 1. Dispose WebGPU backend stack first so GPU memory/swapchains release cleanly before allocating WebGL 2.0
       disposeActiveRendererStack();
+      await yieldToMain();
+      if (isCancelled) return;
 
-      // 2. Create fresh off-screen WebGL canvas (browsers permanently lock a canvas to its first context type)
+      // 2. Create fresh off-screen WebGL canvas with explicit non-zero backing dimensions (browsers lock a canvas to its first context type)
       const nextCanvas = document.createElement('canvas');
+      nextCanvas.width = Math.max(1, container.clientWidth || window.innerWidth || 1280);
+      nextCanvas.height = Math.max(1, container.clientHeight || window.innerHeight || 720);
       nextCanvas.className = activeCanvas.className;
       nextCanvas.style.cssText = activeCanvas.style.cssText;
       nextCanvas.style.position = 'absolute';
@@ -9807,13 +12854,61 @@ export function Arena3D({
       } catch (fallbackErr: any) {
         if (isCancelled) return;
         nextCanvas.remove();
-        isFallbackTransitioning = false;
-        console.error('Emergency WebGL fallback initialization failed:', fallbackErr);
-        const errMessage = fallbackErr?.message || 'Emergency WebGL 2.0 fallback failed to compile.';
-        setFallbackOverlay(null);
-        setWebGpuError(errMessage);
-        webGpuErrorRef.current = errMessage;
-        onCompileErrorRef.current?.(errMessage);
+
+        // If WebGL 2.0 is unavailable in this browser, recover cleanly onto a fresh WebGPU context instead of fatal-crashing
+        console.warn('WebGL 2.0 fallback unavailable; attempting clean WebGPU recovery:', fallbackErr?.message || fallbackErr);
+        const recoveryCanvas = document.createElement('canvas');
+        recoveryCanvas.width = Math.max(1, container.clientWidth || window.innerWidth || 1280);
+        recoveryCanvas.height = Math.max(1, container.clientHeight || window.innerHeight || 720);
+        recoveryCanvas.className = activeCanvas.className;
+        recoveryCanvas.style.cssText = activeCanvas.style.cssText;
+        recoveryCanvas.style.position = 'absolute';
+        recoveryCanvas.style.inset = '0';
+        recoveryCanvas.style.opacity = '0';
+        recoveryCanvas.style.pointerEvents = 'none';
+        container.appendChild(recoveryCanvas);
+
+        try {
+          resetWebGpuEmergencyFallback();
+          updateFallbackHud('RECOVERING WEBGPU PIPELINE', 16);
+          const rRecovered = await createWebGPURenderer(recoveryCanvas, { forceWebGL: false });
+          if (isCancelled) {
+            try { rRecovered.dispose(); } catch (e) {}
+            recoveryCanvas.remove();
+            return;
+          }
+          await configureRendererAndCompileShaders(rRecovered, false, true, (stage, progress) => {
+            updateFallbackHud(stage, progress);
+          });
+          if (isCancelled) {
+            disposeActiveRendererStack();
+            recoveryCanvas.remove();
+            return;
+          }
+          recoveryCanvas.style.position = '';
+          recoveryCanvas.style.inset = '';
+          recoveryCanvas.style.opacity = '1';
+          recoveryCanvas.style.pointerEvents = '';
+          if (activeCanvas.parentNode === container) {
+            activeCanvas.replaceWith(recoveryCanvas);
+          }
+          activeCanvas = recoveryCanvas;
+          (canvasRef as React.MutableRefObject<HTMLCanvasElement | null>).current = recoveryCanvas;
+          activeIsWebGLSession = false;
+          isFallbackTransitioning = false;
+          lastFrameTime = performance.now();
+          lastRawFrameTime = performance.now();
+          setFallbackOverlay(null);
+        } catch (recoveryErr: any) {
+          recoveryCanvas.remove();
+          isFallbackTransitioning = false;
+          console.error('Emergency fallback & WebGPU recovery both failed:', fallbackErr, recoveryErr);
+          const errMessage = fallbackErr?.message || 'Graphics pipeline failed to recover.';
+          setFallbackOverlay(null);
+          setWebGpuError(errMessage);
+          webGpuErrorRef.current = errMessage;
+          onCompileErrorRef.current?.(errMessage);
+        }
       }
     };
 
@@ -9896,15 +12991,22 @@ export function Arena3D({
     return () => {
       isCancelled = true;
       watchdog.detach();
+      stopAmbientDrone();
+      stopClubMusic();
+      stopCarEngineIdleSound();
+      clearSubtitles();
       if (fallbackOverlayTimeoutRef.current) clearTimeout(fallbackOverlayTimeoutRef.current);
       if (mouseInactivityTimerRef.current) clearTimeout(mouseInactivityTimerRef.current);
       cancelAnimationFrame(frameId);
       unsubscribeSettings();
       resizeObserver.disconnect();
       if (lastTouchTapConfirmTimer) clearTimeout(lastTouchTapConfirmTimer);
+      window.removeEventListener('mousedown', handleMouseDown);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
       window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlur);
       container.removeEventListener('touchstart', handleTouchStart);
       container.removeEventListener('touchmove', handleTouchMove);
       container.removeEventListener('touchend', handleTouchEnd);
@@ -9926,6 +13028,11 @@ export function Arena3D({
       if (mirrorReflectorMat) mirrorReflectorMat.dispose();
       shopHitBoxGeo.dispose();
       shopHitBoxMat.dispose();
+      if (tableGroundingGroup.parent) tableGroundingGroup.parent.remove(tableGroundingGroup);
+      tgGeos.forEach((g) => g.dispose());
+      tgMats.forEach((m) => m.dispose());
+      tgTexs.forEach((t) => t.dispose());
+      clubEnv.dispose();
       proceduralTextures.dispose();
       disposeActiveRendererStack();
     };
@@ -9935,6 +13042,7 @@ export function Arena3D({
     <div
       ref={containerRef}
       style={{ touchAction: 'none' }}
+      onContextMenu={(e) => e.preventDefault()}
       className="w-full h-full bg-black overflow-hidden relative flex justify-center items-center select-none"
     >
       <canvas
@@ -9951,11 +13059,11 @@ export function Arena3D({
       />
 
       {/* DYNAMIC HIGH-PERFORMANCE SCREENSPACE FLOATING TOOLTIP ABOVE THREE.JS OBJECTS */}
-      {/* PLAYER DEATH RED TINT VIGNETTE OVERLAY */}
+      {/* PLAYER DEATH & COMBAT DAMAGE RED TINT VIGNETTE OVERLAY */}
       <motion.div
-        className="absolute inset-0 pointer-events-none z-[118] transition-opacity duration-300"
+        className="absolute inset-0 pointer-events-none z-[118] transition-opacity duration-200"
         style={{
-          opacity: player.health <= 0 ? 1 : 0,
+          opacity: player.health <= 0 || escapeCombatHud.combatDead ? 1 : escapeCombatHud.hurtFlash ? 0.65 : 0,
           background: 'radial-gradient(circle at center, rgba(160, 0, 0, 0.35) 0%, rgba(90, 0, 0, 0.78) 55%, rgba(10, 0, 0, 0.98) 100%)',
           mixBlendMode: 'hard-light'
         }}
@@ -10273,6 +13381,391 @@ export function Arena3D({
           )}
         </div>
       </div>
+
+      {/* FIRST-PERSON EXPLORATION & TACTILE ESCAPE CENTER RETICLE DOT, INTERACTION PROMPT & COMBAT HUD */}
+      {(gameState === 'EXPLORING' || (gameState === 'ESCAPING' && escapeStageUi !== 'AUTO')) && (
+        <>
+          <div className="fixed inset-0 pointer-events-none z-[125] flex items-center justify-center">
+            <div className="relative flex flex-col items-center">
+              {gameState === 'ESCAPING' && escapeStageUi === 'ON_FOOT' && escapeCombatHud.gunPicked ? (
+                <div className="relative flex items-center justify-center">
+                  <div
+                    className={`rounded-full transition-all duration-100 ${
+                      escapeCombatHud.aimingHostile
+                        ? 'w-2 h-2 bg-red-500 ring-2 ring-red-500/60'
+                        : 'w-1.5 h-1.5 bg-neutral-100/90 shadow-[0_0_4px_rgba(0,0,0,0.95)]'
+                    }`}
+                  />
+                  {/* Crisp dynamic crosshair brackets tighten during ADS */}
+                  <div
+                    className={`absolute h-[1px] bg-neutral-200/75 transition-all duration-100 ${
+                      escapeCombatHud.aimingHostile ? 'bg-red-500' : ''
+                    }`}
+                    style={{ width: escapeCombatHud.isAds ? '5px' : '7px', right: escapeCombatHud.isAds ? '6px' : '11px' }}
+                  />
+                  <div
+                    className={`absolute h-[1px] bg-neutral-200/75 transition-all duration-100 ${
+                      escapeCombatHud.aimingHostile ? 'bg-red-500' : ''
+                    }`}
+                    style={{ width: escapeCombatHud.isAds ? '5px' : '7px', left: escapeCombatHud.isAds ? '6px' : '11px' }}
+                  />
+                  <div
+                    className={`absolute w-[1px] bg-neutral-200/75 transition-all duration-100 ${
+                      escapeCombatHud.aimingHostile ? 'bg-red-500' : ''
+                    }`}
+                    style={{ height: escapeCombatHud.isAds ? '5px' : '7px', bottom: escapeCombatHud.isAds ? '6px' : '11px' }}
+                  />
+                  <div
+                    className={`absolute w-[1px] bg-neutral-200/75 transition-all duration-100 ${
+                      escapeCombatHud.aimingHostile ? 'bg-red-500' : ''
+                    }`}
+                    style={{ height: escapeCombatHud.isAds ? '5px' : '7px', top: escapeCombatHud.isAds ? '6px' : '11px' }}
+                  />
+                  {/* Crisp hit/kill confirmation ticks */}
+                  {escapeCombatHud.hitMarker !== 'NONE' && (
+                    <>
+                      <div
+                        className={`absolute w-2.5 h-[1.5px] rotate-45 ${
+                          escapeCombatHud.hitMarker === 'KILL' ? 'bg-red-500' : 'bg-neutral-100'
+                        }`}
+                        style={{ transform: 'translate(-7px, -7px) rotate(45deg)' }}
+                      />
+                      <div
+                        className={`absolute w-2.5 h-[1.5px] -rotate-45 ${
+                          escapeCombatHud.hitMarker === 'KILL' ? 'bg-red-500' : 'bg-neutral-100'
+                        }`}
+                        style={{ transform: 'translate(7px, -7px) rotate(-45deg)' }}
+                      />
+                      <div
+                        className={`absolute w-2.5 h-[1.5px] -rotate-45 ${
+                          escapeCombatHud.hitMarker === 'KILL' ? 'bg-red-500' : 'bg-neutral-100'
+                        }`}
+                        style={{ transform: 'translate(-7px, 7px) rotate(-45deg)' }}
+                      />
+                      <div
+                        className={`absolute w-2.5 h-[1.5px] rotate-45 ${
+                          escapeCombatHud.hitMarker === 'KILL' ? 'bg-red-500' : 'bg-neutral-100'
+                        }`}
+                        style={{ transform: 'translate(7px, 7px) rotate(45deg)' }}
+                      />
+                    </>
+                  )}
+                </div>
+              ) : (
+                <div
+                  className={`rounded-full transition-all duration-150 ${
+                    explorePrompt
+                      ? 'w-2.5 h-2.5 bg-red-500 ring-2 ring-red-500/40'
+                      : 'w-1.5 h-1.5 bg-neutral-200/85 shadow-[0_0_4px_rgba(0,0,0,0.95)]'
+                  }`}
+                />
+              )}
+              {explorePrompt && (
+                <div className="mt-5 frosted-glass-ui px-3 py-1 font-mono text-[10px] tracking-[0.2em] text-neutral-100 uppercase whitespace-nowrap flex items-center gap-2">
+                  {inputType === 'gamepad' ? (
+                    <ControllerGlyph role="confirm" layout={controllerLayout} size="xs" />
+                  ) : inputType === 'kbm' ? (
+                    <span className="bg-[#16161a] text-red-400 px-1.5 py-0.5 border border-[#2e2e34] font-bold">
+                      {gameState === 'ESCAPING' && escapeStageUi === 'ENGINE_RUNNING'
+                        ? 'W / E / CLICK'
+                        : escapeCombatHud.gunPicked
+                          ? 'E'
+                          : 'E / CLICK'}
+                    </span>
+                  ) : null}
+                  <span>{explorePrompt.label}</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* TACTICAL ESCAPE COMBAT HUD (HP, 6-ROUND REVOLVER CYLINDER, AMBUSH TARGETS) */}
+          {gameState === 'ESCAPING' && escapeStageUi === 'ON_FOOT' && (escapeCombatHud.gunPicked || escapeCombatHud.ambushActive) && (
+            <>
+              {/* Bottom-Left Player Health */}
+              <div className="fixed left-4 sm:left-6 bottom-5 sm:bottom-7 z-[125] pointer-events-none frosted-glass-ui px-3.5 py-2.5 font-mono">
+                <div className="flex items-center justify-between gap-4 text-[10px] tracking-[0.22em] text-neutral-400 uppercase mb-1.5">
+                  <span>VITALS</span>
+                  <span className={escapeCombatHud.hp <= 30 ? 'text-red-500 font-bold' : 'text-neutral-200 font-bold tabular-nums'}>
+                    {escapeCombatHud.hp} HP
+                  </span>
+                </div>
+                <div className="w-32 sm:w-40 h-1.5 bg-[#121216] border border-[#2c2c34] overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-150 ${
+                      escapeCombatHud.hp <= 30 ? 'bg-red-600' : 'bg-red-700'
+                    }`}
+                    style={{ width: `${Math.max(0, Math.min(100, escapeCombatHud.hp))}%` }}
+                  />
+                </div>
+              </div>
+
+              {/* Top-Right Remaining Hostiles Indicator during Ambush */}
+              {escapeCombatHud.ambushActive && (
+                <div className="fixed right-4 sm:right-6 top-16 sm:top-6 z-[125] pointer-events-none frosted-glass-ui px-3.5 py-2 font-mono text-right">
+                  <div className="text-[9px] text-red-500 uppercase tracking-[0.24em] font-bold">
+                    {escapeCombatHud.hostilesAlive > 0 ? 'AMBUSH · HOSTILES' : 'CLUB CLEARED'}
+                  </div>
+                  <div className="text-sm sm:text-base text-neutral-100 font-bold tabular-nums tracking-wider">
+                    {escapeCombatHud.hostilesAlive > 0
+                      ? `${escapeCombatHud.hostilesAlive} / ${escapeCombatHud.hostilesTotal} LEFT`
+                      : 'REACH EXIT DOOR'}
+                  </div>
+                </div>
+              )}
+
+              {/* Bottom-Right Revolver 6-Chamber + Limited Reserve Counter (non-touch) */}
+              {escapeCombatHud.gunPicked && inputType !== 'touch' && (
+                <div className="fixed right-4 sm:right-6 bottom-5 sm:bottom-7 z-[125] pointer-events-none frosted-glass-ui px-3.5 py-2.5 font-mono">
+                  <div className="flex items-center justify-between gap-4 text-[10px] tracking-[0.2em] uppercase mb-1.5">
+                    <span className="text-neutral-400">REVOLVER</span>
+                    <span className={escapeCombatHud.isReloading ? 'text-amber-400 font-bold' : escapeCombatHud.ammo === 0 ? 'text-red-500 font-bold' : 'text-neutral-200 font-bold tabular-nums'}>
+                      {escapeCombatHud.isReloading ? (
+                        'RELOADING...'
+                      ) : (
+                        <>
+                          <span>{escapeCombatHud.ammo}</span>
+                          <span className="text-neutral-500 mx-1">/</span>
+                          <span className={escapeCombatHud.reserveAmmo <= 3 ? 'text-red-400' : 'text-amber-300/90'}>
+                            {escapeCombatHud.reserveAmmo}
+                          </span>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {Array.from({ length: 6 }).map((_, idx) => {
+                      const loaded = !escapeCombatHud.isReloading && idx < escapeCombatHud.ammo;
+                      return (
+                        <span
+                          key={idx}
+                          className={`w-2.5 h-2.5 rounded-full border transition-colors ${
+                            loaded
+                              ? 'bg-amber-500/90 border-amber-300/80'
+                              : 'bg-[#121216] border-[#34343e]'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                  {!escapeCombatHud.isReloading && escapeCombatHud.ammo < 6 && escapeCombatHud.reserveAmmo > 0 && (
+                    <div className="mt-1.5 text-[9px] text-neutral-400 tracking-[0.2em] uppercase">
+                      {inputType === 'gamepad' ? 'PRESS X/SQUARE TO RELOAD' : '[R] RELOAD'}
+                    </div>
+                  )}
+                  {!escapeCombatHud.isReloading && escapeCombatHud.reserveAmmo === 0 && (
+                    <div className="mt-1.5 text-[9px] text-red-400 tracking-[0.18em] uppercase font-bold">
+                      {escapeCombatHud.ammo === 0 ? 'EMPTY · LOOT DROPPED GUNS' : 'NO SPARE ROUNDS'}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+
+          {/* KBM / Gamepad Movement & Combat Controls Hint */}
+          {getControllerSettings().showKeyboardHud !== false && inputType !== 'touch' && (
+            <div className="hidden sm:flex fixed top-4 left-1/2 -translate-x-1/2 z-[120] pointer-events-none items-center gap-2.5 frosted-glass-ui px-3.5 py-1.5 font-mono text-[10px] uppercase tracking-wider text-neutral-300">
+              {gameState === 'ESCAPING' && escapeStageUi !== 'ON_FOOT' ? (
+                inputType === 'gamepad' ? (
+                  <>
+                    <span className="flex items-center gap-1.5"><ControllerGlyph role="rstick" layout={controllerLayout} size="xs" /><span>LOOK</span></span>
+                    <span className="text-neutral-700">·</span>
+                    <span className="flex items-center gap-1.5">
+                      <ControllerGlyph role={escapeStageUi === 'ENGINE_RUNNING' ? 'rt' : 'confirm'} layout={controllerLayout} size="xs" />
+                      <span>{escapeStageUi === 'ENGINE_RUNNING' ? 'GAS / DRIVE' : escapeStageUi === 'IN_CAR_OFF' ? 'TURN KEY' : 'STAND UP'}</span>
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span><span className="bg-[#16161a] text-neutral-200 px-1.5 py-0.5 border border-[#2e2e34] font-bold mr-1">MOUSE</span>LOOK</span>
+                    <span className="text-neutral-700">·</span>
+                    <span>
+                      <span className="bg-[#16161a] text-red-400 px-1.5 py-0.5 border border-[#2e2e34] font-bold mr-1">
+                        {escapeStageUi === 'ENGINE_RUNNING' ? 'W / E / CLICK' : 'E / CLICK'}
+                      </span>
+                      {escapeStageUi === 'ENGINE_RUNNING' ? 'DRIVE OFF' : escapeStageUi === 'IN_CAR_OFF' ? 'START ENGINE' : 'STAND UP'}
+                    </span>
+                  </>
+                )
+              ) : gameState === 'ESCAPING' && escapeCombatHud.gunPicked ? (
+                inputType === 'gamepad' ? (
+                  <>
+                    <span className="flex items-center gap-1.5"><ControllerGlyph role="lstick" layout={controllerLayout} size="xs" /><span>MOVE</span></span>
+                    <span className="text-neutral-700">·</span>
+                    <span className="flex items-center gap-1.5"><ControllerGlyph role="lt" layout={controllerLayout} size="xs" /><span>AIM</span></span>
+                    <span className="text-neutral-700">·</span>
+                    <span className="flex items-center gap-1.5"><ControllerGlyph role="rt" layout={controllerLayout} size="xs" /><span>FIRE</span></span>
+                    <span className="text-neutral-700">·</span>
+                    <span className="flex items-center gap-1.5"><ControllerGlyph role="west" layout={controllerLayout} size="xs" /><span>RELOAD</span></span>
+                    <span className="text-neutral-700">·</span>
+                    <span className="flex items-center gap-1.5"><ControllerGlyph role="confirm" layout={controllerLayout} size="xs" /><span>INTERACT</span></span>
+                  </>
+                ) : (
+                  <>
+                    <span><span className="bg-[#16161a] text-neutral-200 px-1.5 py-0.5 border border-[#2e2e34] font-bold mr-1">WASD</span>MOVE</span>
+                    <span className="text-neutral-700">·</span>
+                    <span><span className="bg-[#16161a] text-red-400 px-1.5 py-0.5 border border-[#2e2e34] font-bold mr-1">LMB</span>FIRE</span>
+                    <span className="text-neutral-700">·</span>
+                    <span><span className="bg-[#16161a] text-neutral-200 px-1.5 py-0.5 border border-[#2e2e34] font-bold mr-1">RMB</span>AIM</span>
+                    <span className="text-neutral-700">·</span>
+                    <span><span className="bg-[#16161a] text-neutral-200 px-1.5 py-0.5 border border-[#2e2e34] font-bold mr-1">R</span>RELOAD</span>
+                    <span className="text-neutral-700">·</span>
+                    <span><span className="bg-[#16161a] text-neutral-200 px-1.5 py-0.5 border border-[#2e2e34] font-bold mr-1">E</span>INTERACT</span>
+                  </>
+                )
+              ) : inputType === 'gamepad' ? (
+                <>
+                  <span className="flex items-center gap-1.5"><ControllerGlyph role="lstick" layout={controllerLayout} size="xs" /><span>WALK</span></span>
+                  <span className="text-neutral-700">·</span>
+                  <span className="flex items-center gap-1.5"><ControllerGlyph role="rstick" layout={controllerLayout} size="xs" /><span>LOOK</span></span>
+                  <span className="text-neutral-700">·</span>
+                  <span className="flex items-center gap-1.5"><ControllerGlyph role="lt" layout={controllerLayout} size="xs" /><span>SPRINT</span></span>
+                  <span className="text-neutral-700">·</span>
+                  <span className="flex items-center gap-1.5"><ControllerGlyph role="confirm" layout={controllerLayout} size="xs" /><span>INTERACT</span></span>
+                </>
+              ) : (
+                <>
+                  <span><span className="bg-[#16161a] text-neutral-200 px-1.5 py-0.5 border border-[#2e2e34] font-bold mr-1">WASD</span>WALK</span>
+                  <span className="text-neutral-700">·</span>
+                  <span><span className="bg-[#16161a] text-neutral-200 px-1.5 py-0.5 border border-[#2e2e34] font-bold mr-1">SHIFT</span>SPRINT</span>
+                  <span className="text-neutral-700">·</span>
+                  <span><span className="bg-[#16161a] text-neutral-200 px-1.5 py-0.5 border border-[#2e2e34] font-bold mr-1">MOUSE</span>LOOK</span>
+                  <span className="text-neutral-700">·</span>
+                  <span><span className="bg-[#16161a] text-red-400 px-1.5 py-0.5 border border-[#2e2e34] font-bold mr-1">E / CLICK</span>INTERACT</span>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* First-Class Mobile Touch Controls: Left Virtual Thumbstick + Right Context/Combat Actions */}
+          {inputType === 'touch' && (
+            <>
+              {(gameState === 'EXPLORING' || escapeStageUi === 'ON_FOOT') && (
+                <div
+                  data-ui="touch-stick"
+                  className="fixed left-4 bottom-8 w-28 h-28 rounded-full border border-[#3a3a44]/80 bg-[#0b0b0e]/60 z-[135] pointer-events-auto touch-none flex items-center justify-center"
+                  onTouchStart={(e) => {
+                    e.stopPropagation();
+                    const t = e.changedTouches[0];
+                    if (!t) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const cx = rect.left + rect.width / 2;
+                    const cy = rect.top + rect.height / 2;
+                    const maxR = rect.width * 0.38;
+                    const dx = t.clientX - cx;
+                    const dy = t.clientY - cy;
+                    const dist = Math.hypot(dx, dy);
+                    const scale = dist > maxR ? maxR / dist : 1;
+                    const kx = dx * scale;
+                    const ky = dy * scale;
+                    touchMoveVecRef.current = { x: kx / maxR, y: -ky / maxR, active: true, knobX: kx, knobY: ky };
+                    setTouchKnobUi({ active: true, x: kx, y: ky });
+                  }}
+                  onTouchMove={(e) => {
+                    e.stopPropagation();
+                    const t = e.changedTouches[0];
+                    if (!t) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const cx = rect.left + rect.width / 2;
+                    const cy = rect.top + rect.height / 2;
+                    const maxR = rect.width * 0.38;
+                    const dx = t.clientX - cx;
+                    const dy = t.clientY - cy;
+                    const dist = Math.hypot(dx, dy);
+                    const scale = dist > maxR ? maxR / dist : 1;
+                    const kx = dx * scale;
+                    const ky = dy * scale;
+                    touchMoveVecRef.current = { x: kx / maxR, y: -ky / maxR, active: true, knobX: kx, knobY: ky };
+                    setTouchKnobUi({ active: true, x: kx, y: ky });
+                  }}
+                  onTouchEnd={(e) => {
+                    e.stopPropagation();
+                    touchMoveVecRef.current = { x: 0, y: 0, active: false, knobX: 0, knobY: 0 };
+                    setTouchKnobUi({ active: false, x: 0, y: 0 });
+                  }}
+                  onTouchCancel={(e) => {
+                    e.stopPropagation();
+                    touchMoveVecRef.current = { x: 0, y: 0, active: false, knobX: 0, knobY: 0 };
+                    setTouchKnobUi({ active: false, x: 0, y: 0 });
+                  }}
+                >
+                  <div
+                    className="w-10 h-10 rounded-full bg-neutral-200/80 border border-red-700/70 transition-transform duration-75"
+                    style={{ transform: `translate(${touchKnobUi.x}px, ${touchKnobUi.y}px)` }}
+                  />
+                </div>
+              )}
+
+              {gameState === 'ESCAPING' && escapeStageUi === 'ON_FOOT' && escapeCombatHud.gunPicked ? (
+                <div className="fixed right-4 bottom-8 z-[135] flex flex-col items-end gap-2.5 pointer-events-auto">
+                  {explorePrompt && (
+                    <button
+                      type="button"
+                      onClick={() => triggerExploreActionRef.current?.()}
+                      className="min-h-[44px] px-4 py-2 bg-[#16161a]/95 active:bg-[#2a2a34] border border-[#3e3e48] text-neutral-100 font-mono text-[11px] font-bold tracking-[0.18em] uppercase"
+                    >
+                      {explorePrompt.label}
+                    </button>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => triggerEscapeReloadRef.current?.()}
+                      disabled={escapeCombatHud.isReloading || escapeCombatHud.ammo >= 6 || escapeCombatHud.reserveAmmo <= 0}
+                      className="min-h-[44px] px-3.5 py-2 bg-[#121216]/90 active:bg-[#282830] disabled:opacity-45 border border-[#3e3e48] text-neutral-200 font-mono text-[11px] font-bold tracking-[0.18em] uppercase"
+                    >
+                      {escapeCombatHud.isReloading ? '...' : `RELOAD (${escapeCombatHud.ammo}/${escapeCombatHud.reserveAmmo})`}
+                    </button>
+                    <button
+                      type="button"
+                      onTouchStart={(e) => { e.stopPropagation(); touchAdsActiveRef.current = true; }}
+                      onTouchEnd={(e) => { e.stopPropagation(); touchAdsActiveRef.current = false; }}
+                      onTouchCancel={(e) => { e.stopPropagation(); touchAdsActiveRef.current = false; }}
+                      onClick={() => { touchAdsActiveRef.current = !touchAdsActiveRef.current; }}
+                      className="min-h-[44px] px-3.5 py-2 bg-[#121216]/90 active:bg-[#282830] border border-[#3e3e48] text-neutral-200 font-mono text-[11px] font-bold tracking-[0.18em] uppercase"
+                    >
+                      ADS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => triggerEscapeFireRef.current?.()}
+                      className="min-h-[52px] px-5 py-3 bg-[#4a0b0e]/95 active:bg-[#7f1d1d] border border-red-600 text-neutral-100 font-mono text-xs font-bold tracking-[0.22em] uppercase"
+                    >
+                      FIRE
+                    </button>
+                  </div>
+                </div>
+              ) : explorePrompt ? (
+                <button
+                  type="button"
+                  onClick={() => triggerExploreActionRef.current?.()}
+                  className="fixed right-5 bottom-10 z-[135] pointer-events-auto min-h-[48px] px-5 py-3 bg-[#2a0709]/95 active:bg-[#4a0b0e] border border-red-700 text-neutral-100 font-mono text-xs font-bold tracking-[0.2em] uppercase"
+                >
+                  {explorePrompt.label}
+                </button>
+              ) : null}
+            </>
+          )}
+        </>
+      )}
+
+      {/* BLACK FADE CURTAIN DURING FINAL DRIVE-OFF */}
+      {gameState === 'ESCAPING' && (
+        <div
+          ref={escapeFadeRef}
+          className="fixed inset-0 bg-black pointer-events-none z-[130]"
+          style={{ opacity: 0 }}
+        />
+      )}
+
+      {/* GRITTY SUBTITLE BAR (EXPLORATION LORE, SEATED DEALER & ESCAPE DIALOGUE WITH BLIPS) */}
+      {activeSubtitle && (gameState === 'EXPLORING' || gameState === 'ESCAPING') && (
+        <SubtitleDisplay
+          speaker={activeSubtitle.speaker}
+          text={activeSubtitle.text}
+        />
+      )}
 
       <div 
         id="virtual-cursor" 

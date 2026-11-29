@@ -442,7 +442,7 @@ function evaluateSim(
 
 function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
   const isNightmare = input.difficulty === 'NIGHTMARE';
-  const ruthlessness = isNightmare ? 1.35 : 1.05;
+  const ruthlessness = isNightmare ? 1.22 : 1.05;
   const searchDepth = isNightmare ? 4 : 3;
 
   const {
@@ -601,8 +601,8 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
       : { action: 'SHOOT', target: 'player', reasoning: 'Attacking player maximizes expected round equity.' };
   let bestScore = Math.max(shootPlayerScore, shootSelfScore);
 
-  // Prevent infinite / tedious stalling in a single turn if score gain is negligible
-  const itemHardCap = isNightmare ? 5 : 3;
+  // Prevent infinite / tedious stalling or oppressive 5-item single-turn wipes
+  const itemHardCap = isNightmare ? 3 : 3;
   if (itemsUsedThisTurn < itemHardCap) {
     const tried = new Set<ItemType>();
     for (let idx = 0; idx < items.length; idx++) {

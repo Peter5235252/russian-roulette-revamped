@@ -4,12 +4,15 @@ import { Cylinder } from "./components/Cylinder";
 import { ItemRack } from "./components/ItemRack";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { Arena3D, ShaderCompileProgress } from "./components/Arena3D";
+import { SubtitleDisplay } from "./components/SubtitleDisplay";
 import { CustomCursor } from "./components/CustomCursor";
 import { useGameState } from "./hooks/useGameState";
-import { playHeartbeat, setHeartbeatStatus, playTapSound, playUIHover, playUISliderTick, playUIClick } from "./audio";
+import { playHeartbeat, setHeartbeatStatus, playTapSound, playUIHover, playUISliderTick, playUIClick, stopAmbientDrone } from "./audio";
 import { CustomSelect, SelectOption } from "./components/CustomSelect";
 import { ControllerGlyph } from "./components/ControllerGlyph";
+import { Lock } from "lucide-react";
 import { Difficulty, GameBranch } from "./types";
+import { isRevampedCompleted } from "./gameData";
 import {
   ControllerLayout,
   InputType,
@@ -76,8 +79,8 @@ export const getDifficultyConfig = (diff: Difficulty, branch: GameBranch = 'REVA
         glowShadow: '',
         badgeBg: 'bg-[#22090b] text-red-400 border-red-800',
         desc: isClassic
-          ? '30 HP · 0 Items · No Scalpel · 12 Self-Live DMG · Dealer 160 HP'
-          : '30 HP · 0 Items · 70 Self-Live DMG · Deceptive HUD · Dealer 200 HP',
+          ? '45 HP · 1 Item · No Scalpel · 12 Self-Live DMG · Dealer 145 HP'
+          : '45 HP · 1 Item · No One-Shots · Deceptive HUD · Dealer 155 HP',
         intensity: 'NIGHTMARE',
       };
   }
@@ -89,7 +92,7 @@ export const getLowHealthThreshold = (diff: Difficulty, branch: GameBranch = 'RE
       case 'NORMAL': return 25;
       case 'HARD': return 20;
       case 'VERY_HARD': return 15;
-      case 'NIGHTMARE': return 12;
+      case 'NIGHTMARE': return 15;
       default: return 25;
     }
   }
@@ -101,7 +104,7 @@ export const getLowHealthThreshold = (diff: Difficulty, branch: GameBranch = 'RE
     case 'VERY_HARD':
       return 20; // 20 or less is critical
     case 'NIGHTMARE':
-      return 10; // 10 or less is critical (when starting with 30 max health)
+      return 20; // 20 or less is critical (triggers dramatic low-HP heartbeat after surviving a live hit)
     default:
       return 30;
   }
@@ -116,6 +119,7 @@ export default function App() {
     currentChamberIndex,
     player,
     dealer,
+    dialogueSpeaker,
     message,
     subMessage,
     bloodLevel,
@@ -127,10 +131,14 @@ export default function App() {
     roundsSurvived,
     shooter,
     target,
-    coreStatus,
-    coreError,
+    activeItemType,
+    activeItemUser,
     buyItem,
     startGame,
+    enterTableFromExploration,
+    completeEscape,
+    failEscape,
+    returnToMenu,
     fireGun,
     useItem,
   } = useGameState();
@@ -139,11 +147,12 @@ export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [selectedItemIndex, setSelectedItemIndex] = useState(0);
   const [isHigh, setIsHigh] = useState(false);
+  const [revampedCompleted, setRevampedCompleted] = useState<boolean>(() => isRevampedCompleted());
   const [branch, setBranch] = useState<GameBranch>(() => {
     try {
       const saved = localStorage.getItem("russian_roulette_branch");
-      if (saved === "CLASSIC" || saved === "REVAMPED") {
-        return saved;
+      if (saved === "CLASSIC" && isRevampedCompleted()) {
+        return "CLASSIC";
       }
       return "REVAMPED";
     } catch {
@@ -165,13 +174,32 @@ export default function App() {
   const [controllerLayout, setControllerLayout] = useState<ControllerLayout>(() => getControllerSettings().controllerLayout || "xbox");
   const [bloodEffectsEnabled, setBloodEffectsEnabled] = useState(() => getControllerSettings().bloodEffectsEnabled !== false);
   const [webGpuSupported, setWebGpuSupported] = useState<boolean>(true);
+  const [arenaMounted, setArenaMounted] = useState(false);
+  const [shadersCompiled, setShadersCompiled] = useState(false);
   const [shaderCompileState, setShaderCompileState] = useState<(ShaderCompileProgress & { active: boolean }) | null>(null);
   const pendingStartRef = useRef<{ difficulty: Difficulty; branch: GameBranch } | null>(null);
   const showShaderScreen = Boolean(shaderCompileState?.active);
   const shaderCompileActiveRef = useRef(false);
   shaderCompileActiveRef.current = showShaderScreen;
 
+  useEffect(() => {
+    const syncUnlocked = () => {
+      const unlocked = isRevampedCompleted();
+      setRevampedCompleted(unlocked);
+      if (!unlocked) {
+        setBranch("REVAMPED");
+      }
+    };
+    window.addEventListener("rr-revamped-completed", syncUnlocked);
+    window.addEventListener("storage", syncUnlocked);
+    return () => {
+      window.removeEventListener("rr-revamped-completed", syncUnlocked);
+      window.removeEventListener("storage", syncUnlocked);
+    };
+  }, []);
+
   const handleBranchChange = (val: GameBranch) => {
+    if (val === "CLASSIC" && !isRevampedCompleted()) return;
     setBranch(val);
     try {
       localStorage.setItem("russian_roulette_branch", val);
@@ -236,7 +264,12 @@ export default function App() {
 
   const isPlayerTurn = gameState === "PLAYER_TURN";
   const showControls = isPlayerTurn;
-  const isActionInProgress = gameState === "SHOOTING" || gameState === "ITEM_USE" || gameState === "LOADING" || gameState === "DEALER_TURN";
+  const isActionInProgress =
+    gameState === "SHOOTING" ||
+    gameState === "ITEM_USE" ||
+    gameState === "LOADING" ||
+    gameState === "DEALER_TURN" ||
+    gameState === "ESCAPING";
 
   useEffect(() => {
     if (selectedItemIndex >= player.items.length) {
@@ -398,7 +431,9 @@ export default function App() {
         if (gameState === "MENU") {
           if (e.key === "ArrowUp" || e.code === "KeyW" || e.key === "ArrowDown" || e.code === "KeyS") {
             e.preventDefault();
-            handleBranchChange(branch === "CLASSIC" ? "REVAMPED" : "CLASSIC");
+            if (revampedCompleted) {
+              handleBranchChange(branch === "CLASSIC" ? "REVAMPED" : "CLASSIC");
+            }
           } else if (e.key === "ArrowLeft" || e.code === "KeyA") {
             e.preventDefault();
             const diffs: Difficulty[] = ["NORMAL", "HARD", "VERY_HARD", "NIGHTMARE"];
@@ -478,15 +513,17 @@ export default function App() {
             vibrateGamepad("click");
           }
           if ((sem.anyUp && !wasUpPressed) || (sem.anyDown && !wasDownPressed)) {
-            setBranch((prev) => {
-              const next: GameBranch = prev === "CLASSIC" ? "REVAMPED" : "CLASSIC";
-              try {
-                localStorage.setItem("russian_roulette_branch", next);
-              } catch {}
-              return next;
-            });
-            playUIHover(0.4);
-            vibrateGamepad("click");
+            if (isRevampedCompleted()) {
+              setBranch((prev) => {
+                const next: GameBranch = prev === "CLASSIC" ? "REVAMPED" : "CLASSIC";
+                try {
+                  localStorage.setItem("russian_roulette_branch", next);
+                } catch {}
+                return next;
+              });
+              playUIHover(0.4);
+              vibrateGamepad("click");
+            }
           }
           if (sem.anyLeft && !wasLeftPressed) {
             setDifficulty((prev) => {
@@ -565,6 +602,111 @@ export default function App() {
         )}
       </AnimatePresence>
 
+      {/* Persistently mounted 3D Arena World — compiled once per session so Menu/Death never recompile WGSL or GLSL shaders */}
+      {arenaMounted && (
+        <div
+          className={`fixed inset-0 w-full h-full z-0 overflow-hidden ${
+            gameState === "MENU" && !showShaderScreen
+              ? "invisible pointer-events-none"
+              : "pointer-events-auto"
+          }`}
+          aria-hidden={gameState === "MENU" && !showShaderScreen}
+        >
+          <Arena3D
+            gameState={gameState}
+            chambers={chambers}
+            currentChamberIndex={currentChamberIndex}
+            player={player}
+            dealer={dealer}
+            message={message}
+            subMessage={subMessage}
+            bloodLevel={bloodLevel}
+            doubleDamageActive={doubleDamageActive}
+            retaliationActive={retaliationActive}
+            selectedItemIndex={selectedItemIndex}
+            bloodCurrency={bloodCurrency}
+            showControls={showControls}
+            useItem={useItem}
+            fireGun={fireGun}
+            buyItem={buyItem}
+            playerDamageReductionEnd={playerDamageReductionEnd}
+            dealerDamageReductionEnd={dealerDamageReductionEnd}
+            difficulty={activeDifficulty}
+            branch={activeBranch}
+            shooter={shooter}
+            target={target}
+            activeItemType={activeItemType}
+            activeItemUser={activeItemUser}
+            enterTableFromExploration={enterTableFromExploration}
+            onEscapeComplete={completeEscape}
+            onEscapeFailed={failEscape}
+            onShaderCompileProgress={(info) => {
+              setShaderCompileState({ active: true, ...info });
+            }}
+            onShaderCompileComplete={() => {
+              setShadersCompiled(true);
+              setShaderCompileState(null);
+              const pending = pendingStartRef.current;
+              pendingStartRef.current = null;
+              if (pending) {
+                startGame(pending.difficulty, false, pending.branch);
+              }
+            }}
+            onShaderCompileError={() => {
+              setShadersCompiled(false);
+              setArenaMounted(false);
+              setShaderCompileState(null);
+              pendingStartRef.current = null;
+            }}
+          />
+        </div>
+      )}
+
+      {/* Minimalist Gritty Shader Pre-Compilation Screen (one-time per session) */}
+      {showShaderScreen && shaderCompileState && (
+        <div className="fixed inset-0 z-[300] bg-[#08080a] flex flex-col items-center justify-center p-6 select-none font-mono">
+          <div className="w-full max-w-md border border-[#26262b] bg-[#0b0b0d] p-6 flex flex-col gap-5">
+            <div className="flex items-center justify-between border-b border-[#26262b] pb-3">
+              <span className="text-[11px] font-bold tracking-[0.22em] text-neutral-200 uppercase">
+                SHADER COMPILATION
+              </span>
+              <span className="text-[10px] tracking-[0.16em] text-red-500 font-bold uppercase tabular-nums">
+                {shaderCompileState.backend}
+              </span>
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between text-[10px] tracking-[0.15em] uppercase">
+                <span className="text-neutral-400 truncate pr-3">
+                  {shaderCompileState.stage}
+                </span>
+                <span className="text-neutral-200 font-bold tabular-nums shrink-0">
+                  {shaderCompileState.progress}%
+                </span>
+              </div>
+
+              <div className="w-full h-1.5 bg-[#141418] border border-[#26262b] overflow-hidden">
+                <div
+                  className="h-full bg-[#7f1d1d] transition-[width] duration-150 ease-out"
+                  style={{ width: `${shaderCompileState.progress}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between text-[10px] text-neutral-500 tracking-[0.14em] uppercase tabular-nums border-t border-[#1e1e23] pt-3">
+              <span>
+                {shaderCompileState.total > 0
+                  ? `PIPELINES ${shaderCompileState.compiled}/${shaderCompileState.total}`
+                  : "PREPARING PIPELINES"}
+              </span>
+              <span>
+                {(shaderCompileState.elapsedMs / 1000).toFixed(2)}S
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
       {gameState === "MENU" && !showShaderScreen ? (
         <div className="flex-1 flex flex-col items-center justify-center p-8 z-10 text-center">
           <h1
@@ -572,14 +714,9 @@ export default function App() {
           >
             RUSSIAN <br /> ROULETTE
           </h1>
-          <p className="text-neutral-500 font-mono tracking-[0.25em] uppercase mb-10 text-xs">
-            PULL THE TRIGGER. FACE THE DEALER.
+          <p className="text-neutral-500 font-mono tracking-[0.22em] uppercase mb-10 text-xs max-w-md leading-relaxed">
+            THE DEAL WENT SOUTH. PROVE YOU&apos;RE WORTHY. WALK OUT WITH THE CASH.
           </p>
-          {coreStatus === 'failed' && (
-            <p role="alert" className="max-w-md mb-6 text-red-400 font-mono text-xs leading-relaxed">
-              Rust game core unavailable: {coreError || 'unknown loading error'}
-            </p>
-          )}
 
           <div className="flex flex-col items-center gap-4 mb-8 max-w-md w-full mx-auto px-2">
             {/* Minimalist Branch Selector: Classic vs Revamped */}
@@ -595,15 +732,21 @@ export default function App() {
                 <button
                   type="button"
                   role="tab"
+                  disabled={!revampedCompleted}
+                  aria-disabled={!revampedCompleted}
                   aria-selected={branch === "CLASSIC"}
+                  title={!revampedCompleted ? "Complete a playthrough of REVAMPED to unlock Classic" : undefined}
                   onClick={() => handleBranchChange("CLASSIC")}
-                  className={`px-4 py-2 font-mono text-[11px] uppercase tracking-[0.22em] font-bold whitespace-nowrap transition-colors cursor-pointer border-b-2 -mb-[1px] ${
-                    branch === "CLASSIC"
-                      ? "text-neutral-100 border-red-700"
-                      : "text-neutral-500 border-transparent hover:text-neutral-300"
+                  className={`px-4 py-2 font-mono text-[11px] uppercase tracking-[0.22em] font-bold whitespace-nowrap transition-colors border-b-2 -mb-[1px] inline-flex items-center gap-1.5 ${
+                    !revampedCompleted
+                      ? "text-neutral-600 border-transparent opacity-50 cursor-not-allowed"
+                      : branch === "CLASSIC"
+                      ? "text-neutral-100 border-red-700 cursor-pointer"
+                      : "text-neutral-500 border-transparent hover:text-neutral-300 cursor-pointer"
                   }`}
                 >
-                  CLASSIC
+                  {!revampedCompleted && <Lock className="w-3 h-3 text-neutral-500 shrink-0" />}
+                  <span>CLASSIC</span>
                 </button>
                 <button
                   type="button"
@@ -658,8 +801,13 @@ export default function App() {
 
           <button
             onClick={() => {
+              if (arenaMounted && shadersCompiled) {
+                startGame(difficulty, false, branch);
+                return;
+              }
               const initialBackend = webGpuSupported ? "WEBGPU · WGSL" : "WEBGL 2.0 · GLSL";
               pendingStartRef.current = { difficulty, branch };
+              setArenaMounted(true);
               setShaderCompileState({
                 active: true,
                 backend: initialBackend,
@@ -670,113 +818,24 @@ export default function App() {
                 elapsedMs: 0,
               });
             }}
-            disabled={coreStatus !== 'ready'}
-            className="btn-rusty px-10 py-3.5 min-h-[48px] text-base font-bold tracking-[0.25em] flex items-center justify-center gap-3 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            className="btn-rusty px-10 py-3.5 min-h-[48px] text-base font-bold tracking-[0.25em] flex items-center justify-center gap-3 cursor-pointer"
           >
             {inputType === "gamepad" && (
               <ControllerGlyph role="confirm" layout={controllerLayout} size="lg" />
             )}
-            {coreStatus === 'loading' ? 'LOADING GAME CORE' : 'ENTER CHAMBER'}
+            ENTER CLUB
           </button>
         </div>
       ) : (
-        // --- 3D MODE IMMERSIVE FULL-SCREEN VISUAL LAYOUT ---
+        // --- 3D MODE IMMERSIVE FULL-SCREEN HUD ---
         <>
-          {/* Full Screen 3D Arena World background */}
-          <div className="fixed inset-0 w-full h-full z-0 overflow-hidden pointer-events-auto">
-            <Arena3D
-              gameState={gameState}
-              chambers={chambers}
-              currentChamberIndex={currentChamberIndex}
-              player={player}
-              dealer={dealer}
-              message={message}
-              subMessage={subMessage}
-              bloodLevel={bloodLevel}
-              doubleDamageActive={doubleDamageActive}
-              retaliationActive={retaliationActive}
-              selectedItemIndex={selectedItemIndex}
-              bloodCurrency={bloodCurrency}
-              showControls={showControls}
-              useItem={useItem}
-              fireGun={fireGun}
-              buyItem={buyItem}
-              playerDamageReductionEnd={playerDamageReductionEnd}
-              dealerDamageReductionEnd={dealerDamageReductionEnd}
-              difficulty={activeDifficulty}
-              branch={activeBranch}
-              shooter={shooter}
-              target={target}
-              onShaderCompileProgress={(info) => {
-                setShaderCompileState({ active: true, ...info });
-              }}
-              onShaderCompileComplete={() => {
-                setShaderCompileState(null);
-                const pending = pendingStartRef.current;
-                pendingStartRef.current = null;
-                if (pending) {
-                  startGame(pending.difficulty, false, pending.branch);
-                }
-              }}
-              onShaderCompileError={() => {
-                setShaderCompileState(null);
-                pendingStartRef.current = null;
-              }}
-            />
-          </div>
-
-          {/* Minimalist Gritty Shader Pre-Compilation Screen */}
-          {showShaderScreen && shaderCompileState && (
-            <div className="fixed inset-0 z-[300] bg-[#08080a] flex flex-col items-center justify-center p-6 select-none font-mono">
-              <div className="w-full max-w-md border border-[#26262b] bg-[#0b0b0d] p-6 flex flex-col gap-5">
-                <div className="flex items-center justify-between border-b border-[#26262b] pb-3">
-                  <span className="text-[11px] font-bold tracking-[0.22em] text-neutral-200 uppercase">
-                    SHADER COMPILATION
-                  </span>
-                  <span className="text-[10px] tracking-[0.16em] text-red-500 font-bold uppercase tabular-nums">
-                    {shaderCompileState.backend}
-                  </span>
-                </div>
-
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center justify-between text-[10px] tracking-[0.15em] uppercase">
-                    <span className="text-neutral-400 truncate pr-3">
-                      {shaderCompileState.stage}
-                    </span>
-                    <span className="text-neutral-200 font-bold tabular-nums shrink-0">
-                      {shaderCompileState.progress}%
-                    </span>
-                  </div>
-
-                  <div className="w-full h-1.5 bg-[#141418] border border-[#26262b] overflow-hidden">
-                    <div
-                      className="h-full bg-[#7f1d1d] transition-[width] duration-150 ease-out"
-                      style={{ width: `${shaderCompileState.progress}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between text-[10px] text-neutral-500 tracking-[0.14em] uppercase tabular-nums border-t border-[#1e1e23] pt-3">
-                  <span>
-                    {shaderCompileState.total > 0
-                      ? `PIPELINES ${shaderCompileState.compiled}/${shaderCompileState.total}`
-                      : "PREPARING PIPELINES"}
-                  </span>
-                  <span>
-                    {(shaderCompileState.elapsedMs / 1000).toFixed(2)}S
-                  </span>
-                </div>
-              </div>
-            </div>
-          )}
-
           {/* Immersive high-contrast floating overlay HUD */}
           {!showShaderScreen && (
             <div className="fixed inset-0 flex flex-col justify-between p-4 sm:p-8 z-10 pointer-events-none select-none">
-                  {(player.health > 0 || gameState === "MENU") && !isActionInProgress && (
+                  {((player.health > 0 && gameState !== "GAME_OVER" && gameState !== "ESCAPING" && gameState !== "VICTORY") || gameState === "MENU") && !isActionInProgress && (
               <button
                  onClick={() => {
-                   if ((player.health > 0 || gameState === "MENU") && !isActionInProgress) {
+                   if (((player.health > 0 && gameState !== "GAME_OVER" && gameState !== "ESCAPING" && gameState !== "VICTORY") || gameState === "MENU") && !isActionInProgress) {
                      setIsSettingsOpen(true);
                    }
                  }}
@@ -791,7 +850,7 @@ export default function App() {
             )}
 
             {/* Difficulty-Scaled Cylinder Load Overlay HUD */}
-            {gameState !== "MENU" && unspentTotal > 0 && (
+            {gameState !== "MENU" && gameState !== "EXPLORING" && gameState !== "ESCAPING" && gameState !== "VICTORY" && unspentTotal > 0 && (
               <>
                 {/* 1. NORMAL MODE: Full Physical Shell Count */}
                 {activeDifficulty === "NORMAL" && (
@@ -906,42 +965,46 @@ export default function App() {
             )}
 
             {/* Top Row: Dealer Hand info */}
-            <div className="flex justify-between items-start w-full mt-1 sm:mt-0">
-              <div className="flex items-center gap-3 pointer-events-auto">
-              </div>
-              <div className="text-[10px] font-mono text-neutral-400 frosted-glass-ui px-2.5 py-1 select-none tabular-nums">
-                DEALER {dealer.items.length}/8
-              </div>
-            </div>
-
-            {/* Bottom Section */}
-            <div className="flex flex-col gap-3 w-full mt-auto">
-              <div className="flex justify-between items-end w-full">
-                <div className="pointer-events-auto">
+            {gameState !== "EXPLORING" && gameState !== "ESCAPING" && gameState !== "VICTORY" && (
+              <div className="flex justify-between items-start w-full mt-1 sm:mt-0">
+                <div className="flex items-center gap-3 pointer-events-auto">
                 </div>
-
-                <div className="flex flex-col items-end">
-                  <span className="text-[10px] font-mono text-neutral-400 uppercase frosted-glass-ui px-2.5 py-1 tracking-wider tabular-nums mb-14 sm:mb-0">
-                    ITEMS {player.items.length}/8
-                  </span>
+                <div className="text-[10px] font-mono text-neutral-400 frosted-glass-ui px-2.5 py-1 select-none tabular-nums">
+                  DEALER {dealer.items.length}/8
                 </div>
-              </div>
-            </div>
-
-            {/* Dialogue Box: Centered cleanly above the bottom shoot self hitbox */}
-            {gameState !== "SHOOTING" &&
-              !(gameState === "GAME_OVER" && player.health <= 0) && (
-              <div className="absolute bottom-[28vh] md:bottom-[30.5vh] left-1/2 -translate-x-1/2 text-center max-w-2xl w-full px-4 flex flex-col gap-1.5 items-center pointer-events-none select-text z-20 animate-fade-in">
-                <h2 className="text-sm sm:text-lg md:text-xl font-mono text-white tracking-[0.18em] sm:tracking-[0.2em] font-bold uppercase drop-shadow-[0_2px_12px_rgba(0,0,0,1.0)]">
-                  {message}
-                </h2>
-                {subMessage && (
-                  <p className="text-red-500 font-serif italic text-xs sm:text-sm md:text-base drop-shadow-[0_1.5px_6px_rgba(0,0,0,1.0)]">
-                    {subMessage}
-                  </p>
-                )}
               </div>
             )}
+
+            {/* Bottom Section */}
+            {gameState !== "EXPLORING" && gameState !== "ESCAPING" && gameState !== "VICTORY" && (
+              <div className="flex flex-col gap-3 w-full mt-auto">
+                <div className="flex justify-between items-end w-full">
+                  <div className="pointer-events-auto">
+                  </div>
+
+                  <div className="flex flex-col items-end">
+                    <span className="text-[10px] font-mono text-neutral-400 uppercase frosted-glass-ui px-2.5 py-1 tracking-wider tabular-nums mb-14 sm:mb-0">
+                      ITEMS {player.items.length}/8
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Spoken Character Dialogue Subtitles during Russian Roulette */}
+            {gameState !== "EXPLORING" &&
+              gameState !== "ESCAPING" &&
+              gameState !== "VICTORY" &&
+              gameState !== "SHOOTING" &&
+              !(gameState === "GAME_OVER" && player.health <= 0) &&
+              Boolean(message) && (
+                <SubtitleDisplay
+                  speaker={dialogueSpeaker || "THE DEALER"}
+                  text={message}
+                  subText={subMessage}
+                  bottomClassName="bottom-32 sm:bottom-20"
+                />
+              )}
           </div>
         )}
         </>
@@ -957,37 +1020,37 @@ export default function App() {
         />
       )}
 
-      {/* GLOBAL GAME OVER OVERLAY */}
-      {gameState === "GAME_OVER" && (showDeathScreen || dealer.health <= 0) && (
+      {/* PLAYER DEATH SCREEN */}
+      {gameState === "GAME_OVER" && player.health <= 0 && showDeathScreen && (
         <div className="fixed inset-0 bg-[#070709] flex flex-col items-center justify-center z-[200] p-6">
-          {player.health <= 0 ? (
-            <motion.div
-              initial={{ opacity: 0, y: 16 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.4, ease: "easeOut" }}
-              className="flex flex-col items-center gap-6 z-10 w-full max-w-sm"
-            >
-              <h2 className="text-7xl sm:text-8xl font-black text-red-700 font-serif tracking-[0.2em] uppercase select-none text-center">
-                DEAD
-              </h2>
+          <motion.div
+            initial={{ opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.4, ease: "easeOut" }}
+            className="flex flex-col items-center gap-6 z-10 w-full max-w-sm"
+          >
+            <h2 className="text-7xl sm:text-8xl font-black text-red-700 font-serif tracking-[0.2em] uppercase select-none text-center">
+              DEAD
+            </h2>
 
-              <div className="w-full font-mono text-xs text-neutral-300 tracking-wider uppercase flex flex-col gap-2 frosted-glass-ui px-5 py-4 tabular-nums">
-                <div className="flex justify-between border-b border-neutral-800 pb-2">
-                  <span className="text-neutral-500">Rounds Survived</span>
-                  <span className="text-neutral-200 font-bold">{roundsSurvived}</span>
-                </div>
-                <div className="flex justify-between border-b border-neutral-800 pb-2">
-                  <span className="text-neutral-500">Blood Splattered</span>
-                  <span className="text-red-500 font-bold">{bloodLevel}%</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-neutral-500">Lost Blood</span>
-                  <span className="text-neutral-200 font-bold">{bloodCurrency}</span>
-                </div>
+            <div className="w-full font-mono text-xs text-neutral-300 tracking-wider uppercase flex flex-col gap-2 frosted-glass-ui px-5 py-4 tabular-nums">
+              <div className="flex justify-between border-b border-neutral-800 pb-2">
+                <span className="text-neutral-500">Rounds Survived</span>
+                <span className="text-neutral-200 font-bold">{roundsSurvived}</span>
               </div>
+              <div className="flex justify-between border-b border-neutral-800 pb-2">
+                <span className="text-neutral-500">Blood Splattered</span>
+                <span className="text-red-500 font-bold">{bloodLevel}%</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-neutral-500">Lost Blood</span>
+                <span className="text-neutral-200 font-bold">{bloodCurrency}</span>
+              </div>
+            </div>
 
+            <div className="flex flex-col gap-3 w-full">
               <button
-                onClick={() => startGame(activeDifficulty, false, activeBranch)}
+                onClick={() => startGame(activeDifficulty, false, activeBranch, true)}
                 className="btn-rusty w-full py-3.5 min-h-[48px] text-sm font-bold tracking-[0.25em] uppercase cursor-pointer flex items-center justify-center gap-3"
               >
                 {inputType === "gamepad" && (
@@ -995,45 +1058,76 @@ export default function App() {
                 )}
                 TRY AGAIN
               </button>
-            </motion.div>
-          ) : (
-            <motion.div
-              initial={{ opacity: 0, y: 16 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.4, ease: "easeOut" }}
-              className="flex flex-col items-center gap-6 z-10 w-full max-w-sm"
-            >
-              <div className="text-center space-y-2">
-                <h2 className="text-5xl sm:text-6xl font-black text-neutral-200 font-serif tracking-[0.2em] uppercase select-none">
-                  SURVIVED
-                </h2>
-                <p className="text-neutral-500 font-mono text-[11px] uppercase tracking-widest">
-                  The house is still waiting.
-                </p>
-              </div>
-
-              <div className="w-full font-mono text-xs text-neutral-300 tracking-wider uppercase flex flex-col gap-2 frosted-glass-ui px-5 py-4 tabular-nums">
-                <div className="flex justify-between border-b border-neutral-800 pb-2">
-                  <span className="text-neutral-500">Rounds Survived</span>
-                  <span className="text-neutral-200 font-bold">{roundsSurvived}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-neutral-500">Retained Blood</span>
-                  <span className="text-red-500 font-bold">{bloodCurrency}</span>
-                </div>
-              </div>
-
               <button
-                onClick={() => startGame(activeDifficulty, true, activeBranch)}
+                type="button"
+                onClick={() => {
+                  stopAmbientDrone();
+                  returnToMenu();
+                }}
+                className="w-full py-2.5 text-xs font-mono uppercase tracking-[0.22em] text-neutral-400 hover:text-neutral-200 border border-[#26262b] bg-[#0d0d10] cursor-pointer"
+              >
+                MAIN MENU
+              </button>
+            </div>
+          </motion.div>
+        </div>
+      )}
+
+      {/* GROUNDED POST-GETAWAY END SCREEN */}
+      {gameState === "VICTORY" && (
+        <div className="fixed inset-0 bg-[#050507] flex flex-col items-center justify-center z-[200] p-6">
+          <motion.div
+            initial={{ opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.55, ease: "easeOut" }}
+            className="flex flex-col items-center gap-6 z-10 w-full max-w-sm"
+          >
+            <div className="text-center space-y-2">
+              <h2 className="text-4xl sm:text-5xl font-black text-neutral-100 font-serif tracking-[0.18em] uppercase select-none">
+                GONE IN THE DARK
+              </h2>
+              <p className="text-neutral-500 font-mono text-[11px] uppercase tracking-widest leading-relaxed">
+                Sixty grand on the passenger seat. No tail in the rearview.
+              </p>
+            </div>
+
+            <div className="w-full font-mono text-xs text-neutral-300 tracking-wider uppercase flex flex-col gap-2 frosted-glass-ui px-5 py-4 tabular-nums">
+              <div className="flex justify-between border-b border-neutral-800 pb-2">
+                <span className="text-neutral-500">Cash Secured</span>
+                <span className="text-neutral-100 font-bold">$60,000</span>
+              </div>
+              <div className="flex justify-between border-b border-neutral-800 pb-2">
+                <span className="text-neutral-500">Rounds Cleared</span>
+                <span className="text-neutral-200 font-bold">{roundsSurvived}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-neutral-500">Blood Retained</span>
+                <span className="text-red-500 font-bold">{bloodCurrency}</span>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-3 w-full">
+              <button
+                onClick={() => startGame(activeDifficulty, false, activeBranch, false)}
                 className="btn-rusty w-full py-3.5 min-h-[48px] text-sm font-bold tracking-[0.25em] uppercase cursor-pointer flex items-center justify-center gap-3"
               >
                 {inputType === "gamepad" && (
                   <ControllerGlyph role="confirm" layout={controllerLayout} size="md" />
                 )}
-                NEXT ROUND
+                NEW RUN
               </button>
-            </motion.div>
-          )}
+              <button
+                type="button"
+                onClick={() => {
+                  stopAmbientDrone();
+                  returnToMenu();
+                }}
+                className="w-full py-2.5 text-xs font-mono uppercase tracking-[0.22em] text-neutral-400 hover:text-neutral-200 border border-[#26262b] bg-[#0d0d10] cursor-pointer"
+              >
+                MAIN MENU
+              </button>
+            </div>
+          </motion.div>
         </div>
       )}
     </div>

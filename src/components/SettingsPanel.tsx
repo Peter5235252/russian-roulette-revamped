@@ -35,7 +35,17 @@ interface SettingsPanelProps {
 
 type TabType = 'graphics' | 'audio' | 'controls';
 
+type OptionalEffectOption = 'off' | EffectQuality;
+
 const effectQualityOptions: SelectOption<EffectQuality>[] = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "ultra", label: "Ultra" }
+];
+
+const optionalEffectQualityOptions: SelectOption<OptionalEffectOption>[] = [
+  { value: "off", label: "Off (Fast)" },
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
@@ -376,21 +386,21 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
           textureFiltering: 2,
           materialEnhancements: true,
           materialQuality: 'low',
-          bloomIntensity: 0.15,
-          gtaoEnabled: true,
+          bloomIntensity: 0.0,
+          gtaoEnabled: false,
           gtaoQuality: 'low',
-          ssrEnabled: true,
+          ssrEnabled: false,
           ssrQuality: 'low',
-          volumetricSmokeEnabled: true,
+          volumetricSmokeEnabled: false,
           volumetricSmokeQuality: 'low',
-          gpuComputePhysics: true,
+          gpuComputePhysics: false,
           computePhysicsQuality: 'low',
-          motionBlurEnabled: true,
+          motionBlurEnabled: false,
           motionBlurQuality: 'low',
-          motionBlurIntensity: 0.25,
+          motionBlurIntensity: 0.0,
           polygonCount: 'low',
-          webGpuUpscalingPreset: webGpuUpscalingPreset || 'performance',
-          webGpuSharpening: webGpuSharpening !== undefined ? webGpuSharpening : 0.6,
+          webGpuUpscalingPreset: 'balanced',
+          webGpuSharpening: 0.65,
           particleQuality: 'low'
         });
         break;
@@ -596,9 +606,9 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                     </div>
                     <p className="text-[10px] text-neutral-500 leading-relaxed font-sans">
                       {fallbackState.active
-                        ? `Emergency WebGL 2.0 fallback activated (${fallbackState.reason || 'WebGPU instability detected'}). WebGPU compute and deferred passes bypassed.`
+                        ? `Emergency WebGL 2.0 fallback activated (${fallbackState.reason || 'WebGPU instability detected'}). Full GLSL parity active for GTAO, SSR, physics blood/sparks, and atmospheric smoke wisps.`
                         : isWebGLActive
-                        ? 'WebGPU is not supported in this browser. Forced to WebGL 2.0 — WebGPU compute and deferred passes (GTAO, SSR, smoke & blood physics) bypassed.'
+                        ? 'WebGPU is not supported in this browser. Running WebGL 2.0 with full GLSL 3.00 ES ports of GTAO, SSR, dynamic blood/sparks physics, and atmospheric smoke wisps.'
                         : 'WebGPU is supported in this browser and enforced as the primary pipeline. WGSL compute shaders, deferred normals, GTAO, and SSR active.'}
                     </p>
                   </div>
@@ -704,10 +714,10 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                     <AlertTriangle className="w-4 h-4 text-amber-500 flex-shrink-0 mt-0.5" />
                     <div>
                       <span className="font-bold uppercase tracking-wider text-amber-400 block mb-0.5">
-                        WebGL Pipeline Active — WebGPU Passes Disabled
+                        WebGL 2.0 Parity Pipeline Active
                       </span>
                       <span className="text-neutral-400">
-                        GTAO, Screen Space Reflections, compute blood/sparks, and atmospheric smoke wisps are disabled in WebGL compatibility mode.
+                        GTAO, Screen Space Reflections, dynamic blood/sparks physics, and atmospheric smoke wisps are running via the WebGL 2.0 GLSL 3.00 ES port.
                       </span>
                     </div>
                   </div>
@@ -811,60 +821,66 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                     Next-Gen Lighting & GPU Acceleration
                   </span>
                   {isWebGLActive && (
-                    <span className="text-[10px] font-mono text-amber-500 flex items-center gap-1">
-                      <Lock className="w-3 h-3" /> WEBGPU PASSES BYPASSED
+                    <span className="text-[10px] font-mono text-amber-400 uppercase tracking-wider">
+                      WEBGL 2.0 GLSL PARITY
                     </span>
                   )}
                 </div>
 
-                {isWebGLActive && (
-                  <div className="p-2.5 bg-neutral-950/90 border border-amber-900/50 flex items-start gap-2 text-amber-400 font-mono text-[11px] leading-relaxed">
-                    <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
-                    <div>
-                      <span className="font-bold uppercase tracking-wider text-amber-300 block mb-0.5">WebGL Compatibility Active — WebGPU Passes Bypassed</span>
-                      <span>GTAO, Screen Space Reflections, WGSL Compute Physics, and Atmospheric Volumetric Smoke are disabled on WebGL 2.0. Standard scene lighting, PBR materials, motion blur, and spatial upscaling remain fully active.</span>
-                    </div>
-                  </div>
-                )}
-
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <CustomSelect<EffectQuality>
-                    label={isWebGLActive ? "GTAO (Ambient Occlusion) — Requires WebGPU" : "Ground Truth Ambient Occlusion (GTAO)"}
-                    options={effectQualityOptions}
-                    value={isWebGLActive ? 'low' : gtaoQuality}
-                    disabled={isWebGLActive}
-                    onChange={(val) => handleCustomSetting({ gtaoQuality: val, gtaoEnabled: true })}
+                  <CustomSelect<OptionalEffectOption>
+                    label="Ground Truth Ambient Occlusion (GTAO)"
+                    options={optionalEffectQualityOptions}
+                    value={!gtaoEnabled ? 'off' : gtaoQuality}
+                    onChange={(val) =>
+                      val === 'off'
+                        ? handleCustomSetting({ gtaoEnabled: false })
+                        : handleCustomSetting({ gtaoQuality: val, gtaoEnabled: true })
+                    }
                   />
 
-                  <CustomSelect<EffectQuality>
-                    label={isWebGLActive ? "Screen Space Reflections (SSR) — Requires WebGPU" : "Screen Space Reflections (SSR)"}
-                    options={effectQualityOptions}
-                    value={isWebGLActive ? 'low' : ssrQuality}
-                    disabled={isWebGLActive}
-                    onChange={(val) => handleCustomSetting({ ssrQuality: val, ssrEnabled: true })}
+                  <CustomSelect<OptionalEffectOption>
+                    label="Screen Space Reflections (SSR)"
+                    options={optionalEffectQualityOptions}
+                    value={!ssrEnabled ? 'off' : ssrQuality}
+                    onChange={(val) =>
+                      val === 'off'
+                        ? handleCustomSetting({ ssrEnabled: false })
+                        : handleCustomSetting({ ssrQuality: val, ssrEnabled: true })
+                    }
                   />
 
-                  <CustomSelect<EffectQuality>
-                    label={isWebGLActive ? "Compute Physics (Blood & Sparks) — Requires WebGPU" : "WebGPU Compute Physics (Blood & Sparks)"}
-                    options={effectQualityOptions}
-                    value={isWebGLActive ? 'low' : computePhysicsQuality}
-                    disabled={isWebGLActive}
-                    onChange={(val) => handleCustomSetting({ computePhysicsQuality: val, gpuComputePhysics: true })}
+                  <CustomSelect<OptionalEffectOption>
+                    label={isWebGLActive ? "Dynamic Particle Physics (Blood & Sparks)" : "WebGPU Compute Physics (Blood & Sparks)"}
+                    options={optionalEffectQualityOptions}
+                    value={!gpuComputePhysics ? 'off' : computePhysicsQuality}
+                    onChange={(val) =>
+                      val === 'off'
+                        ? handleCustomSetting({ gpuComputePhysics: false })
+                        : handleCustomSetting({ computePhysicsQuality: val, gpuComputePhysics: true })
+                    }
                   />
 
-                  <CustomSelect<EffectQuality>
-                    label={isWebGLActive ? "Atmospheric Smoke & Ash Wisps — Requires WebGPU" : "Atmospheric Smoke & Ash Wisps"}
-                    options={effectQualityOptions}
-                    value={isWebGLActive ? 'low' : volumetricSmokeQuality}
-                    disabled={isWebGLActive}
-                    onChange={(val) => handleCustomSetting({ volumetricSmokeQuality: val, volumetricSmokeEnabled: true })}
+                  <CustomSelect<OptionalEffectOption>
+                    label="Atmospheric Smoke & Ash Wisps"
+                    options={optionalEffectQualityOptions}
+                    value={!volumetricSmokeEnabled ? 'off' : volumetricSmokeQuality}
+                    onChange={(val) =>
+                      val === 'off'
+                        ? handleCustomSetting({ volumetricSmokeEnabled: false })
+                        : handleCustomSetting({ volumetricSmokeQuality: val, volumetricSmokeEnabled: true })
+                    }
                   />
 
-                  <CustomSelect<EffectQuality>
+                  <CustomSelect<OptionalEffectOption>
                     label="Object Velocity Motion Blur"
-                    options={effectQualityOptions}
-                    value={motionBlurQuality}
-                    onChange={(val) => handleCustomSetting({ motionBlurQuality: val, motionBlurEnabled: true })}
+                    options={optionalEffectQualityOptions}
+                    value={!motionBlurEnabled ? 'off' : motionBlurQuality}
+                    onChange={(val) =>
+                      val === 'off'
+                        ? handleCustomSetting({ motionBlurEnabled: false, motionBlurIntensity: 0.0 })
+                        : handleCustomSetting({ motionBlurQuality: val, motionBlurEnabled: true, motionBlurIntensity: val === 'low' ? 0.25 : val === 'medium' ? 0.45 : val === 'high' ? 0.65 : 0.85 })
+                    }
                   />
 
                   <CustomSelect<EffectQuality>

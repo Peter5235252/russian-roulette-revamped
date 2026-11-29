@@ -4,17 +4,12 @@ const SOUND_URLS = {
   cock: 'https://cdn.freesound.org/previews/402/402790_7111288-hq.mp3',
   gunshot: 'https://cdn.freesound.org/previews/396/396316_5937039-hq.mp3',
   click: 'https://cdn.freesound.org/previews/677/677159_7157894-hq.mp3',
-  splatter: 'https://cdn.freesound.org/previews/406/406582_6068748-hq.mp3',
   heartbeat: 'https://cdn.freesound.org/previews/332/332821_5859881-lq.mp3',
   load: 'https://cdn.freesound.org/previews/139/139001_2534439-hq.mp3',
   ambient: 'https://cdn.freesound.org/previews/799/799355_2520418-lq.mp3',
-  item: 'https://cdn.freesound.org/previews/538/538000_3377875-hq.mp3',
-  tap: 'https://cdn.freesound.org/previews/253/253168_4404552-hq.mp3',
-  purchase: 'https://cdn.freesound.org/previews/209/209578_2558531-hq.mp3',
   syringeCap: 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABgAZGF0YQQAAAAAAAAA',
   syringeSlam: 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABgAZGF0YQQAAAAAAAAA',
   thump: 'https://cdn.freesound.org/previews/454/454418_612689-hq.mp3',
-  pliers: 'https://pixabay.com/sound-effects/download/film-special-effects-pliers-155627/'
 };
 
 const audioInstances = new Map<string, HTMLAudioElement>();
@@ -28,6 +23,7 @@ export const setMasterVolume = (vol: number) => {
   if (ambient) ambient.volume = globalAmbientVolume * globalMasterVolume;
   const heartbeat = audioInstances.get('heartbeat');
   if (heartbeat) heartbeat.volume = 1.0 * globalMasterVolume;
+  setClubMusicMuffle(clubCurrentOpenness, clubCurrentVolScale);
 };
 
 export const setAmbientVolume = (vol: number) => {
@@ -40,10 +36,11 @@ export const getMasterVolume = () => globalMasterVolume;
 export const getAmbientVolume = () => globalAmbientVolume;
 
 export const initAudio = () => {
-  // Preload all audio
+  // Preload active audio clips
   for (const [key, url] of Object.entries(SOUND_URLS)) {
     if (!audioInstances.has(key)) {
       const audio = new Audio(url);
+      audio.preload = 'metadata';
       if (key === 'ambient' || key === 'heartbeat') {
         audio.loop = true;
       }
@@ -55,9 +52,9 @@ export const initAudio = () => {
 const playSound = (key: string, restart = true, baseVolume = 1.0) => {
   let audio = audioInstances.get(key);
   if (!audio && key in SOUND_URLS) {
-     audio = new Audio(SOUND_URLS[key as keyof typeof SOUND_URLS]);
-     if (key === 'ambient' || key === 'heartbeat') audio.loop = true;
-     audioInstances.set(key, audio);
+    audio = new Audio(SOUND_URLS[key as keyof typeof SOUND_URLS]);
+    if (key === 'ambient' || key === 'heartbeat') audio.loop = true;
+    audioInstances.set(key, audio);
   }
   if (audio) {
     if (restart) {
@@ -65,7 +62,9 @@ const playSound = (key: string, restart = true, baseVolume = 1.0) => {
     }
     const finalVol = key === 'ambient' ? (globalAmbientVolume * globalMasterVolume) : (baseVolume * globalMasterVolume);
     audio.volume = finalVol;
-    audio.play().catch(e => console.warn(`Audio play failed for ${key}:`, e));
+    audio.play().catch(() => {
+      // Ignore benign browser autoplay or network blocks
+    });
   }
 };
 
@@ -83,6 +82,10 @@ export const playStartAudio = () => {
 
 export const startAmbientDrone = () => {
   playSound('ambient', false, 0.4);
+};
+
+export const stopAmbientDrone = () => {
+  stopSound('ambient');
 };
 
 export const playGunshot = () => {
@@ -2857,6 +2860,1814 @@ export const playBloodImpactSplatter = (intensity: number = 1.0) => {
     // Silent fallback
   }
 };
+
+// --- PROCEDURAL SYNTHESIZED UNDERGROUND CLUB MUSIC & EXPLORATION FOLEY ---
+const CLUB_BPM = 124;
+const SIXTEENTH_SEC = 60 / CLUB_BPM / 4; // ~0.12096s
+
+let clubMusicActive = false;
+let clubSchedulerTimer: ReturnType<typeof setInterval> | null = null;
+let clubNextStepTime = 0;
+let clubStepIndex = 0;
+let clubBeatAnchorTime = 0;
+let clubMasterGain: GainNode | null = null;
+let clubMuffleFilter: BiquadFilterNode | null = null;
+let clubSubBoostFilter: BiquadFilterNode | null = null;
+let clubDelayNode: DelayNode | null = null;
+let clubDelayFeedback: GainNode | null = null;
+let clubNoiseBuffer: AudioBuffer | null = null;
+let clubCurrentOpenness = 1.0;
+let clubCurrentVolScale = 1.0;
+
+const ensureClubNoiseBuffer = (ctx: AudioContext): AudioBuffer => {
+  if (clubNoiseBuffer && clubNoiseBuffer.sampleRate === ctx.sampleRate) return clubNoiseBuffer;
+  const len = Math.floor(ctx.sampleRate * 0.5);
+  const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) {
+    data[i] = Math.random() * 2 - 1;
+  }
+  clubNoiseBuffer = buf;
+  return buf;
+};
+
+const ensureClubGraph = (ctx: AudioContext) => {
+  if (clubMasterGain && clubMuffleFilter && clubSubBoostFilter) return;
+
+  clubSubBoostFilter = ctx.createBiquadFilter();
+  clubSubBoostFilter.type = 'lowshelf';
+  clubSubBoostFilter.frequency.value = 95;
+  clubSubBoostFilter.gain.value = 4.5;
+
+  clubMuffleFilter = ctx.createBiquadFilter();
+  clubMuffleFilter.type = 'lowpass';
+  clubMuffleFilter.frequency.value = 13000;
+  clubMuffleFilter.Q.value = 0.85;
+
+  clubMasterGain = ctx.createGain();
+  clubMasterGain.gain.value = 0.0001;
+
+  clubDelayNode = ctx.createDelay(1.0);
+  clubDelayNode.delayTime.value = SIXTEENTH_SEC * 3; // dotted-eighth dark warehouse echo
+  clubDelayFeedback = ctx.createGain();
+  clubDelayFeedback.gain.value = 0.34;
+  const delayLP = ctx.createBiquadFilter();
+  delayLP.type = 'lowpass';
+  delayLP.frequency.value = 1800;
+
+  clubDelayNode.connect(delayLP);
+  delayLP.connect(clubDelayFeedback);
+  clubDelayFeedback.connect(clubDelayNode);
+  delayLP.connect(clubSubBoostFilter);
+
+  clubSubBoostFilter.connect(clubMuffleFilter);
+  clubMuffleFilter.connect(clubMasterGain);
+  clubMasterGain.connect(ctx.destination);
+};
+
+// Rolling F# minor / Phrygian bassline frequencies (16 steps)
+const CLUB_BASS_NOTES = [
+  46.25, 0, 46.25, 46.25, // F#1
+  0, 46.25, 49.00, 0,     // F#1 -> G1
+  46.25, 0, 55.00, 46.25, // F#1 -> A1 -> F#1
+  0, 61.74, 58.27, 49.00  // B1 -> Bb1 -> G1
+];
+
+const scheduleClubStep = (ctx: AudioContext, stepIdx: number, t: number) => {
+  if (!clubSubBoostFilter) return;
+  const stepInBar = stepIdx % 16;
+  const barIdx = Math.floor(stepIdx / 16) % 4;
+  const noiseBuf = ensureClubNoiseBuffer(ctx);
+
+  // 1. Heavy 4-on-the-floor warehouse kick (beats 0, 4, 8, 12)
+  if (stepInBar % 4 === 0) {
+    const kickOsc = ctx.createOscillator();
+    const kickGain = ctx.createGain();
+    kickOsc.type = 'sine';
+    kickOsc.frequency.setValueAtTime(142, t);
+    kickOsc.frequency.exponentialRampToValueAtTime(52, t + 0.045);
+    kickOsc.frequency.exponentialRampToValueAtTime(38, t + 0.24);
+
+    kickGain.gain.setValueAtTime(0.001, t);
+    kickGain.gain.linearRampToValueAtTime(0.85, t + 0.004);
+    kickGain.gain.exponentialRampToValueAtTime(0.001, t + 0.30);
+
+    // Subtle click transient on beater impact
+    const clickOsc = ctx.createOscillator();
+    const clickGain = ctx.createGain();
+    clickOsc.type = 'triangle';
+    clickOsc.frequency.setValueAtTime(320, t);
+    clickOsc.frequency.exponentialRampToValueAtTime(80, t + 0.018);
+    clickGain.gain.setValueAtTime(0.28, t);
+    clickGain.gain.exponentialRampToValueAtTime(0.001, t + 0.022);
+
+    kickOsc.connect(kickGain);
+    kickGain.connect(clubSubBoostFilter);
+    clickOsc.connect(clickGain);
+    clickGain.connect(clubSubBoostFilter);
+
+    kickOsc.start(t);
+    kickOsc.stop(t + 0.32);
+    clickOsc.start(t);
+    clickOsc.stop(t + 0.03);
+  }
+
+  // 2. Driving underground rolling sub-bassline
+  const bassFreq = CLUB_BASS_NOTES[stepInBar];
+  if (bassFreq > 0) {
+    const bassOsc = ctx.createOscillator();
+    const bassSub = ctx.createOscillator();
+    const bassFilter = ctx.createBiquadFilter();
+    const bassGain = ctx.createGain();
+
+    bassOsc.type = 'sawtooth';
+    bassOsc.frequency.setValueAtTime(bassFreq * 2, t);
+    bassSub.type = 'sine';
+    bassSub.frequency.setValueAtTime(bassFreq, t);
+
+    bassFilter.type = 'lowpass';
+    bassFilter.Q.value = 3.2;
+    bassFilter.frequency.setValueAtTime(140, t);
+    bassFilter.frequency.exponentialRampToValueAtTime(620, t + 0.018);
+    bassFilter.frequency.exponentialRampToValueAtTime(160, t + SIXTEENTH_SEC * 0.95);
+
+    const sidechainDuck = stepInBar % 4 === 0 ? 0.14 : 0.34;
+    bassGain.gain.setValueAtTime(0.001, t);
+    bassGain.gain.linearRampToValueAtTime(sidechainDuck, t + 0.008);
+    bassGain.gain.exponentialRampToValueAtTime(0.002, t + SIXTEENTH_SEC * 0.92);
+
+    bassOsc.connect(bassFilter);
+    bassSub.connect(bassFilter);
+    bassFilter.connect(bassGain);
+    bassGain.connect(clubSubBoostFilter);
+
+    bassOsc.start(t);
+    bassSub.start(t);
+    bassOsc.stop(t + SIXTEENTH_SEC);
+    bassSub.stop(t + SIXTEENTH_SEC);
+  }
+
+  // 3. Crisp off-beat warehouse hi-hats + 16th ghost hats
+  if (stepInBar % 4 === 2 || stepInBar % 2 === 1) {
+    const isOpenOffbeat = stepInBar % 4 === 2;
+    const hatSrc = ctx.createBufferSource();
+    hatSrc.buffer = noiseBuf;
+    const hatHP = ctx.createBiquadFilter();
+    hatHP.type = 'highpass';
+    hatHP.frequency.value = isOpenOffbeat ? 6200 : 8200;
+    const hatGain = ctx.createGain();
+    const hatDur = isOpenOffbeat ? 0.09 : 0.032;
+    const hatAmp = isOpenOffbeat ? 0.16 : 0.055;
+    hatGain.gain.setValueAtTime(hatAmp, t);
+    hatGain.gain.exponentialRampToValueAtTime(0.001, t + hatDur);
+
+    hatSrc.connect(hatHP);
+    hatHP.connect(hatGain);
+    hatGain.connect(clubSubBoostFilter);
+    hatSrc.start(t);
+    hatSrc.stop(t + hatDur + 0.01);
+  }
+
+  // 4. Industrial clap / snare on beats 2 and 4 (steps 4 and 12)
+  if (stepInBar === 4 || stepInBar === 12) {
+    const clapSrc = ctx.createBufferSource();
+    clapSrc.buffer = noiseBuf;
+    const clapBP = ctx.createBiquadFilter();
+    clapBP.type = 'bandpass';
+    clapBP.frequency.value = 1350;
+    clapBP.Q.value = 1.1;
+    const clapGain = ctx.createGain();
+    clapGain.gain.setValueAtTime(0.24, t);
+    clapGain.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+
+    clapSrc.connect(clapBP);
+    clapBP.connect(clapGain);
+    clapGain.connect(clubSubBoostFilter);
+    if (clubDelayNode) clapGain.connect(clubDelayNode);
+    clapSrc.start(t);
+    clapSrc.stop(t + 0.16);
+  }
+
+  // 5. Dark minor warehouse chord stab every 2 bars
+  if (stepInBar === 6 && (barIdx === 0 || barIdx === 2)) {
+    const chord = barIdx === 0 ? [185.0, 220.0, 277.18] : [196.0, 233.08, 293.66]; // F#m / Gm dark tension
+    const stabFilter = ctx.createBiquadFilter();
+    stabFilter.type = 'lowpass';
+    stabFilter.frequency.setValueAtTime(1900, t);
+    stabFilter.frequency.exponentialRampToValueAtTime(340, t + 0.35);
+    const stabGain = ctx.createGain();
+    stabGain.gain.setValueAtTime(0.001, t);
+    stabGain.gain.linearRampToValueAtTime(0.11, t + 0.015);
+    stabGain.gain.exponentialRampToValueAtTime(0.001, t + 0.38);
+
+    stabFilter.connect(stabGain);
+    stabGain.connect(clubSubBoostFilter);
+    if (clubDelayNode) stabGain.connect(clubDelayNode);
+
+    chord.forEach((f) => {
+      const o = ctx.createOscillator();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(f, t);
+      o.detune.setValueAtTime((Math.random() - 0.5) * 14, t);
+      o.connect(stabFilter);
+      o.start(t);
+      o.stop(t + 0.40);
+    });
+  }
+};
+
+export const startClubMusic = () => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+    ensureClubGraph(ctx);
+
+    if (clubMusicActive) return;
+    clubMusicActive = true;
+    clubBeatAnchorTime = ctx.currentTime + 0.04;
+    clubNextStepTime = clubBeatAnchorTime;
+    clubStepIndex = 0;
+
+    setClubMusicMuffle(clubCurrentOpenness, clubCurrentVolScale);
+
+    if (clubSchedulerTimer) clearInterval(clubSchedulerTimer);
+    clubSchedulerTimer = setInterval(() => {
+      if (!clubMusicActive) return;
+      const c = getAudioContext();
+      if (!c) return;
+      if (c.state === 'suspended') return;
+      // Catch up cleanly if tab backgrounded
+      if (clubNextStepTime < c.currentTime - 0.5) {
+        clubNextStepTime = c.currentTime + 0.02;
+      }
+      while (clubNextStepTime < c.currentTime + 0.14) {
+        scheduleClubStep(c, clubStepIndex, clubNextStepTime);
+        clubNextStepTime += SIXTEENTH_SEC;
+        clubStepIndex++;
+      }
+    }, 25);
+  } catch (e) {
+    console.warn('Club music init error:', e);
+  }
+};
+
+export const stopClubMusic = () => {
+  clubMusicActive = false;
+  if (clubSchedulerTimer) {
+    clearInterval(clubSchedulerTimer);
+    clubSchedulerTimer = null;
+  }
+  try {
+    const ctx = getAudioContext();
+    if (ctx && clubMasterGain) {
+      clubMasterGain.gain.cancelScheduledValues(ctx.currentTime);
+      clubMasterGain.gain.setTargetAtTime(0.0001, ctx.currentTime, 0.18);
+    }
+  } catch (e) {}
+};
+
+export const setClubMusicMuffle = (openness: number, volumeScale = 1.0) => {
+  const clampedOpen = Math.max(0, Math.min(1, openness));
+  const clampedVol = Math.max(0, Math.min(1.5, volumeScale));
+  clubCurrentOpenness = clampedOpen;
+  clubCurrentVolScale = clampedVol;
+  try {
+    const ctx = getAudioContext();
+    if (!ctx || !clubMuffleFilter || !clubMasterGain) return;
+    const now = ctx.currentTime;
+    // Logarithmic cutoff sweep: 130 Hz behind concrete walls -> 13,500 Hz on dancefloor
+    const targetCutoff = 130 * Math.pow(104, clampedOpen);
+    const targetGain = (0.045 + 0.34 * clampedOpen) * clampedVol * globalMasterVolume;
+    clubMuffleFilter.frequency.setTargetAtTime(targetCutoff, now, 0.09);
+    clubMasterGain.gain.setTargetAtTime(Math.max(0.0001, targetGain), now, 0.09);
+  } catch (e) {}
+};
+
+export const getClubBeatState = () => {
+  if (!clubMusicActive) {
+    return { beatPhase: 0, kickEnergy: 0, barPhase: 0, bpm: CLUB_BPM, isPlaying: false };
+  }
+  const ctx = getAudioContext();
+  if (!ctx) {
+    return { beatPhase: 0, kickEnergy: 0, barPhase: 0, bpm: CLUB_BPM, isPlaying: false };
+  }
+  const beatDur = 60 / CLUB_BPM;
+  const elapsed = Math.max(0, ctx.currentTime - clubBeatAnchorTime);
+  const beatProgress = (elapsed / beatDur) % 1;
+  const barProgress = (elapsed / (beatDur * 4)) % 1;
+  const kickEnergy = Math.exp(-beatProgress * 6.5);
+  return {
+    beatPhase: beatProgress,
+    kickEnergy,
+    barPhase: barProgress,
+    bpm: CLUB_BPM,
+    isPlaying: true,
+  };
+};
+
+export const playFootstepSound = (
+  surface: 'club' | 'concrete' | 'asphalt' = 'concrete',
+  opts?: { sprint?: boolean; heavy?: boolean; pan?: number; crouch?: boolean }
+) => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+    const now = ctx.currentTime;
+    const mv = Math.max(0.001, globalMasterVolume);
+    const sprint = Boolean(opts?.sprint);
+    const heavy = Boolean(opts?.heavy);
+    const crouch = Boolean(opts?.crouch);
+    const intensity = heavy ? 1.18 : sprint ? 1.12 : crouch ? 0.62 : 0.94;
+    const jitter = 0.91 + Math.random() * 0.18;
+
+    const panVal = Math.max(-0.6, Math.min(0.6, opts?.pan ?? 0));
+    const outNode: AudioNode =
+      typeof ctx.createStereoPanner === 'function'
+        ? (() => {
+            const p = ctx.createStereoPanner();
+            p.pan.setValueAtTime(panVal, now);
+            p.connect(ctx.destination);
+            return p;
+          })()
+        : ctx.destination;
+
+    // 1) Heavy leather/rubber boot heel strike low-end thump
+    const heelOsc = ctx.createOscillator();
+    const heelGain = ctx.createGain();
+    heelOsc.type = 'sine';
+    const heelStartFreq =
+      (surface === 'club' ? 90 : surface === 'asphalt' ? 102 : 112) * jitter * (sprint ? 1.08 : 1.0);
+    heelOsc.frequency.setValueAtTime(heelStartFreq, now);
+    heelOsc.frequency.exponentialRampToValueAtTime(surface === 'club' ? 28 : 34, now + 0.088);
+    heelGain.gain.setValueAtTime(Math.max(0.001, 0.44 * intensity * mv), now);
+    heelGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.105);
+    heelOsc.connect(heelGain);
+    heelGain.connect(outNode);
+    heelOsc.start(now);
+    heelOsc.stop(now + 0.115);
+
+    // 2) Boot sole slap + surface body resonance
+    const slapDur = surface === 'asphalt' ? 0.13 : 0.105;
+    const slapBuf = makeViscousNoiseBuffer(ctx, slapDur, (_i, t) => {
+      const heelEnv = Math.exp(-t / 0.022);
+      const toeDelay = sprint ? 0.032 : 0.048;
+      const toeEnv = 0.68 * Math.exp(-Math.pow((t - toeDelay) / 0.015, 2));
+      return (Math.random() * 2 - 1) * (heelEnv + toeEnv);
+    });
+    const slapSrc = ctx.createBufferSource();
+    slapSrc.buffer = slapBuf;
+    const slapBp = ctx.createBiquadFilter();
+    slapBp.type = 'bandpass';
+    slapBp.frequency.setValueAtTime(
+      (surface === 'club' ? 460 : surface === 'asphalt' ? 580 : 720) * jitter,
+      now
+    );
+    slapBp.Q.value = surface === 'concrete' ? 1.15 : 1.35;
+    const slapGain = ctx.createGain();
+    slapGain.gain.setValueAtTime(Math.max(0.001, 0.36 * intensity * mv), now);
+    slapGain.gain.exponentialRampToValueAtTime(0.0008, now + slapDur);
+    slapSrc.connect(slapBp);
+    slapBp.connect(slapGain);
+    slapGain.connect(outNode);
+    slapSrc.start(now);
+
+    // 3) Surface-specific grit crunch (concrete/club dust) or wet puddle sheen (asphalt)
+    const gritDur = surface === 'asphalt' ? 0.15 : 0.115;
+    const gritBuf = makeViscousNoiseBuffer(ctx, gritDur, (_i, t) => {
+      const toeDelay = sprint ? 0.030 : 0.046;
+      if (surface === 'asphalt') {
+        // Wet rain-slicked alley micro-splash + coarse asphalt pebbles
+        const splash = Math.exp(-t / 0.042) * 0.72 + Math.exp(-Math.abs(t - toeDelay) / 0.028) * 0.85;
+        const grain = Math.random() > 0.74 ? 1.4 : 0.55;
+        return (Math.random() * 2 - 1) * splash * grain;
+      }
+      // Concrete / warehouse dust & grit micro-crackle under sole roll
+      const microGrain = Math.random() > 0.82 ? 1.55 : 0.38;
+      const env = Math.exp(-t / 0.026) * 0.65 + Math.exp(-Math.abs(t - toeDelay) / 0.018) * 0.9;
+      return (Math.random() * 2 - 1) * env * microGrain;
+    });
+    const gritSrc = ctx.createBufferSource();
+    gritSrc.buffer = gritBuf;
+    const gritFilter = ctx.createBiquadFilter();
+    gritFilter.type = surface === 'asphalt' ? 'highpass' : 'bandpass';
+    gritFilter.frequency.setValueAtTime(
+      (surface === 'asphalt' ? 1950 : surface === 'concrete' ? 2150 : 1520) * jitter,
+      now
+    );
+    if (surface !== 'asphalt') gritFilter.Q.value = 1.6;
+    const gritGain = ctx.createGain();
+    const gritPeak = surface === 'asphalt' ? 0.24 : surface === 'concrete' ? 0.22 : 0.15;
+    gritGain.gain.setValueAtTime(Math.max(0.001, gritPeak * intensity * mv), now);
+    gritGain.gain.exponentialRampToValueAtTime(0.0008, now + gritDur);
+    gritSrc.connect(gritFilter);
+    gritFilter.connect(gritGain);
+    gritGain.connect(outNode);
+    gritSrc.start(now);
+
+    // 4) Subtle concrete / warehouse early architectural slapback reflection (indoor rooms only)
+    if (surface !== 'asphalt') {
+      const echoDelay = surface === 'concrete' ? 0.036 : 0.054;
+      const echoSrc = ctx.createBufferSource();
+      echoSrc.buffer = slapBuf;
+      const echoLp = ctx.createBiquadFilter();
+      echoLp.type = 'bandpass';
+      echoLp.frequency.setValueAtTime(surface === 'concrete' ? 980 : 640, now + echoDelay);
+      echoLp.Q.value = 1.2;
+      const echoGain = ctx.createGain();
+      echoGain.gain.setValueAtTime(Math.max(0.0008, 0.11 * intensity * mv), now + echoDelay);
+      echoGain.gain.exponentialRampToValueAtTime(0.0005, now + echoDelay + slapDur);
+      echoSrc.connect(echoLp);
+      echoLp.connect(echoGain);
+      echoGain.connect(outNode);
+      echoSrc.start(now + echoDelay);
+    }
+
+    // 5) Soft jacket / denim stride rustle for grounded first-person presence
+    const clothDur = 0.095;
+    const clothBuf = makeViscousNoiseBuffer(ctx, clothDur, (_i, t) => {
+      return (Math.random() * 2 - 1) * Math.sin(Math.min(1, t / clothDur) * Math.PI);
+    });
+    const clothSrc = ctx.createBufferSource();
+    clothSrc.buffer = clothBuf;
+    const clothBp = ctx.createBiquadFilter();
+    clothBp.type = 'bandpass';
+    clothBp.frequency.setValueAtTime(1150 * jitter, now);
+    clothBp.Q.value = 1.9;
+    const clothGain = ctx.createGain();
+    clothGain.gain.setValueAtTime(Math.max(0.0005, 0.055 * intensity * mv), now);
+    clothGain.gain.exponentialRampToValueAtTime(0.0004, now + clothDur);
+    clothSrc.connect(clothBp);
+    clothBp.connect(clothGain);
+    clothGain.connect(outNode);
+    clothSrc.start(now);
+  } catch (e) {}
+};
+
+export const playSteelDoorOpenSound = () => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+
+    // 1. Heavy deadbolt latch metallic clank
+    const clankDur = 0.12;
+    const clankBuf = makeViscousNoiseBuffer(ctx, clankDur, (_i, t) => {
+      return Math.tanh((Math.random() * 2 - 1) * Math.exp(-t / 0.018) * 1.9);
+    });
+    const clankSrc = ctx.createBufferSource();
+    clankSrc.buffer = clankBuf;
+    const clankBP = ctx.createBiquadFilter();
+    clankBP.type = 'bandpass';
+    clankBP.frequency.setValueAtTime(980, now);
+    clankBP.Q.value = 3.6;
+    const clankGain = ctx.createGain();
+    clankGain.gain.setValueAtTime(0.55 * globalMasterVolume, now);
+    clankGain.gain.exponentialRampToValueAtTime(0.001, now + clankDur);
+    clankSrc.connect(clankBP);
+    clankBP.connect(clankGain);
+    clankGain.connect(ctx.destination);
+    clankSrc.start(now);
+
+    // 2. Heavy iron hinge groan / scrape
+    const creakOsc = ctx.createOscillator();
+    const creakOsc2 = ctx.createOscillator();
+    const creakFilter = ctx.createBiquadFilter();
+    const creakGain = ctx.createGain();
+
+    creakOsc.type = 'sawtooth';
+    creakOsc.frequency.setValueAtTime(145, now + 0.08);
+    creakOsc.frequency.linearRampToValueAtTime(192, now + 0.48);
+    creakOsc.frequency.linearRampToValueAtTime(128, now + 0.86);
+
+    creakOsc2.type = 'triangle';
+    creakOsc2.frequency.setValueAtTime(151, now + 0.08);
+    creakOsc2.frequency.linearRampToValueAtTime(188, now + 0.55);
+
+    creakFilter.type = 'bandpass';
+    creakFilter.frequency.setValueAtTime(420, now + 0.08);
+    creakFilter.Q.value = 4.5;
+
+    creakGain.gain.setValueAtTime(0.001, now);
+    creakGain.gain.linearRampToValueAtTime(0.24 * globalMasterVolume, now + 0.16);
+    creakGain.gain.exponentialRampToValueAtTime(0.001, now + 0.92);
+
+    creakOsc.connect(creakFilter);
+    creakOsc2.connect(creakFilter);
+    creakFilter.connect(creakGain);
+    creakGain.connect(ctx.destination);
+
+    creakOsc.start(now + 0.08);
+    creakOsc2.start(now + 0.08);
+    creakOsc.stop(now + 0.95);
+    creakOsc2.stop(now + 0.95);
+  } catch (e) {}
+};
+
+export const playChairSitSound = () => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(110, now);
+    osc.frequency.exponentialRampToValueAtTime(48, now + 0.22);
+    gain.gain.setValueAtTime(0.24 * globalMasterVolume, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.25);
+  } catch (e) {}
+};
+
+// Synthesized low-key gritty dialogue text-reveal blip tailored per speaker
+export const playDialogueBlip = (speaker: string = 'YOU') => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+    const s = speaker.toUpperCase();
+
+    let baseFreq = 165;
+    let cutoff = 560;
+    let oscType: OscillatorType = 'triangle';
+    let amp = 0.055;
+
+    if (s.includes('DEALER')) {
+      baseFreq = 92 + Math.random() * 18;
+      cutoff = 340;
+      oscType = 'sawtooth';
+      amp = 0.048;
+    } else if (s.includes('ENFORCER') || s.includes('LOOKOUT')) {
+      baseFreq = 114 + Math.random() * 20;
+      cutoff = 420;
+      oscType = 'triangle';
+      amp = 0.052;
+    } else if (s.includes('BARTENDER') || s.includes('HUSTLER')) {
+      baseFreq = 136 + Math.random() * 24;
+      cutoff = 520;
+      oscType = 'triangle';
+      amp = 0.05;
+    } else if (s.includes('PATRON')) {
+      baseFreq = 185 + Math.random() * 34;
+      cutoff = 680;
+      oscType = 'sine';
+      amp = 0.048;
+    } else {
+      // YOU
+      baseFreq = 152 + Math.random() * 22;
+      cutoff = 540;
+      oscType = 'triangle';
+      amp = 0.05;
+    }
+
+    const osc = ctx.createOscillator();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+
+    osc.type = oscType;
+    osc.frequency.setValueAtTime(baseFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.84, now + 0.036);
+
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(cutoff, now);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(amp * globalMasterVolume, now + 0.004);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.042);
+
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+
+    osc.start(now);
+    osc.stop(now + 0.048);
+  } catch (e) {}
+};
+
+// Metal-clasped leather cash suitcase snap & heft lift
+export const playSuitcaseLatchSound = () => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+
+    [0, 0.14].forEach((offset, idx) => {
+      const t = now + offset;
+      const clack = ctx.createOscillator();
+      const clackGain = ctx.createGain();
+      clack.type = 'square';
+      clack.frequency.setValueAtTime(idx === 0 ? 780 : 940, t);
+      clack.frequency.exponentialRampToValueAtTime(210, t + 0.035);
+      clackGain.gain.setValueAtTime(0.22 * globalMasterVolume, t);
+      clackGain.gain.exponentialRampToValueAtTime(0.001, t + 0.04);
+      clack.connect(clackGain);
+      clackGain.connect(ctx.destination);
+      clack.start(t);
+      clack.stop(t + 0.045);
+    });
+
+    const thump = ctx.createOscillator();
+    const thumpGain = ctx.createGain();
+    thump.type = 'sine';
+    thump.frequency.setValueAtTime(118, now + 0.06);
+    thump.frequency.exponentialRampToValueAtTime(42, now + 0.24);
+    thumpGain.gain.setValueAtTime(0.32 * globalMasterVolume, now + 0.06);
+    thumpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+    thump.connect(thumpGain);
+    thumpGain.connect(ctx.destination);
+    thump.start(now + 0.06);
+    thump.stop(now + 0.26);
+  } catch (e) {}
+};
+
+// Heavy sedan door open (handle click + hinge creak) / pressurized hollow cabin slam
+export const playCarDoorSound = (isClose = false) => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+    const mv = globalMasterVolume;
+
+    if (!isClose) {
+      // Metallic exterior handle release click
+      const handleBuf = makeViscousNoiseBuffer(ctx, 0.045, (_i, t) => (Math.random() * 2 - 1) * Math.exp(-t / 0.008));
+      const handleSrc = ctx.createBufferSource();
+      handleSrc.buffer = handleBuf;
+      const handleBp = ctx.createBiquadFilter();
+      handleBp.type = 'bandpass';
+      handleBp.frequency.value = 1850;
+      handleBp.Q.value = 2.2;
+      const handleGain = ctx.createGain();
+      handleGain.gain.setValueAtTime(0.32 * mv, now);
+      handleGain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+      handleSrc.connect(handleBp);
+      handleBp.connect(handleGain);
+      handleGain.connect(ctx.destination);
+      handleSrc.start(now);
+
+      // Subtle gritty rusted door hinge groan
+      const hinge = ctx.createOscillator();
+      const hingeBp = ctx.createBiquadFilter();
+      const hingeGain = ctx.createGain();
+      hinge.type = 'sawtooth';
+      hinge.frequency.setValueAtTime(245, now + 0.05);
+      hinge.frequency.linearRampToValueAtTime(310, now + 0.16);
+      hinge.frequency.linearRampToValueAtTime(215, now + 0.28);
+      hingeBp.type = 'bandpass';
+      hingeBp.frequency.value = 720;
+      hingeBp.Q.value = 5.5;
+      hingeGain.gain.setValueAtTime(0.001, now + 0.05);
+      hingeGain.gain.linearRampToValueAtTime(0.075 * mv, now + 0.11);
+      hingeGain.gain.exponentialRampToValueAtTime(0.001, now + 0.30);
+      hinge.connect(hingeBp);
+      hingeBp.connect(hingeGain);
+      hingeGain.connect(ctx.destination);
+      hinge.start(now + 0.05);
+      hinge.stop(now + 0.31);
+    } else {
+      // Heavy hollow cabin air-seal thump + steel door frame resonance
+      const thud = ctx.createOscillator();
+      const thudGain = ctx.createGain();
+      thud.type = 'sine';
+      thud.frequency.setValueAtTime(118, now);
+      thud.frequency.exponentialRampToValueAtTime(28, now + 0.22);
+      thudGain.gain.setValueAtTime(0.62 * mv, now);
+      thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+      thud.connect(thudGain);
+      thudGain.connect(ctx.destination);
+      thud.start(now);
+      thud.stop(now + 0.25);
+
+      // Double striker latch snap + weatherstrip compression burst
+      [0, 0.028].forEach((off, idx) => {
+        const latchBuf = makeViscousNoiseBuffer(ctx, 0.06, (_i, t) => (Math.random() * 2 - 1) * Math.exp(-t / 0.014));
+        const latchSrc = ctx.createBufferSource();
+        latchSrc.buffer = latchBuf;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = idx === 0 ? 520 : 1420;
+        bp.Q.value = 1.4;
+        const lg = ctx.createGain();
+        lg.gain.setValueAtTime((idx === 0 ? 0.42 : 0.28) * mv, now + off);
+        lg.gain.exponentialRampToValueAtTime(0.001, now + off + 0.06);
+        latchSrc.connect(bp);
+        bp.connect(lg);
+        lg.connect(ctx.destination);
+        latchSrc.start(now + off);
+      });
+    }
+  } catch (e) {}
+};
+
+// Realistic getaway sedan starter crank, deep idle, gear shift & tire peel away
+export const playCarEngineDriveOffSound = () => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+
+    // 1. Starter crank pulses (0.0 -> 0.55s)
+    [0.05, 0.21, 0.37].forEach((offset) => {
+      const t = now + offset;
+      const crank = ctx.createOscillator();
+      const crankGain = ctx.createGain();
+      crank.type = 'sawtooth';
+      crank.frequency.setValueAtTime(72, t);
+      crank.frequency.linearRampToValueAtTime(98, t + 0.11);
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 310;
+      crankGain.gain.setValueAtTime(0.001, t);
+      crankGain.gain.linearRampToValueAtTime(0.18 * globalMasterVolume, t + 0.025);
+      crankGain.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+      crank.connect(lp);
+      lp.connect(crankGain);
+      crankGain.connect(ctx.destination);
+      crank.start(t);
+      crank.stop(t + 0.14);
+    });
+
+    // 2. Main low V8/V6 cabin engine rumble -> idle -> rev -> acceleration
+    const eng1 = ctx.createOscillator();
+    const eng2 = ctx.createOscillator();
+    const engFilter = ctx.createBiquadFilter();
+    const engGain = ctx.createGain();
+
+    eng1.type = 'sawtooth';
+    eng2.type = 'triangle';
+    const catchTime = now + 0.50;
+    eng1.frequency.setValueAtTime(52, catchTime);
+    eng1.frequency.linearRampToValueAtTime(64, catchTime + 0.28);
+    eng1.frequency.linearRampToValueAtTime(48, catchTime + 0.85);
+    eng1.frequency.exponentialRampToValueAtTime(118, catchTime + 2.4);
+    eng1.frequency.linearRampToValueAtTime(86, catchTime + 2.65);
+    eng1.frequency.exponentialRampToValueAtTime(145, catchTime + 4.1);
+
+    eng2.frequency.setValueAtTime(26, catchTime);
+    eng2.frequency.linearRampToValueAtTime(32, catchTime + 0.28);
+    eng2.frequency.linearRampToValueAtTime(24, catchTime + 0.85);
+    eng2.frequency.exponentialRampToValueAtTime(59, catchTime + 2.4);
+    eng2.frequency.linearRampToValueAtTime(43, catchTime + 2.65);
+    eng2.frequency.exponentialRampToValueAtTime(72, catchTime + 4.1);
+
+    engFilter.type = 'lowpass';
+    engFilter.frequency.setValueAtTime(210, catchTime);
+    engFilter.frequency.linearRampToValueAtTime(480, catchTime + 2.4);
+    engFilter.frequency.linearRampToValueAtTime(240, catchTime + 4.3);
+
+    engGain.gain.setValueAtTime(0.001, catchTime);
+    engGain.gain.linearRampToValueAtTime(0.28 * globalMasterVolume, catchTime + 0.18);
+    engGain.gain.setValueAtTime(0.24 * globalMasterVolume, catchTime + 2.4);
+    engGain.gain.exponentialRampToValueAtTime(0.002, catchTime + 4.4);
+
+    eng1.connect(engFilter);
+    eng2.connect(engFilter);
+    engFilter.connect(engGain);
+    engGain.connect(ctx.destination);
+
+    eng1.start(catchTime);
+    eng2.start(catchTime);
+    eng1.stop(catchTime + 4.45);
+    eng2.stop(catchTime + 4.45);
+
+    // 3. Wet asphalt tire rush during pull-away
+    const tireDur = 3.2;
+    const tireBuf = makeViscousNoiseBuffer(ctx, tireDur, () => Math.random() * 2 - 1);
+    const tireSrc = ctx.createBufferSource();
+    tireSrc.buffer = tireBuf;
+    const tireFilter = ctx.createBiquadFilter();
+    tireFilter.type = 'bandpass';
+    tireFilter.frequency.setValueAtTime(420, now + 1.2);
+    tireFilter.frequency.exponentialRampToValueAtTime(1100, now + 3.2);
+    tireFilter.Q.value = 0.8;
+    const tireGain = ctx.createGain();
+    tireGain.gain.setValueAtTime(0.001, now + 1.2);
+    tireGain.gain.linearRampToValueAtTime(0.11 * globalMasterVolume, now + 1.9);
+    tireGain.gain.exponentialRampToValueAtTime(0.001, now + 4.3);
+
+    tireSrc.connect(tireFilter);
+    tireFilter.connect(tireGain);
+    tireGain.connect(ctx.destination);
+    tireSrc.start(now + 1.2);
+  } catch (e) {}
+};
+
+// Soft-clipping overdrive curve for gritty mechanical engine / exhaust saturation
+let cachedEngineDriveCurve: Float32Array | null = null;
+const getEngineDriveCurve = (): Float32Array => {
+  if (cachedEngineDriveCurve) return cachedEngineDriveCurve;
+  const n = 512;
+  const curve = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const x = (i * 2) / n - 1;
+    curve[i] = Math.tanh(x * 2.8);
+  }
+  cachedEngineDriveCurve = curve;
+  return curve;
+};
+
+// Realistic metallic ignition key insertion, tumbler scrape, keyring jingle, spring barrel turn & fuel pump prime
+export const playCarKeyTurnSound = () => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+    const mv = globalMasterVolume;
+
+    // 1. Brass key blade sliding into steering-column cylinder (0.00s -> 0.09s)
+    const slideBuf = makeViscousNoiseBuffer(ctx, 0.09, (_i, t) => {
+      const teeth = 0.65 + 0.35 * Math.sin(t * 260);
+      return (Math.random() * 2 - 1) * Math.exp(-t / 0.045) * teeth;
+    });
+    const slideSrc = ctx.createBufferSource();
+    slideSrc.buffer = slideBuf;
+    const slideBp = ctx.createBiquadFilter();
+    slideBp.type = 'bandpass';
+    slideBp.frequency.setValueAtTime(3400, now);
+    slideBp.frequency.linearRampToValueAtTime(4800, now + 0.08);
+    slideBp.Q.value = 3.2;
+    const slideGain = ctx.createGain();
+    slideGain.gain.setValueAtTime(0.24 * mv, now);
+    slideGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+    slideSrc.connect(slideBp);
+    slideBp.connect(slideGain);
+    slideGain.connect(ctx.destination);
+    slideSrc.start(now);
+
+    // 2. Subtle metallic keyring jingle as hand turns the key (0.04s -> 0.24s)
+    [0.04, 0.095, 0.145, 0.205].forEach((offset, idx) => {
+      const t = now + offset;
+      const ring = ctx.createOscillator();
+      const ringGain = ctx.createGain();
+      ring.type = 'sine';
+      ring.frequency.setValueAtTime(5200 + idx * 940 + Math.random() * 350, t);
+      ringGain.gain.setValueAtTime((0.045 - idx * 0.006) * mv, t);
+      ringGain.gain.exponentialRampToValueAtTime(0.0005, t + 0.055);
+      ring.connect(ringGain);
+      ringGain.connect(ctx.destination);
+      ring.start(t);
+      ring.stop(t + 0.06);
+    });
+
+    // 3. Two spring-loaded ignition barrel detents: ACC (0.11s) -> ON/IGNITION (0.21s)
+    [0.11, 0.21].forEach((offset, idx) => {
+      const t = now + offset;
+      // Mechanical plastic/steel column housing click
+      const clickBuf = makeViscousNoiseBuffer(ctx, 0.032, (_i, u) => (Math.random() * 2 - 1) * Math.exp(-u / 0.006));
+      const clickSrc = ctx.createBufferSource();
+      clickSrc.buffer = clickBuf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = idx === 0 ? 1950 : 2550;
+      bp.Q.value = 2.0;
+      const cg = ctx.createGain();
+      cg.gain.setValueAtTime((idx === 0 ? 0.34 : 0.42) * mv, t);
+      cg.gain.exponentialRampToValueAtTime(0.001, t + 0.032);
+      clickSrc.connect(bp);
+      bp.connect(cg);
+      cg.connect(ctx.destination);
+      clickSrc.start(t);
+
+      // Spring tumbler thump in steering column
+      const thump = ctx.createOscillator();
+      const tg = ctx.createGain();
+      thump.type = 'triangle';
+      thump.frequency.setValueAtTime(idx === 0 ? 220 : 280, t);
+      thump.frequency.exponentialRampToValueAtTime(75, t + 0.038);
+      tg.gain.setValueAtTime(0.22 * mv, t);
+      tg.gain.exponentialRampToValueAtTime(0.001, t + 0.042);
+      thump.connect(tg);
+      tg.connect(ctx.destination);
+      thump.start(t);
+      thump.stop(t + 0.045);
+    });
+
+    // 4. Dashboard relay snap + electric fuel pump prime hum (0.22s -> 0.56s)
+    const pump = ctx.createOscillator();
+    const pumpFilter = ctx.createBiquadFilter();
+    const pumpGain = ctx.createGain();
+    pump.type = 'sawtooth';
+    pump.frequency.setValueAtTime(288, now + 0.22);
+    pump.frequency.linearRampToValueAtTime(304, now + 0.52);
+    pumpFilter.type = 'bandpass';
+    pumpFilter.frequency.value = 480;
+    pumpFilter.Q.value = 3.5;
+    pumpGain.gain.setValueAtTime(0.001, now + 0.22);
+    pumpGain.gain.linearRampToValueAtTime(0.055 * mv, now + 0.26);
+    pumpGain.gain.setValueAtTime(0.05 * mv, now + 0.46);
+    pumpGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.58);
+    pump.connect(pumpFilter);
+    pumpFilter.connect(pumpGain);
+    pumpGain.connect(ctx.destination);
+    pump.start(now + 0.22);
+    pump.stop(now + 0.60);
+  } catch (e) {}
+};
+
+let activeCarIdleNodes: {
+  osc1: OscillatorNode;
+  osc2: OscillatorNode;
+  osc3: OscillatorNode;
+  lfo: OscillatorNode;
+  rattleSrc: AudioBufferSourceNode;
+  gain: GainNode;
+  filter: BiquadFilterNode;
+} | null = null;
+
+export const stopCarEngineIdleSound = () => {
+  if (!activeCarIdleNodes) return;
+  try {
+    const ctx = getAudioContext();
+    if (ctx) {
+      const now = ctx.currentTime;
+      activeCarIdleNodes.gain.gain.cancelScheduledValues(now);
+      activeCarIdleNodes.gain.gain.setValueAtTime(Math.max(0.001, activeCarIdleNodes.gain.gain.value), now);
+      activeCarIdleNodes.gain.gain.exponentialRampToValueAtTime(0.0005, now + 0.16);
+      const nodes = activeCarIdleNodes;
+      setTimeout(() => {
+        try {
+          nodes.osc1.stop();
+          nodes.osc2.stop();
+          nodes.osc3.stop();
+          nodes.lfo.stop();
+          nodes.rattleSrc.stop();
+          nodes.osc1.disconnect();
+          nodes.osc2.disconnect();
+          nodes.osc3.disconnect();
+          nodes.lfo.disconnect();
+          nodes.rattleSrc.disconnect();
+          nodes.filter.disconnect();
+          nodes.gain.disconnect();
+        } catch {}
+      }, 200);
+    }
+  } catch {}
+  activeCarIdleNodes = null;
+};
+
+// Authentic starter motor pinion whirr + cylinder compression chugs -> raw V8 ignition flare & gritty cabin idle
+export const playCarStarterAndIdleSound = () => {
+  try {
+    stopCarEngineIdleSound();
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+    const mv = globalMasterVolume;
+
+    // 1. High-torque starter pinion gear whirr (0.00s -> 0.84s) modulated by cylinder compression strokes
+    const starterWhine = ctx.createOscillator();
+    const starterSub = ctx.createOscillator();
+    const starterBp = ctx.createBiquadFilter();
+    const starterGain = ctx.createGain();
+    starterWhine.type = 'sawtooth';
+    starterSub.type = 'triangle';
+    starterWhine.frequency.setValueAtTime(390, now);
+    starterSub.frequency.setValueAtTime(78, now);
+    starterBp.type = 'bandpass';
+    starterBp.frequency.value = 540;
+    starterBp.Q.value = 1.6;
+
+    // 4 heavy compression strokes ("chug-chug-chug-chug")
+    starterGain.gain.setValueAtTime(0.001, now);
+    [0.02, 0.21, 0.41, 0.61].forEach((offset, idx) => {
+      const t = now + offset;
+      const peakF = 475 + idx * 18;
+      const dipF = 340 + idx * 14;
+      starterWhine.frequency.setValueAtTime(dipF, t);
+      starterWhine.frequency.linearRampToValueAtTime(peakF, t + 0.11);
+      starterWhine.frequency.linearRampToValueAtTime(dipF, t + 0.18);
+
+      starterSub.frequency.setValueAtTime(58 + idx * 3, t);
+      starterSub.frequency.linearRampToValueAtTime(92 + idx * 4, t + 0.10);
+
+      starterGain.gain.linearRampToValueAtTime(0.24 * mv, t + 0.035);
+      starterGain.gain.linearRampToValueAtTime(0.08 * mv, t + 0.16);
+    });
+    starterGain.gain.exponentialRampToValueAtTime(0.001, now + 0.84);
+
+    starterWhine.connect(starterBp);
+    starterSub.connect(starterBp);
+    starterBp.connect(starterGain);
+    starterGain.connect(ctx.destination);
+    starterWhine.start(now);
+    starterSub.start(now);
+    starterWhine.stop(now + 0.86);
+    starterSub.stop(now + 0.86);
+
+    // Metallic starter solenoid clunk at 0.00s + Bendix disengage click at 0.81s
+    [0.0, 0.81].forEach((off, idx) => {
+      const clunk = ctx.createOscillator();
+      const cg = ctx.createGain();
+      clunk.type = 'square';
+      clunk.frequency.setValueAtTime(idx === 0 ? 480 : 1240, now + off);
+      clunk.frequency.exponentialRampToValueAtTime(140, now + off + 0.04);
+      cg.gain.setValueAtTime(0.14 * mv, now + off);
+      cg.gain.exponentialRampToValueAtTime(0.001, now + off + 0.045);
+      clunk.connect(cg);
+      cg.connect(ctx.destination);
+      clunk.start(now + off);
+      clunk.stop(now + off + 0.05);
+    });
+
+    // 2. Engine ignition cough & cold-start V8 flare at 0.78s -> gritty uneven cam-lope idle
+    const catchTime = now + 0.78;
+    const osc1 = ctx.createOscillator(); // primary firing fundamental
+    const osc2 = ctx.createOscillator(); // sub-octave exhaust boom
+    const osc3 = ctx.createOscillator(); // 1.5x V8 cross-plane harmonic growl
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = getEngineDriveCurve();
+    const filter = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+
+    osc1.type = 'sawtooth';
+    osc2.type = 'triangle';
+    osc3.type = 'sawtooth';
+
+    // Flare up on catch (~1350 RPM) then settle into rough ~740 RPM idle
+    osc1.frequency.setValueAtTime(52, catchTime);
+    osc1.frequency.exponentialRampToValueAtTime(98, catchTime + 0.24);
+    osc1.frequency.exponentialRampToValueAtTime(43, catchTime + 0.85);
+
+    osc2.frequency.setValueAtTime(26, catchTime);
+    osc2.frequency.exponentialRampToValueAtTime(49, catchTime + 0.24);
+    osc2.frequency.exponentialRampToValueAtTime(21.5, catchTime + 0.85);
+
+    osc3.frequency.setValueAtTime(78, catchTime);
+    osc3.frequency.exponentialRampToValueAtTime(147, catchTime + 0.24);
+    osc3.frequency.exponentialRampToValueAtTime(64.5, catchTime + 0.85);
+
+    // Uneven mechanical cam-lope rumble
+    lfo.type = 'sine';
+    lfo.frequency.value = 10.8;
+    lfoGain.gain.value = 2.8;
+    lfo.connect(lfoGain);
+    lfoGain.connect(osc1.frequency);
+
+    // Subtle looping engine mechanical noise / exhaust flutter
+    const rattleBuf = makeViscousNoiseBuffer(ctx, 1.5, (_i, t) => (Math.random() * 2 - 1) * (0.55 + 0.45 * Math.sin(t * 70)));
+    const rattleSrc = ctx.createBufferSource();
+    rattleSrc.buffer = rattleBuf;
+    rattleSrc.loop = true;
+    const rattleGain = ctx.createGain();
+    rattleGain.gain.value = 0.16;
+
+    const osc3Gain = ctx.createGain();
+    osc3Gain.gain.value = 0.32;
+
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(380, catchTime);
+    filter.frequency.exponentialRampToValueAtTime(165, catchTime + 0.88);
+    filter.Q.value = 1.4;
+
+    gain.gain.setValueAtTime(0.001, catchTime);
+    gain.gain.linearRampToValueAtTime(0.32 * mv, catchTime + 0.16);
+    gain.gain.linearRampToValueAtTime(0.20 * mv, catchTime + 0.88);
+
+    osc1.connect(shaper);
+    osc2.connect(shaper);
+    osc3.connect(osc3Gain);
+    osc3Gain.connect(shaper);
+    rattleSrc.connect(rattleGain);
+    rattleGain.connect(filter);
+    shaper.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+
+    osc1.start(catchTime);
+    osc2.start(catchTime);
+    osc3.start(catchTime);
+    lfo.start(catchTime);
+    rattleSrc.start(catchTime);
+
+    activeCarIdleNodes = { osc1, osc2, osc3, lfo, rattleSrc, gain, filter };
+  } catch (e) {}
+};
+
+// Mechanical center-console gear shifter clunk into Drive + torque-converter load thump
+export const playCarGearShiftSound = () => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+    const mv = globalMasterVolume;
+
+    // Shifter thumb-button detent release click
+    const btnBuf = makeViscousNoiseBuffer(ctx, 0.025, (_i, t) => (Math.random() * 2 - 1) * Math.exp(-t / 0.005));
+    const btnSrc = ctx.createBufferSource();
+    btnSrc.buffer = btnBuf;
+    const btnBp = ctx.createBiquadFilter();
+    btnBp.type = 'bandpass';
+    btnBp.frequency.value = 2600;
+    const btnGain = ctx.createGain();
+    btnGain.gain.setValueAtTime(0.24 * mv, now);
+    btnGain.gain.exponentialRampToValueAtTime(0.001, now + 0.025);
+    btnSrc.connect(btnBp);
+    btnBp.connect(btnGain);
+    btnGain.connect(ctx.destination);
+    btnSrc.start(now);
+
+    // Heavy mechanical linkage gate clunk
+    const thump = ctx.createOscillator();
+    const gain = ctx.createGain();
+    thump.type = 'triangle';
+    thump.frequency.setValueAtTime(175, now + 0.03);
+    thump.frequency.exponentialRampToValueAtTime(42, now + 0.16);
+    gain.gain.setValueAtTime(0.42 * mv, now + 0.03);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+    thump.connect(gain);
+    gain.connect(ctx.destination);
+    thump.start(now + 0.03);
+    thump.stop(now + 0.19);
+
+    // Metallic shift-gate lock snap
+    const latch = ctx.createOscillator();
+    const lGain = ctx.createGain();
+    latch.type = 'square';
+    latch.frequency.setValueAtTime(920, now + 0.055);
+    latch.frequency.exponentialRampToValueAtTime(280, now + 0.095);
+    lGain.gain.setValueAtTime(0.18 * mv, now + 0.055);
+    lGain.gain.exponentialRampToValueAtTime(0.001, now + 0.10);
+    latch.connect(lGain);
+    lGain.connect(ctx.destination);
+    latch.start(now + 0.055);
+    latch.stop(now + 0.105);
+
+    // Subtle driveline / transmission engagement thud under floorboards
+    const driveThud = ctx.createOscillator();
+    const dtGain = ctx.createGain();
+    driveThud.type = 'sine';
+    driveThud.frequency.setValueAtTime(84, now + 0.11);
+    driveThud.frequency.exponentialRampToValueAtTime(34, now + 0.25);
+    dtGain.gain.setValueAtTime(0.30 * mv, now + 0.11);
+    dtGain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+    driveThud.connect(dtGain);
+    dtGain.connect(ctx.destination);
+    driveThud.start(now + 0.11);
+    driveThud.stop(now + 0.27);
+  } catch (e) {}
+};
+
+// Gritty V8 hard acceleration roar (1st -> shift bark -> 2nd gear pull) + wet alley tire spin & road spray
+export const playCarPeelOffSound = () => {
+  try {
+    stopCarEngineIdleSound();
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+    const mv = globalMasterVolume;
+
+    // 1. Multi-harmonic waveshaper-saturated V8 getaway exhaust roar
+    const eng1 = ctx.createOscillator();
+    const eng2 = ctx.createOscillator();
+    const eng3 = ctx.createOscillator();
+    const osc3Gain = ctx.createGain();
+    osc3Gain.gain.value = 0.38;
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = getEngineDriveCurve();
+    const engFilter = ctx.createBiquadFilter();
+    const engGain = ctx.createGain();
+
+    eng1.type = 'sawtooth';
+    eng2.type = 'triangle';
+    eng3.type = 'sawtooth';
+
+    // 1st gear hard pull (0 -> 1.42s), brief throttle cut & 1-2 shift (1.42 -> 1.62s), 2nd gear pull (1.62 -> 3.45s)
+    eng1.frequency.setValueAtTime(46, now);
+    eng1.frequency.exponentialRampToValueAtTime(142, now + 1.42);
+    eng1.frequency.linearRampToValueAtTime(92, now + 1.62);
+    eng1.frequency.exponentialRampToValueAtTime(176, now + 3.45);
+
+    eng2.frequency.setValueAtTime(23, now);
+    eng2.frequency.exponentialRampToValueAtTime(71, now + 1.42);
+    eng2.frequency.linearRampToValueAtTime(46, now + 1.62);
+    eng2.frequency.exponentialRampToValueAtTime(88, now + 3.45);
+
+    eng3.frequency.setValueAtTime(69, now);
+    eng3.frequency.exponentialRampToValueAtTime(213, now + 1.42);
+    eng3.frequency.linearRampToValueAtTime(138, now + 1.62);
+    eng3.frequency.exponentialRampToValueAtTime(264, now + 3.45);
+
+    engFilter.type = 'lowpass';
+    engFilter.Q.value = 1.6;
+    engFilter.frequency.setValueAtTime(220, now);
+    engFilter.frequency.exponentialRampToValueAtTime(780, now + 1.40);
+    engFilter.frequency.linearRampToValueAtTime(340, now + 1.60);
+    engFilter.frequency.exponentialRampToValueAtTime(920, now + 2.85);
+    engFilter.frequency.exponentialRampToValueAtTime(280, now + 3.65);
+
+    engGain.gain.setValueAtTime(0.24 * mv, now);
+    engGain.gain.linearRampToValueAtTime(0.38 * mv, now + 0.35);
+    engGain.gain.setValueAtTime(0.36 * mv, now + 1.38);
+    engGain.gain.linearRampToValueAtTime(0.22 * mv, now + 1.52);
+    engGain.gain.linearRampToValueAtTime(0.38 * mv, now + 1.72);
+    engGain.gain.exponentialRampToValueAtTime(0.002, now + 3.70);
+
+    eng1.connect(shaper);
+    eng2.connect(shaper);
+    eng3.connect(osc3Gain);
+    osc3Gain.connect(shaper);
+    shaper.connect(engFilter);
+    engFilter.connect(engGain);
+    engGain.connect(ctx.destination);
+
+    eng1.start(now);
+    eng2.start(now);
+    eng3.start(now);
+    eng1.stop(now + 3.75);
+    eng2.stop(now + 3.75);
+    eng3.stop(now + 3.75);
+
+    // Exhaust burble / backfire pop on the 1-2 shift at 1.46s
+    const popBuf = makeViscousNoiseBuffer(ctx, 0.14, (_i, t) => (Math.random() * 2 - 1) * Math.exp(-t / 0.032));
+    const popSrc = ctx.createBufferSource();
+    popSrc.buffer = popBuf;
+    const popLp = ctx.createBiquadFilter();
+    popLp.type = 'lowpass';
+    popLp.frequency.value = 460;
+    const popGain = ctx.createGain();
+    popGain.gain.setValueAtTime(0.34 * mv, now + 1.46);
+    popGain.gain.exponentialRampToValueAtTime(0.001, now + 1.60);
+    popSrc.connect(popLp);
+    popLp.connect(popGain);
+    popGain.connect(ctx.destination);
+    popSrc.start(now + 1.46);
+
+    // 2. Wet asphalt tire slip screech (0.06s -> 0.85s) as rear wheels break traction
+    const screechOsc = ctx.createOscillator();
+    const screechMod = ctx.createOscillator();
+    const screechModGain = ctx.createGain();
+    const screechBp = ctx.createBiquadFilter();
+    const screechGain = ctx.createGain();
+    screechOsc.type = 'sawtooth';
+    screechOsc.frequency.setValueAtTime(760, now + 0.06);
+    screechOsc.frequency.linearRampToValueAtTime(980, now + 0.45);
+    screechOsc.frequency.linearRampToValueAtTime(840, now + 0.88);
+    screechMod.type = 'sine';
+    screechMod.frequency.value = 26;
+    screechModGain.gain.value = 42;
+    screechMod.connect(screechModGain);
+    screechModGain.connect(screechOsc.frequency);
+    screechBp.type = 'bandpass';
+    screechBp.frequency.value = 1120;
+    screechBp.Q.value = 6.0;
+    screechGain.gain.setValueAtTime(0.001, now + 0.06);
+    screechGain.gain.linearRampToValueAtTime(0.11 * mv, now + 0.18);
+    screechGain.gain.exponentialRampToValueAtTime(0.001, now + 0.90);
+    screechOsc.connect(screechBp);
+    screechBp.connect(screechGain);
+    screechGain.connect(ctx.destination);
+    screechOsc.start(now + 0.06);
+    screechMod.start(now + 0.06);
+    screechOsc.stop(now + 0.92);
+    screechMod.stop(now + 0.92);
+
+    // 3. Wet road tire hiss, water spray & rising cabin road rumble
+    const tireDur = 3.2;
+    const tireBuf = makeViscousNoiseBuffer(ctx, tireDur, () => Math.random() * 2 - 1);
+    const tireSrc = ctx.createBufferSource();
+    tireSrc.buffer = tireBuf;
+    const tireFilter = ctx.createBiquadFilter();
+    tireFilter.type = 'bandpass';
+    tireFilter.frequency.setValueAtTime(480, now + 0.08);
+    tireFilter.frequency.exponentialRampToValueAtTime(1450, now + 2.4);
+    tireFilter.Q.value = 0.7;
+    const tireGain = ctx.createGain();
+    tireGain.gain.setValueAtTime(0.001, now + 0.08);
+    tireGain.gain.linearRampToValueAtTime(0.20 * mv, now + 0.55);
+    tireGain.gain.exponentialRampToValueAtTime(0.001, now + 3.25);
+    tireSrc.connect(tireFilter);
+    tireFilter.connect(tireGain);
+    tireGain.connect(ctx.destination);
+    tireSrc.start(now + 0.08);
+
+    // Alley pavement joint suspension thumps while speeding out
+    [0.58, 1.18, 1.92].forEach((off) => {
+      const bump = ctx.createOscillator();
+      const bg = ctx.createGain();
+      bump.type = 'sine';
+      bump.frequency.setValueAtTime(92, now + off);
+      bump.frequency.exponentialRampToValueAtTime(30, now + off + 0.09);
+      bg.gain.setValueAtTime(0.24 * mv, now + off);
+      bg.gain.exponentialRampToValueAtTime(0.001, now + off + 0.10);
+      bump.connect(bg);
+      bg.connect(ctx.destination);
+      bump.start(now + off);
+      bump.stop(now + off + 0.11);
+    });
+  } catch (e) {}
+};
+
+// Dramatic club power-cut & turntable/subwoofer drop when ambush hits
+export const playClubPowerCutSound = () => {
+  try {
+    stopClubMusic();
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+    const mv = globalMasterVolume;
+
+    // 1. Heavy industrial breaker slam
+    const breaker = ctx.createOscillator();
+    const breakerGain = ctx.createGain();
+    breaker.type = 'triangle';
+    breaker.frequency.setValueAtTime(160, now);
+    breaker.frequency.exponentialRampToValueAtTime(34, now + 0.14);
+    breakerGain.gain.setValueAtTime(0.45 * mv, now);
+    breakerGain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    breaker.connect(breakerGain);
+    breakerGain.connect(ctx.destination);
+    breaker.start(now);
+    breaker.stop(now + 0.17);
+
+    // 2. Sudden turntable / PA bass power-down spin-down (220Hz -> 24Hz)
+    const drop = ctx.createOscillator();
+    const dropFilter = ctx.createBiquadFilter();
+    const dropGain = ctx.createGain();
+    drop.type = 'sawtooth';
+    drop.frequency.setValueAtTime(220, now);
+    drop.frequency.exponentialRampToValueAtTime(22, now + 0.58);
+    dropFilter.type = 'lowpass';
+    dropFilter.frequency.setValueAtTime(1200, now);
+    dropFilter.frequency.exponentialRampToValueAtTime(65, now + 0.58);
+    dropGain.gain.setValueAtTime(0.30 * mv, now);
+    dropGain.gain.exponentialRampToValueAtTime(0.001, now + 0.62);
+    drop.connect(dropFilter);
+    dropFilter.connect(dropGain);
+    dropGain.connect(ctx.destination);
+    drop.start(now);
+    drop.stop(now + 0.65);
+
+    // 3. Eerie high-tension warehouse silence ringing fade-in/out
+    const ring = ctx.createOscillator();
+    const ringGain = ctx.createGain();
+    ring.type = 'sine';
+    ring.frequency.setValueAtTime(3850, now + 0.15);
+    ringGain.gain.setValueAtTime(0.0005, now + 0.15);
+    ringGain.gain.linearRampToValueAtTime(0.032 * mv, now + 0.35);
+    ringGain.gain.exponentialRampToValueAtTime(0.0005, now + 1.85);
+    ring.connect(ringGain);
+    ringGain.connect(ctx.destination);
+    ring.start(now + 0.15);
+    ring.stop(now + 1.9);
+  } catch (e) {}
+};
+
+// Pooled audio elements for overlapping NPC revolver shots (never cuts off player's gunshot)
+const enemyGunshotPool: HTMLAudioElement[] = [];
+let enemyGunshotPoolIdx = 0;
+
+// Heavy, unmistakable warehouse revolver gunshot for smugglers & rival dealers
+export const playEnemyGunshotSound = (distanceMeters: number = 10, pan: number = 0) => {
+  try {
+    const distAtten = Math.max(0.34, Math.min(1.0, 1.12 - distanceMeters / 34));
+    const clampedPan = Math.max(-0.95, Math.min(0.95, pan));
+
+    // 1) Play authentic gunshot sample from a dedicated pool so NPC fire is always loud and punchy
+    if (typeof Audio !== 'undefined' && SOUND_URLS.gunshot) {
+      if (enemyGunshotPool.length < 4) {
+        for (let i = enemyGunshotPool.length; i < 4; i++) {
+          const el = new Audio(SOUND_URLS.gunshot);
+          el.preload = 'auto';
+          enemyGunshotPool.push(el);
+        }
+      }
+      const audioEl = enemyGunshotPool[enemyGunshotPoolIdx % enemyGunshotPool.length];
+      enemyGunshotPoolIdx++;
+      audioEl.pause();
+      audioEl.currentTime = 0;
+      audioEl.playbackRate = 0.92 + Math.random() * 0.16;
+      audioEl.volume = Math.max(0, Math.min(1, globalMasterVolume * distAtten * 0.92));
+      audioEl.play().catch(() => {});
+    }
+
+    // 2) Layer stereo-panned synthesized revolver crack + low-end boom + concrete warehouse echo tail
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+    const mv = globalMasterVolume * distAtten;
+
+    const outNode: AudioNode = typeof ctx.createStereoPanner === 'function'
+      ? (() => {
+          const panner = ctx.createStereoPanner();
+          panner.pan.setValueAtTime(clampedPan, now);
+          panner.connect(ctx.destination);
+          return panner;
+        })()
+      : ctx.destination;
+
+    // Broadband revolver crack + warehouse reverb tail
+    const crackDur = 0.42;
+    const crackSize = Math.floor(ctx.sampleRate * crackDur);
+    const crackBuf = ctx.createBuffer(1, crackSize, ctx.sampleRate);
+    const cd = crackBuf.getChannelData(0);
+    for (let i = 0; i < crackSize; i++) {
+      const t = i / ctx.sampleRate;
+      const transient = Math.exp(-t / 0.016);
+      const body = 0.42 * Math.exp(-t / 0.075);
+      const roomTail = 0.18 * Math.exp(-t / 0.22);
+      cd[i] = (Math.random() * 2 - 1) * (transient + body + roomTail);
+    }
+    const crackSrc = ctx.createBufferSource();
+    crackSrc.buffer = crackBuf;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(Math.max(1800, 5600 - distanceMeters * 130), now);
+    lp.frequency.exponentialRampToValueAtTime(680, now + 0.36);
+    const crackGain = ctx.createGain();
+    crackGain.gain.setValueAtTime(0.95 * mv, now);
+    crackGain.gain.exponentialRampToValueAtTime(0.001, now + crackDur);
+    crackSrc.connect(lp);
+    lp.connect(crackGain);
+    crackGain.connect(outNode);
+    crackSrc.start(now);
+
+    // Heavy low-end revolver chamber thump
+    const punch = ctx.createOscillator();
+    const pGain = ctx.createGain();
+    punch.type = 'triangle';
+    punch.frequency.setValueAtTime(195 + Math.random() * 25, now);
+    punch.frequency.exponentialRampToValueAtTime(36, now + 0.13);
+    pGain.gain.setValueAtTime(0.75 * mv, now);
+    pGain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+    punch.connect(pGain);
+    pGain.connect(outNode);
+    punch.start(now);
+    punch.stop(now + 0.16);
+
+    // Metallic barrel snap
+    const snapOsc = ctx.createOscillator();
+    const snapGain = ctx.createGain();
+    snapOsc.type = 'sawtooth';
+    snapOsc.frequency.setValueAtTime(920 + Math.random() * 140, now);
+    snapOsc.frequency.exponentialRampToValueAtTime(220, now + 0.045);
+    snapGain.gain.setValueAtTime(0.32 * mv, now);
+    snapGain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+    snapOsc.connect(snapGain);
+    snapGain.connect(outNode);
+    snapOsc.start(now);
+    snapOsc.stop(now + 0.055);
+  } catch (e) {}
+};
+
+// Spatialized heavy boot footstep sound for club smugglers & rival dealers
+export const playNpcFootstepSound = (distanceMeters: number = 8, pan: number = 0, muffled: boolean = false) => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+
+    const distAtten = Math.max(0.14, Math.min(1.0, 1.18 - distanceMeters / 28));
+    const muffleScale = muffled ? 0.62 : 1.0;
+    const mv = globalMasterVolume * distAtten * muffleScale;
+    const clampedPan = Math.max(-0.95, Math.min(0.95, pan));
+
+    const outNode: AudioNode = typeof ctx.createStereoPanner === 'function'
+      ? (() => {
+          const panner = ctx.createStereoPanner();
+          panner.pan.setValueAtTime(clampedPan, now);
+          panner.connect(ctx.destination);
+          return panner;
+        })()
+      : ctx.destination;
+
+    // 1) Heavy boot heel impact thud
+    const heelOsc = ctx.createOscillator();
+    const heelGain = ctx.createGain();
+    heelOsc.type = 'sine';
+    const basePitch = (muffled ? 78 : 112) + Math.random() * 24;
+    heelOsc.frequency.setValueAtTime(basePitch, now);
+    heelOsc.frequency.exponentialRampToValueAtTime(32, now + 0.095);
+    heelGain.gain.setValueAtTime(0.55 * mv, now);
+    heelGain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    heelOsc.connect(heelGain);
+    heelGain.connect(outNode);
+    heelOsc.start(now);
+    heelOsc.stop(now + 0.12);
+
+    // 2) Boot sole grit / concrete slap
+    const scuffDur = 0.11;
+    const scuffSize = Math.floor(ctx.sampleRate * scuffDur);
+    const scuffBuf = ctx.createBuffer(1, scuffSize, ctx.sampleRate);
+    const sd = scuffBuf.getChannelData(0);
+    for (let i = 0; i < scuffSize; i++) {
+      const t = i / ctx.sampleRate;
+      const env = Math.exp(-t / 0.028) + 0.45 * Math.exp(-Math.abs(t - 0.036) / 0.012);
+      sd[i] = (Math.random() * 2 - 1) * env;
+    }
+    const scuffSrc = ctx.createBufferSource();
+    scuffSrc.buffer = scuffBuf;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(muffled ? 420 : Math.max(850, 2100 - distanceMeters * 45), now);
+    const scuffGain = ctx.createGain();
+    scuffGain.gain.setValueAtTime((muffled ? 0.36 : 0.48) * mv, now);
+    scuffGain.gain.exponentialRampToValueAtTime(0.001, now + scuffDur);
+    scuffSrc.connect(filter);
+    filter.connect(scuffGain);
+    scuffGain.connect(outNode);
+    scuffSrc.start(now);
+  } catch (e) {}
+};
+
+// Visceral bullet-into-flesh / cranial crack impact sound
+export const playFleshImpactGoreSound = (isHeadshot = false) => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+    const mv = globalMasterVolume;
+
+    // Wet meat thump
+    const meat = ctx.createOscillator();
+    const mGain = ctx.createGain();
+    meat.type = 'sine';
+    meat.frequency.setValueAtTime(isHeadshot ? 190 : 125, now);
+    meat.frequency.exponentialRampToValueAtTime(36, now + 0.09);
+    mGain.gain.setValueAtTime(0.42 * mv, now);
+    mGain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    meat.connect(mGain);
+    mGain.connect(ctx.destination);
+    meat.start(now);
+    meat.stop(now + 0.12);
+
+    // Wet splatter / bone crunch burst
+    const sz = Math.floor(ctx.sampleRate * (isHeadshot ? 0.19 : 0.13));
+    const buf = makeViscousNoiseBuffer(ctx, isHeadshot ? 0.19 : 0.13, (i, n) => {
+      const t = i / n;
+      return (Math.random() * 2 - 1) * Math.exp(-t * 5.2);
+    });
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const flt = ctx.createBiquadFilter();
+    flt.type = 'bandpass';
+    flt.frequency.setValueAtTime(isHeadshot ? 2100 : 1150, now);
+    flt.frequency.exponentialRampToValueAtTime(320, now + (isHeadshot ? 0.18 : 0.12));
+    flt.Q.value = isHeadshot ? 1.8 : 1.2;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime((isHeadshot ? 0.56 : 0.36) * mv, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + (isHeadshot ? 0.18 : 0.12));
+    src.connect(flt);
+    flt.connect(g);
+    g.connect(ctx.destination);
+    src.start(now);
+    void sz;
+  } catch (e) {}
+};
+
+// Player struck by enemy bullet (kinetic punch + sharp gasp)
+export const playPlayerHitSound = () => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume();
+    const now = ctx.currentTime;
+    const mv = globalMasterVolume;
+
+    const punch = ctx.createOscillator();
+    const pGain = ctx.createGain();
+    punch.type = 'triangle';
+    punch.frequency.setValueAtTime(140, now);
+    punch.frequency.exponentialRampToValueAtTime(32, now + 0.14);
+    pGain.gain.setValueAtTime(0.65 * mv, now);
+    pGain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    punch.connect(pGain);
+    pGain.connect(ctx.destination);
+    punch.start(now);
+    punch.stop(now + 0.17);
+
+    const earRing = ctx.createOscillator();
+    const eGain = ctx.createGain();
+    earRing.type = 'sine';
+    earRing.frequency.setValueAtTime(3200, now + 0.02);
+    eGain.gain.setValueAtTime(0.045 * mv, now + 0.02);
+    eGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.45);
+    earRing.connect(eGain);
+    eGain.connect(ctx.destination);
+    earRing.start(now + 0.02);
+    earRing.stop(now + 0.48);
+  } catch (e) {}
+};
+
+// Spatialized hostile ragdoll body collapse impact on concrete
+export const playEnemyDeathSound = (
+  distanceMeters: number = 6,
+  pan: number = 0,
+  intensity: number = 1.0,
+  isSecondarySettle: boolean = false
+) => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const now = ctx.currentTime;
+    const distAtten = Math.max(0.16, Math.min(1.0, 1.15 - distanceMeters / 28));
+    const amt = Math.max(0.2, Math.min(1.25, intensity)) * (isSecondarySettle ? 0.52 : 1.0);
+    const mv = Math.max(0.001, globalMasterVolume * distAtten * amt);
+
+    const outNode: AudioNode =
+      typeof ctx.createStereoPanner === 'function'
+        ? (() => {
+            const p = ctx.createStereoPanner();
+            p.pan.setValueAtTime(Math.max(-0.95, Math.min(0.95, pan)), now);
+            p.connect(ctx.destination);
+            return p;
+          })()
+        : ctx.destination;
+
+    // 1) Heavy torso/skull impact thud into concrete
+    const thud = ctx.createOscillator();
+    const tGain = ctx.createGain();
+    thud.type = 'sine';
+    thud.frequency.setValueAtTime(isSecondarySettle ? 74 : 98 + Math.random() * 14, now);
+    thud.frequency.exponentialRampToValueAtTime(24, now + (isSecondarySettle ? 0.12 : 0.21));
+    tGain.gain.setValueAtTime(Math.max(0.001, 0.58 * mv), now);
+    tGain.gain.exponentialRampToValueAtTime(0.0008, now + (isSecondarySettle ? 0.14 : 0.24));
+    thud.connect(tGain);
+    tGain.connect(outNode);
+    thud.start(now);
+    thud.stop(now + 0.26);
+
+    // 2) Heavy coat fabric & body slap on concrete floor
+    const slapDur = isSecondarySettle ? 0.11 : 0.19;
+    const slapBuf = makeViscousNoiseBuffer(ctx, slapDur, (_i, t) => {
+      return (Math.random() * 2 - 1) * Math.exp(-t / (isSecondarySettle ? 0.028 : 0.048));
+    });
+    const slapSrc = ctx.createBufferSource();
+    slapSrc.buffer = slapBuf;
+    const slapLp = ctx.createBiquadFilter();
+    slapLp.type = 'lowpass';
+    slapLp.frequency.setValueAtTime(isSecondarySettle ? 540 : 880, now);
+    const slapGain = ctx.createGain();
+    slapGain.gain.setValueAtTime(Math.max(0.001, 0.34 * mv), now);
+    slapGain.gain.exponentialRampToValueAtTime(0.0008, now + slapDur);
+    slapSrc.connect(slapLp);
+    slapLp.connect(slapGain);
+    slapGain.connect(outNode);
+    slapSrc.start(now);
+  } catch (e) {}
+};
+
+// Realistic forged-steel revolver dropping & clattering across concrete floor
+export const playDroppedGunClatterSound = (
+  distanceMeters: number = 6,
+  pan: number = 0,
+  bounceIndex: number = 0,
+  impactIntensity: number = 1.0
+) => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const now = ctx.currentTime;
+    const distAtten = Math.max(0.15, Math.min(1.0, 1.2 - distanceMeters / 26));
+    const bounceDecay = Math.pow(0.64, Math.min(4, bounceIndex));
+    const mv = Math.max(0.001, globalMasterVolume * distAtten * bounceDecay * Math.max(0.25, impactIntensity));
+
+    const outNode: AudioNode =
+      typeof ctx.createStereoPanner === 'function'
+        ? (() => {
+            const p = ctx.createStereoPanner();
+            p.pan.setValueAtTime(Math.max(-0.95, Math.min(0.95, pan)), now);
+            p.connect(ctx.destination);
+            return p;
+          })()
+        : ctx.destination;
+
+    const jitter = 0.92 + Math.random() * 0.16;
+
+    // 1) Heavy steel frame impact knock onto concrete
+    const knock = ctx.createOscillator();
+    const kGain = ctx.createGain();
+    knock.type = 'triangle';
+    knock.frequency.setValueAtTime(210 * jitter, now);
+    knock.frequency.exponentialRampToValueAtTime(54, now + 0.055);
+    kGain.gain.setValueAtTime(Math.max(0.001, 0.42 * mv), now);
+    kGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.068);
+    knock.connect(kGain);
+    kGain.connect(outNode);
+    knock.start(now);
+    knock.stop(now + 0.075);
+
+    // 2) Inharmonic forged-steel barrel & cylinder ringing partials
+    const steelModes = [
+      { f: 1180, d: 0.095, g: 0.24 },
+      { f: 2260, d: 0.078, g: 0.20 },
+      { f: 3680, d: 0.058, g: 0.16 },
+      { f: 5290, d: 0.038, g: 0.11 },
+    ];
+    steelModes.forEach((m, idx) => {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = idx % 2 === 0 ? 'triangle' : 'sine';
+      const freq = m.f * jitter * (1 + bounceIndex * 0.045);
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.exponentialRampToValueAtTime(freq * 0.94, now + m.d);
+      g.gain.setValueAtTime(Math.max(0.0006, m.g * mv), now);
+      g.gain.exponentialRampToValueAtTime(0.0004, now + m.d);
+      osc.connect(g);
+      g.connect(outNode);
+      osc.start(now);
+      osc.stop(now + m.d + 0.01);
+    });
+
+    // 3) Loose cylinder crane & hammer internal rattle ticks
+    const rattleOffsets = bounceIndex === 0 ? [0.014, 0.034] : [0.016];
+    rattleOffsets.forEach((off, idx) => {
+      const t = now + off;
+      const rOsc = ctx.createOscillator();
+      const rGain = ctx.createGain();
+      rOsc.type = 'square';
+      const rf = (2950 + idx * 720) * jitter;
+      rOsc.frequency.setValueAtTime(rf, t);
+      rOsc.frequency.exponentialRampToValueAtTime(rf * 0.72, t + 0.022);
+      const rBp = ctx.createBiquadFilter();
+      rBp.type = 'bandpass';
+      rBp.frequency.setValueAtTime(rf, t);
+      rBp.Q.value = 3.5;
+      rGain.gain.setValueAtTime(Math.max(0.0005, 0.14 * mv), t);
+      rGain.gain.exponentialRampToValueAtTime(0.0004, t + 0.026);
+      rOsc.connect(rBp);
+      rBp.connect(rGain);
+      rGain.connect(outNode);
+      rOsc.start(t);
+      rOsc.stop(t + 0.03);
+    });
+
+    // 4) Concrete skid/grit scrape on initial heavy bounce
+    if (bounceIndex <= 1) {
+      const scrapeDur = bounceIndex === 0 ? 0.12 : 0.075;
+      const scrapeBuf = makeViscousNoiseBuffer(ctx, scrapeDur, (_i, t) => {
+        return (Math.random() * 2 - 1) * Math.exp(-t / (scrapeDur * 0.36));
+      });
+      const scrapeSrc = ctx.createBufferSource();
+      scrapeSrc.buffer = scrapeBuf;
+      const scrapeBp = ctx.createBiquadFilter();
+      scrapeBp.type = 'bandpass';
+      scrapeBp.frequency.setValueAtTime(2400 * jitter, now);
+      scrapeBp.Q.value = 1.8;
+      const scrapeGain = ctx.createGain();
+      scrapeGain.gain.setValueAtTime(Math.max(0.0006, 0.22 * mv), now);
+      scrapeGain.gain.exponentialRampToValueAtTime(0.0004, now + scrapeDur);
+      scrapeSrc.connect(scrapeBp);
+      scrapeBp.connect(scrapeGain);
+      scrapeGain.connect(outNode);
+      scrapeSrc.start(now);
+    }
+  } catch (e) {}
+};
+
+// Brass casings clattering onto concrete during revolver cylinder eject
+export const playShellCasingClatterSound = () => {
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const now = ctx.currentTime;
+    const mv = Math.max(0.001, globalMasterVolume);
+
+    [0.02, 0.07, 0.13, 0.18, 0.25].forEach((offset, idx) => {
+      const t = now + offset;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'triangle';
+      const baseF = 3400 + idx * 290 + Math.random() * 450;
+      osc.frequency.setValueAtTime(baseF, t);
+      osc.frequency.exponentialRampToValueAtTime(baseF * 0.72, t + 0.032);
+      g.gain.setValueAtTime(Math.max(0.0006, 0.11 * mv), t);
+      g.gain.exponentialRampToValueAtTime(0.0005, t + 0.038);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.045);
+    });
+  } catch (e) {}
+};
+
 
 
 

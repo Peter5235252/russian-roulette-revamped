@@ -44,7 +44,8 @@ export interface ControllerSettings {
   showKeyboardHud?: boolean;
 }
 
-const STORAGE_KEY = 'dealer_controller_settings_v9';
+const STORAGE_KEY = 'dealer_controller_settings_v10';
+const LEGACY_STORAGE_KEY_V9 = 'dealer_controller_settings_v9';
 
 const isLikelyTouchDevice = (): boolean => {
   if (typeof window === 'undefined') return false;
@@ -73,18 +74,18 @@ const defaultSettings: ControllerSettings = {
   textureFiltering: 2,
   materialEnhancements: true,
   materialQuality: 'low',
-  bloomIntensity: 0.2,
-  gtaoEnabled: true,
+  bloomIntensity: 0.0,
+  gtaoEnabled: false,
   gtaoQuality: 'low',
-  ssrEnabled: true,
+  ssrEnabled: false,
   ssrQuality: 'low',
-  volumetricSmokeEnabled: true,
+  volumetricSmokeEnabled: false,
   volumetricSmokeQuality: 'low',
-  gpuComputePhysics: true,
+  gpuComputePhysics: false,
   computePhysicsQuality: 'low',
-  motionBlurEnabled: true,
+  motionBlurEnabled: false,
   motionBlurQuality: 'low',
-  motionBlurIntensity: 0.3,
+  motionBlurIntensity: 0.0,
   bloodEffectsEnabled: true,
   particleQuality: 'low',
   brightness: 1.0,
@@ -92,7 +93,7 @@ const defaultSettings: ControllerSettings = {
   rumbleIntensity: 1.0,
   polygonCount: 'low',
   webGpuUpscalingPreset: 'balanced',
-  webGpuSharpening: 0.6,
+  webGpuSharpening: 0.65,
   showKeyboardHud: true,
 };
 
@@ -101,25 +102,27 @@ let lastTouchTimestamp = 0;
 
 const listeners = new Set<(s: ControllerSettings) => void>();
 
-// Initialization to load saved settings
+// Initialization to load saved settings (with smooth v9 -> v10 migration for Low preset optimization)
 (() => {
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved) {
-      const parsed = JSON.parse(saved);
+    const savedV10 = localStorage.getItem(STORAGE_KEY);
+    const savedRaw = savedV10 || localStorage.getItem(LEGACY_STORAGE_KEY_V9);
+    if (savedRaw) {
+      const parsed = JSON.parse(savedRaw);
+      const isLegacyV9 = !savedV10;
       delete parsed.aiProvider;
       delete parsed.aiApiKey;
       delete parsed.aiCustomModel;
-      // Sanitize legacy "off" or "none" values to baseline "low" or "fxaa"
+      // Sanitize legacy "off" or "none" values cleanly
       if (parsed.antiAliasing === 'none') parsed.antiAliasing = 'fxaa';
       if (parsed.reflectionQuality === 'off') parsed.reflectionQuality = 'low';
       if (parsed.particleQuality === 'off') parsed.particleQuality = 'low';
-      if (parsed.gtaoQuality === 'off') parsed.gtaoQuality = 'low';
-      if (parsed.ssrQuality === 'off') parsed.ssrQuality = 'low';
+      if (parsed.gtaoQuality === 'off') { parsed.gtaoQuality = 'low'; parsed.gtaoEnabled = false; }
+      if (parsed.ssrQuality === 'off') { parsed.ssrQuality = 'low'; parsed.ssrEnabled = false; }
       if (parsed.materialQuality === 'off') parsed.materialQuality = 'low';
-      if (parsed.volumetricSmokeQuality === 'off') parsed.volumetricSmokeQuality = 'low';
-      if (parsed.computePhysicsQuality === 'off') parsed.computePhysicsQuality = 'low';
-      if (parsed.motionBlurQuality === 'off') parsed.motionBlurQuality = 'low';
+      if (parsed.volumetricSmokeQuality === 'off') { parsed.volumetricSmokeQuality = 'low'; parsed.volumetricSmokeEnabled = false; }
+      if (parsed.computePhysicsQuality === 'off') { parsed.computePhysicsQuality = 'low'; parsed.gpuComputePhysics = false; }
+      if (parsed.motionBlurQuality === 'off') { parsed.motionBlurQuality = 'low'; parsed.motionBlurEnabled = false; }
       if (parsed.webGpuUpscalingPreset === 'off') parsed.webGpuUpscalingPreset = 'balanced';
       if (!['kbm', 'gamepad', 'touch'].includes(parsed.inputType)) {
         parsed.inputType = defaultSettings.inputType;
@@ -131,7 +134,23 @@ const listeners = new Set<(s: ControllerSettings) => void>();
       delete parsed.useWebGPU;
       delete parsed.webglForcedByUser;
 
+      // Upgrade legacy v9 'Low' users onto the faster, lighter Low preset automatically
+      if (isLegacyV9 && parsed.graphicsPreset === 'Low') {
+        parsed.bloomIntensity = 0.0;
+        parsed.gtaoEnabled = false;
+        parsed.ssrEnabled = false;
+        parsed.volumetricSmokeEnabled = false;
+        parsed.gpuComputePhysics = false;
+        parsed.motionBlurEnabled = false;
+        parsed.motionBlurIntensity = 0.0;
+        parsed.webGpuUpscalingPreset = 'balanced';
+        parsed.webGpuSharpening = 0.65;
+      }
+
       currentSettings = { ...defaultSettings, ...parsed };
+      if (isLegacyV9) {
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(currentSettings)); } catch {}
+      }
       listeners.forEach(l => l(currentSettings));
     }
   } catch (e) {

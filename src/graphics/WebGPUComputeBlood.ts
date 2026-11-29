@@ -1,65 +1,63 @@
 import * as THREE from 'three';
-import { 
-  StorageInstancedBufferAttribute, 
-  InstancedMesh, 
-  MeshStandardNodeMaterial, 
-  SphereGeometry,
-  Vector3
+import {
+  StorageInstancedBufferAttribute,
+  InstancedMesh,
+  MeshStandardNodeMaterial,
 } from 'three/webgpu';
-import { 
-  Fn, 
-  uniform, 
-  instanceIndex, 
-  storage, 
-  float, 
-  vec3, 
-  vec4, 
-  color, 
-  mix, 
-  sin, 
-  cos, 
-  clamp, 
-  If, 
-  min, 
+import {
+  Fn,
+  uniform,
+  instanceIndex,
+  storage,
+  bufferAttribute,
+  instancedDynamicBufferAttribute,
+  float,
+  vec3,
+  color,
+  mix,
+  clamp,
+  If,
   max,
-  sub,
-  add,
-  mul,
-  div,
   length,
   abs,
   select,
-  positionLocal
+  positionLocal,
 } from 'three/tsl';
 
 export class WebGPUComputeBloodSystem {
   public mesh: InstancedMesh | null = null;
   public computeNode: any = null;
   public maxParticles: number = 8192;
-  
-  private posAttribute: StorageInstancedBufferAttribute | null = null;
-  private velAttribute: StorageInstancedBufferAttribute | null = null;
-  private lifeAttribute: StorageInstancedBufferAttribute | null = null; // x = life, y = maxLife, z = size, w = hasLanded (0 or 1)
-  
+
+  private isWebGLMode: boolean = false;
+  private posAttribute: StorageInstancedBufferAttribute | THREE.InstancedBufferAttribute | null = null;
+  private velAttribute: StorageInstancedBufferAttribute | THREE.InstancedBufferAttribute | null = null;
+  private lifeAttribute: StorageInstancedBufferAttribute | THREE.InstancedBufferAttribute | null = null; // x = life, y = maxLife, z = size, w = hasLanded (0 or 1)
+
   private uDeltaTime = uniform(0.016);
   private uGravity = uniform(9.8);
   private uTableHeight = uniform(0.553);
   private uFloorHeight = uniform(-0.89);
-  private uSpawnIndex = uniform(0);
-  private uSpawnCount = uniform(0);
-  private uSpawnOrigin = uniform(vec3(0, 0, 0));
-  private uSpawnVel = uniform(vec3(0, 0, 0));
-  private uSpawnSpread = uniform(0.5);
-  private uSpawnSpeed = uniform(2.0);
   private uTime = uniform(0);
 
   private currentHead: number = 0;
   private isInitialized: boolean = false;
   private qualityScale: number = 1.0;
+  private enabled: boolean = true;
+  private activeRemainingSec: number = 0;
 
-  constructor(scene: THREE.Scene, maxParticles: number = 8192) {
+  constructor(scene: THREE.Scene, maxParticles: number = 8192, isWebGLMode: boolean = false) {
     this.maxParticles = maxParticles;
+    this.isWebGLMode = isWebGLMode;
     this.init(scene);
+  }
+
+  public setEnabled(enabled: boolean) {
+    this.enabled = enabled;
+    if (!enabled) {
+      this.activeRemainingSec = 0;
+      if (this.mesh) this.mesh.visible = false;
+    }
   }
 
   public setQuality(quality: 'low' | 'medium' | 'high' | 'ultra') {
@@ -75,10 +73,21 @@ export class WebGPUComputeBloodSystem {
     try {
       const count = this.maxParticles;
 
-      // Create storage buffers for positions, velocities, and life metadata
-      this.posAttribute = new StorageInstancedBufferAttribute(count, 3);
-      this.velAttribute = new StorageInstancedBufferAttribute(count, 3);
-      this.lifeAttribute = new StorageInstancedBufferAttribute(count, 4);
+      if (this.isWebGLMode) {
+        const posAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 3), 3);
+        posAttr.setUsage(THREE.DynamicDrawUsage);
+        const velAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 3), 3);
+        velAttr.setUsage(THREE.DynamicDrawUsage);
+        const lifeAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
+        lifeAttr.setUsage(THREE.DynamicDrawUsage);
+        this.posAttribute = posAttr;
+        this.velAttribute = velAttr;
+        this.lifeAttribute = lifeAttr;
+      } else {
+        this.posAttribute = new StorageInstancedBufferAttribute(count, 3);
+        this.velAttribute = new StorageInstancedBufferAttribute(count, 3);
+        this.lifeAttribute = new StorageInstancedBufferAttribute(count, 4);
+      }
 
       // Initialize all blood particles off-screen / inactive
       const posArray = this.posAttribute.array as Float32Array;
@@ -100,80 +109,86 @@ export class WebGPUComputeBloodSystem {
         lifeArray[i * 4 + 3] = 0; // has landed
       }
 
-      // Storage nodes for TSL compute shader
-      const posStorage = storage(this.posAttribute, 'vec3', count);
-      const velStorage = storage(this.velAttribute, 'vec3', count);
-      const lifeStorage = storage(this.lifeAttribute, 'vec4', count);
+      let instancePos: any;
+      let instanceVel: any;
+      let instanceLife: any;
 
-      // WebGPU Compute Shader for Blood Physics
-      this.computeNode = Fn(() => {
-        const idx = instanceIndex;
-        const p = posStorage.element(idx);
-        const v = velStorage.element(idx);
-        const l = lifeStorage.element(idx);
+      if (this.isWebGLMode) {
+        instancePos = instancedDynamicBufferAttribute(this.posAttribute as THREE.InstancedBufferAttribute, 'vec3');
+        instanceVel = instancedDynamicBufferAttribute(this.velAttribute as THREE.InstancedBufferAttribute, 'vec3');
+        instanceLife = instancedDynamicBufferAttribute(this.lifeAttribute as THREE.InstancedBufferAttribute, 'vec4');
+      } else {
+        // Storage nodes for WebGPU TSL compute shader
+        const posStorage = storage(this.posAttribute as StorageInstancedBufferAttribute, 'vec3', count);
+        const velStorage = storage(this.velAttribute as StorageInstancedBufferAttribute, 'vec3', count);
+        const lifeStorage = storage(this.lifeAttribute as StorageInstancedBufferAttribute, 'vec4', count);
 
-        const currentLife = l.x;
-        const maxLife = l.y;
-        const hasLanded = l.w;
+        // WebGPU Compute Shader for Blood Physics
+        this.computeNode = Fn(() => {
+          const idx = instanceIndex;
+          const p = posStorage.element(idx);
+          const v = velStorage.element(idx);
+          const l = lifeStorage.element(idx);
 
-        // If particle is active (currentLife < maxLife)
-        If(currentLife.lessThan(maxLife), () => {
-          // Increment life
-          l.x.addAssign(this.uDeltaTime);
+          const currentLife = l.x;
+          const maxLife = l.y;
+          const hasLanded = l.w;
 
-          // If not landed on the surface yet, simulate ballistics
-          If(hasLanded.equal(0.0), () => {
-            // Apply gravity and viscous air drag
-            v.y.subAssign(this.uGravity.mul(this.uDeltaTime));
-            v.mulAssign(float(0.985)); // air drag
+          // If particle is active (currentLife < maxLife)
+          If(currentLife.lessThan(maxLife), () => {
+            l.x.addAssign(this.uDeltaTime);
 
-            // Position update
-            p.addAssign(v.mul(this.uDeltaTime));
+            // If not landed on the surface yet, simulate ballistics
+            If(hasLanded.equal(0.0), () => {
+              v.y.subAssign(this.uGravity.mul(this.uDeltaTime));
+              v.mulAssign(float(0.985)); // air drag
+              p.addAssign(v.mul(this.uDeltaTime));
 
-            // Check table footprint bounds: X [-3.22, 3.22], Z [-2.78, 1.58]
-            const inTableX = abs(p.x).lessThanEqual(3.22);
-            const inTableZ = p.z.greaterThanEqual(-2.78).and(p.z.lessThanEqual(1.58));
-            const onTableFootprint = inTableX.and(inTableZ);
+              // Check table footprint bounds: X [-3.22, 3.22], Z [-2.78, 1.58]
+              const inTableX = abs(p.x).lessThanEqual(3.22);
+              const inTableZ = p.z.greaterThanEqual(-2.78).and(p.z.lessThanEqual(1.58));
+              const onTableFootprint = inTableX.and(inTableZ);
 
-            // Collision against steel table top plane (spill past edges drops to floor)
-            If(onTableFootprint.and(p.y.lessThanEqual(this.uTableHeight)).and(p.y.greaterThanEqual(0.38)), () => {
-              p.y.assign(this.uTableHeight.add(0.002));
-              v.assign(vec3(0.0, 0.0, 0.0));
-              l.w.assign(1.0); // landed
-              l.z.mulAssign(2.35);
-            });
+              // Collision against steel table top plane (spill past edges drops to floor)
+              If(onTableFootprint.and(p.y.lessThanEqual(this.uTableHeight)).and(p.y.greaterThanEqual(0.38)), () => {
+                p.y.assign(this.uTableHeight.add(0.002));
+                v.assign(vec3(0.0, 0.0, 0.0));
+                l.w.assign(1.0); // landed
+                l.z.mulAssign(2.35);
+              });
 
-            // Collision against concrete floor
-            If(p.y.lessThanEqual(this.uFloorHeight), () => {
-              p.y.assign(this.uFloorHeight.add(0.002));
-              v.assign(vec3(0.0, 0.0, 0.0));
-              l.w.assign(1.0);
-              l.z.mulAssign(2.6);
-            });
-          }).Else(() => {
-            // Subtle early puddle creep / viscous spreading during first 1.5s
-            If(currentLife.lessThan(1.5), () => {
-              l.z.addAssign(float(0.006).mul(this.uDeltaTime));
+              // Collision against concrete floor
+              If(p.y.lessThanEqual(this.uFloorHeight), () => {
+                p.y.assign(this.uFloorHeight.add(0.002));
+                v.assign(vec3(0.0, 0.0, 0.0));
+                l.w.assign(1.0);
+                l.z.mulAssign(2.6);
+              });
+            }).Else(() => {
+              // Subtle early puddle creep / viscous spreading during first 1.5s
+              If(currentLife.lessThan(1.5), () => {
+                l.z.addAssign(float(0.006).mul(this.uDeltaTime));
+              });
             });
           });
-        });
-      })().compute(count);
+        })().compute(count);
+
+        instancePos = bufferAttribute(this.posAttribute, 'vec3');
+        instanceVel = bufferAttribute(this.velAttribute, 'vec3');
+        instanceLife = bufferAttribute(this.lifeAttribute, 'vec4');
+      }
 
       // Instanced Mesh Geometry: Crisp faceted low-poly droplet & clot chunk
       const geom = new THREE.OctahedronGeometry(0.013, 0);
-      
-      // Node Material with custom TSL vertex & fragment shading
+
+      // Node Material with identical TSL vertex & fragment shading on both WebGPU and WebGL 2.0
       const mat = new MeshStandardNodeMaterial();
       mat.flatShading = true;
       mat.roughness = 0.06; // Wet glossy specular for highlights
       mat.metalness = 0.14;
       mat.roughnessNode = float(0.06);
       mat.metalnessNode = float(0.14);
-      
-      // Position node driven by WebGPU compute storage buffer
-      const instancePos = posStorage.element(instanceIndex);
-      const instanceVel = velStorage.element(instanceIndex);
-      const instanceLife = lifeStorage.element(instanceIndex);
+
       const isLanded = instanceLife.w;
       const curLife = instanceLife.x;
       const mLife = instanceLife.y;
@@ -190,7 +205,7 @@ export class WebGPUComputeBloodSystem {
       const finalScale = select(isActive, activeScale, vec3(0.0, 0.0, 0.0));
 
       mat.positionNode = positionLocal.mul(finalScale).add(instancePos);
-      
+
       // Visceral deep venous/arterial red color with oxidized dark scab darkening as it ages
       const freshBloodColor = color(0x4f0202);
       const coagulatedBloodColor = color(0x160001);
@@ -200,13 +215,14 @@ export class WebGPUComputeBloodSystem {
       this.mesh = new InstancedMesh(geom, mat, count);
       this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       this.mesh.frustumCulled = false;
-      this.mesh.castShadow = true;
+      this.mesh.castShadow = false;
       this.mesh.receiveShadow = true;
+      this.mesh.visible = false;
 
       scene.add(this.mesh);
       this.isInitialized = true;
     } catch (e) {
-      console.warn('WebGPU Compute Blood initialization fallback:', e);
+      console.warn('Blood Physics System initialization fallback:', e);
     }
   }
 
@@ -218,7 +234,7 @@ export class WebGPUComputeBloodSystem {
     spread: number = 0.6,
     lifespan: number = 18.0
   ) {
-    if (!this.posAttribute || !this.velAttribute || !this.lifeAttribute) return;
+    if (!this.enabled || !this.posAttribute || !this.velAttribute || !this.lifeAttribute) return;
 
     const posArray = this.posAttribute.array as Float32Array;
     const velArray = this.velAttribute.array as Float32Array;
@@ -254,14 +270,97 @@ export class WebGPUComputeBloodSystem {
     this.posAttribute.needsUpdate = true;
     this.velAttribute.needsUpdate = true;
     this.lifeAttribute.needsUpdate = true;
+    this.activeRemainingSec = Math.max(this.activeRemainingSec, lifespan + 5.5);
+    if (this.mesh) this.mesh.visible = true;
+  }
+
+  private stepWebGLPhysics(dt: number) {
+    if (!this.posAttribute || !this.velAttribute || !this.lifeAttribute) return;
+    const pos = this.posAttribute.array as Float32Array;
+    const vel = this.velAttribute.array as Float32Array;
+    const life = this.lifeAttribute.array as Float32Array;
+    const count = this.maxParticles;
+    const gravDt = 9.8 * dt;
+    const tableH = 0.553;
+    const floorH = -0.89;
+    let anyActive = false;
+
+    for (let i = 0; i < count; i++) {
+      const lIdx = i * 4;
+      const curLife = life[lIdx];
+      const maxLife = life[lIdx + 1];
+      if (curLife >= maxLife) continue;
+
+      anyActive = true;
+      life[lIdx] = curLife + dt;
+
+      if (life[lIdx + 3] === 0) {
+        const pIdx = i * 3;
+        let vx = vel[pIdx] * 0.985;
+        let vy = (vel[pIdx + 1] - gravDt) * 0.985;
+        let vz = vel[pIdx + 2] * 0.985;
+
+        let px = pos[pIdx] + vx * dt;
+        let py = pos[pIdx + 1] + vy * dt;
+        let pz = pos[pIdx + 2] + vz * dt;
+
+        // Collision against steel table top footprint: X [-3.22, 3.22], Z [-2.78, 1.58]
+        if (Math.abs(px) <= 3.22 && pz >= -2.78 && pz <= 1.58 && py <= tableH && py >= 0.38) {
+          py = tableH + 0.002;
+          vx = 0;
+          vy = 0;
+          vz = 0;
+          life[lIdx + 3] = 1.0;
+          life[lIdx + 2] *= 2.35;
+        } else if (py <= floorH) {
+          py = floorH + 0.002;
+          vx = 0;
+          vy = 0;
+          vz = 0;
+          life[lIdx + 3] = 1.0;
+          life[lIdx + 2] *= 2.6;
+        }
+
+        pos[pIdx] = px;
+        pos[pIdx + 1] = py;
+        pos[pIdx + 2] = pz;
+        vel[pIdx] = vx;
+        vel[pIdx + 1] = vy;
+        vel[pIdx + 2] = vz;
+      } else if (curLife < 1.5) {
+        // Subtle early puddle creep / viscous spreading during first 1.5s
+        life[lIdx + 2] += 0.006 * dt;
+      }
+    }
+
+    if (anyActive) {
+      this.posAttribute.needsUpdate = true;
+      this.velAttribute.needsUpdate = true;
+      this.lifeAttribute.needsUpdate = true;
+    } else {
+      this.activeRemainingSec = 0;
+      if (this.mesh) this.mesh.visible = false;
+    }
   }
 
   public update(renderer: any, delta: number, elapsedTime: number) {
-    if (!this.isInitialized || !this.computeNode || !renderer) return;
+    if (!this.isInitialized || !renderer) return;
+    if (!this.enabled || this.activeRemainingSec <= 0) {
+      if (this.mesh && this.mesh.visible) this.mesh.visible = false;
+      return;
+    }
 
-    this.uDeltaTime.value = Math.min(delta, 0.05);
+    const dt = Math.min(delta, 0.05);
+    this.activeRemainingSec = Math.max(0, this.activeRemainingSec - dt);
+    this.uDeltaTime.value = dt;
     this.uTime.value = elapsedTime;
 
+    if (this.isWebGLMode) {
+      this.stepWebGLPhysics(dt);
+      return;
+    }
+
+    if (!this.computeNode) return;
     try {
       if (typeof renderer.compute === 'function') {
         renderer.compute(this.computeNode);
@@ -272,13 +371,14 @@ export class WebGPUComputeBloodSystem {
   }
 
   public async precompile(renderer: any): Promise<void> {
-    if (!this.isInitialized || !this.computeNode || !renderer) return;
+    if (!this.isInitialized || this.isWebGLMode || !this.computeNode || !renderer) return;
     this.uDeltaTime.value = 0.0;
     this.uTime.value = 0.0;
-    if (typeof renderer.computeAsync === 'function') {
-      await renderer.computeAsync(this.computeNode);
-    } else if (typeof renderer.compute === 'function') {
+    if (typeof renderer.compute === 'function') {
       renderer.compute(this.computeNode);
+    }
+    if (this.mesh && this.activeRemainingSec <= 0) {
+      this.mesh.visible = false;
     }
   }
 
@@ -293,12 +393,19 @@ export class WebGPUComputeBloodSystem {
     this.posAttribute.needsUpdate = true;
     this.lifeAttribute.needsUpdate = true;
     this.currentHead = 0;
+    this.activeRemainingSec = 0;
+    if (this.mesh) this.mesh.visible = false;
   }
 
   public dispose(scene: THREE.Scene) {
     if (this.mesh) {
       scene.remove(this.mesh);
       if (this.mesh.geometry) this.mesh.geometry.dispose();
+      if (Array.isArray(this.mesh.material)) {
+        this.mesh.material.forEach((m) => m.dispose());
+      } else if (this.mesh.material) {
+        this.mesh.material.dispose();
+      }
       this.mesh = null;
     }
   }

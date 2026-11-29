@@ -6,13 +6,16 @@ export type GameBranch = 'CLASSIC' | 'REVAMPED';
 
 export type GameState =
   | 'MENU'
+  | 'EXPLORING'
   | 'LOADING'
   | 'PLAYER_TURN'
   | 'DEALER_TURN'
   | 'SHOOTING'
   | 'ITEM_USE'
   | 'ROUND_OVER'
-  | 'GAME_OVER';
+  | 'ESCAPING'
+  | 'GAME_OVER'
+  | 'VICTORY';
 
 export type ItemType = 'MIRROR' | 'PLIERS' | 'WHISKEY' | 'TOURNIQUET' | 'PENTAGRAM' | 'CIGARETTE' | 'SCALPEL' | 'DEFIBRILLATOR' | 'SYRINGE' | 'RAZORBLADE' | 'MEDKIT';
 

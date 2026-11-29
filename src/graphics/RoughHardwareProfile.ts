@@ -17,6 +17,7 @@ export interface RoughHardwareProfile {
   maxStorageBufferMB?: number;
   maxTextureSize?: number;
   viewportMegaPixels: number;
+  hasWebGL2: boolean;
   signalsSummary: string;
 }
 
@@ -96,11 +97,16 @@ export async function estimateRoughHardwareProfile(adapter?: any): Promise<Rough
 
   // 2. Ultra-light coarse hint probe via disposable WebGL context (immediately released)
   let glRendererHint = '';
+  let hasWebGL2 = false;
   if (typeof document !== 'undefined') {
     try {
       const probeCanvas = document.createElement('canvas');
-      const gl = (probeCanvas.getContext('webgl2') ||
-        probeCanvas.getContext('webgl')) as WebGLRenderingContext | null;
+      probeCanvas.width = 2;
+      probeCanvas.height = 2;
+      const gl2 = probeCanvas.getContext('webgl2', { failIfMajorPerformanceCaveat: false }) as WebGL2RenderingContext | null;
+      hasWebGL2 = Boolean(gl2);
+      const gl = (gl2 ||
+        probeCanvas.getContext('webgl', { failIfMajorPerformanceCaveat: false })) as WebGLRenderingContext | null;
       if (gl) {
         if (!maxTextureSize) {
           maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
@@ -173,6 +179,7 @@ export async function estimateRoughHardwareProfile(adapter?: any): Promise<Rough
     maxStorageBufferMB,
     maxTextureSize,
     viewportMegaPixels,
+    hasWebGL2,
     signalsSummary: `${cores} threads${deviceMemoryGB ? ` · ~${deviceMemoryGB}GB RAM` : ''}${maxStorageBufferMB ? ` · ${maxStorageBufferMB}MB SSBO` : ''}`,
   };
 }
@@ -186,49 +193,49 @@ export function computeWatchdogTargets(
   settings: ControllerSettings
 ): WatchdogBaselineTargets {
   let healthyTargetFps = 50;
-  let drasticMinFps = 16;
-  let severeFrameMs = 82;
-  let relativeCollapseRatio = 0.36;
-  let gpuQueueHangMs = 2000;
-  let sustainedWindowMs = 2300;
-  let maxRenderCpuMs = 85;
+  let drasticMinFps = 10;
+  let severeFrameMs = 115;
+  let relativeCollapseRatio = 0.28;
+  let gpuQueueHangMs = 4500;
+  let sustainedWindowMs = 3200;
+  let maxRenderCpuMs = 130;
 
   switch (profile.tier) {
     case 'high_throughput':
       healthyTargetFps = 58;
-      drasticMinFps = 20;
-      severeFrameMs = 66;
-      relativeCollapseRatio = 0.38;
-      gpuQueueHangMs = 1700;
-      sustainedWindowMs = 2100;
-      maxRenderCpuMs = 70;
+      drasticMinFps = 12;
+      severeFrameMs = 95;
+      relativeCollapseRatio = 0.28;
+      gpuQueueHangMs = 4000;
+      sustainedWindowMs = 3000;
+      maxRenderCpuMs = 110;
       break;
     case 'standard_desktop':
       healthyTargetFps = 48;
-      drasticMinFps = 16;
-      severeFrameMs = 82;
-      relativeCollapseRatio = 0.36;
-      gpuQueueHangMs = 2000;
-      sustainedWindowMs = 2300;
-      maxRenderCpuMs = 85;
+      drasticMinFps = 10;
+      severeFrameMs = 115;
+      relativeCollapseRatio = 0.28;
+      gpuQueueHangMs = 4500;
+      sustainedWindowMs = 3200;
+      maxRenderCpuMs = 130;
       break;
     case 'constrained_integrated':
       healthyTargetFps = 30;
-      drasticMinFps = 10;
-      severeFrameMs = 115;
-      relativeCollapseRatio = 0.34;
-      gpuQueueHangMs = 2500;
-      sustainedWindowMs = 2600;
-      maxRenderCpuMs = 105;
+      drasticMinFps = 7;
+      severeFrameMs = 160;
+      relativeCollapseRatio = 0.25;
+      gpuQueueHangMs = 5500;
+      sustainedWindowMs = 3600;
+      maxRenderCpuMs = 160;
       break;
     case 'software_emulated':
       healthyTargetFps = 18;
-      drasticMinFps = 8;
-      severeFrameMs = 135;
-      relativeCollapseRatio = 0.35;
-      gpuQueueHangMs = 2800;
-      sustainedWindowMs = 2400;
-      maxRenderCpuMs = 120;
+      drasticMinFps = 5;
+      severeFrameMs = 210;
+      relativeCollapseRatio = 0.25;
+      gpuQueueHangMs = 6500;
+      sustainedWindowMs = 3600;
+      maxRenderCpuMs = 190;
       break;
   }
 

@@ -82,8 +82,8 @@ export class WebGPUWatchdog {
 
     this.isTabHidden = typeof document !== 'undefined' ? document.hidden : false;
     this.wasHiddenRecently = false;
-    // Initial 3.0s grace period right after startup shader compilation
-    this.graceUntilMs = performance.now() + 3000;
+    // Initial 6.0s grace period right after startup shader compilation
+    this.graceUntilMs = performance.now() + 6000;
 
     if (typeof document !== 'undefined') {
       this.lastVisibilityHandler = () => {
@@ -230,8 +230,13 @@ export class WebGPUWatchdog {
       return;
     }
 
-    // Ignore FPS collapse checks during startup / settings grace windows
+    // Ignore FPS collapse / queue checks during startup / settings grace windows
     if (nowMs < this.graceUntilMs) {
+      return;
+    }
+
+    // Do not trigger performance-based WebGL fallback if WebGL 2.0 is unavailable on this browser
+    if (!this.profile.hasWebGL2) {
       return;
     }
 
@@ -375,13 +380,13 @@ export class WebGPUWatchdog {
           const drainMs = performance.now() - this.gpuProbeStartMs;
           this.gpuProbePending = false;
 
-          if (drainMs > 550 && !this.isTabHidden) {
+          if (drainMs > 1200 && !this.isTabHidden) {
             this.slowQueueStreak++;
-            if (this.slowQueueStreak >= 3) {
+            if (this.slowQueueStreak >= 4) {
               this.fireFallback({
                 reason: `WebGPU command queue severely backed up (${Math.round(drainMs)}ms GPU latency)`,
                 category: 'queue_hang',
-                details: 'Three consecutive GPU queue probes exceeded 550ms execution latency.',
+                details: 'Four consecutive GPU queue probes exceeded 1200ms execution latency.',
                 hardwareTier: this.profile?.label || 'Unknown',
               });
             }

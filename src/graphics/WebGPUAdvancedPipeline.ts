@@ -14,7 +14,7 @@ import {
   float,
   int,
   mix,
-  uv,
+  screenUV,
   length,
   smoothstep,
   convertToTexture,
@@ -46,10 +46,12 @@ export class WebGPUAdvancedPipeline {
 
   private isConfigured: boolean = false;
   private currentKey: string = '';
+  private mrtActive: boolean = false;
   private motionBlurScale: number = 0.5;
   private baseAberration: number = 0.0;
   private currentVelX: number = 0;
   private currentVelY: number = 0;
+  private disposableNodes: any[] = [];
 
   constructor(private renderer: any, private scene: THREE.Scene, private camera: THREE.Camera) {
     this.initPipeline();
@@ -61,27 +63,43 @@ export class WebGPUAdvancedPipeline {
     try {
       this.renderPipeline = new RenderPipeline(this.renderer);
       this.scenePass = pass(this.scene, this.camera);
-
-      const isWebGL = this.renderer.backend?.isWebGLBackend === true;
-      if (!isWebGL) {
-        // Configure MRT for output, normals, metalness, and roughness (WebGPU backend only)
-        try {
-          this.scenePass.setMRT(
-            mrt({
-              output: output,
-              normal: normalView,
-              metalness: metalness,
-              roughness: roughness,
-            })
-          );
-        } catch (mrtErr) {
-          console.warn('MRT configuration skipped for WebGL fallback:', mrtErr);
-        }
-      }
-
+      this.mrtActive = false;
       this.isConfigured = true;
     } catch (e) {
-      console.warn('WebGPU Advanced Pipeline init fallback:', e);
+      console.warn('Advanced Pipeline init fallback:', e);
+    }
+  }
+
+  private disposeGraphNodes() {
+    for (let i = 0; i < this.disposableNodes.length; i++) {
+      const node = this.disposableNodes[i];
+      if (node && typeof node.dispose === 'function') {
+        try {
+          node.dispose();
+        } catch (e) {}
+      }
+    }
+    this.disposableNodes.length = 0;
+  }
+
+  private trackDisposable(node: any) {
+    if (node && typeof node.dispose === 'function') {
+      this.disposableNodes.push(node);
+    }
+    return node;
+  }
+
+  private supportsFloatMRT(isWebGL: boolean): boolean {
+    if (!isWebGL) return true;
+    try {
+      const gl = this.renderer?.backend?.gl;
+      if (!gl) return true;
+      return !!(
+        gl.getExtension('EXT_color_buffer_float') ||
+        gl.getExtension('EXT_color_buffer_half_float')
+      );
+    } catch {
+      return true;
     }
   }
 
@@ -89,15 +107,18 @@ export class WebGPUAdvancedPipeline {
     if (!this.renderPipeline || !this.scenePass) return;
 
     const isWebGL = this.renderer?.backend?.isWebGLBackend === true;
+    const canUseFloatMRT = this.supportsFloatMRT(isWebGL);
     const gtaoQ = settings.gtaoQuality || 'low';
     const ssrQ = settings.ssrQuality || 'low';
     const mbQ = settings.motionBlurQuality || 'low';
     const aaMode = settings.antiAliasing || 'fxaa';
     const postProfile = settings.postProcessing || 'low';
 
-    const gtaoOn = !isWebGL && settings.gtaoEnabled !== false;
-    const ssrOn = !isWebGL && settings.ssrEnabled !== false;
-    const mbOn = settings.motionBlurEnabled !== false;
+    // Both WebGPU (WGSL) and WebGL 2.0 (GLSL 3.00 ES) run the full TSL GTAO + SSR MRT pipeline
+    const gtaoOn = canUseFloatMRT && settings.gtaoEnabled !== false;
+    const ssrOn = canUseFloatMRT && settings.ssrEnabled !== false;
+    const needsMrt = gtaoOn || ssrOn;
+    const mbOn = settings.motionBlurEnabled !== false && (settings.motionBlurIntensity ?? 0.35) > 0.01;
     const upscaling = settings.webGpuUpscalingPreset || 'balanced';
     const sharpeningVal = settings.webGpuSharpening !== undefined ? settings.webGpuSharpening : 0.6;
     const contrastAdaptiveSharpness = Math.max(0.0, (1.0 - sharpeningVal) * 1.8);
@@ -109,17 +130,50 @@ export class WebGPUAdvancedPipeline {
     this.motionBlurScale = mbOn ? mbIntensity * mbQualityMult : 0;
     this.baseAberration = postProfile === 'cinematic' ? 0.14 : postProfile === 'high' ? 0.04 : 0.0;
     this.uAberrationStrength.value = this.baseAberration;
-    this.uVignetteStrength.value = postProfile === 'cinematic' ? 0.38 : postProfile === 'high' ? 0.22 : 0.0;
+    this.uVignetteStrength.value = postProfile === 'cinematic' ? 0.38 : postProfile === 'high' ? 0.22 : 0.16;
 
-    // Calibrate tone-mapping exposure cleanly per post-processing profile
+    // Calibrate tone-mapping exposure evenly across post-processing profiles so higher tiers stay grounded
     if (this.renderer) {
       this.renderer.toneMappingExposure =
-        postProfile === 'cinematic' ? 1.08 : postProfile === 'high' ? 1.04 : 1.0;
+        postProfile === 'cinematic' ? 0.96 : postProfile === 'high' ? 0.98 : 1.02;
     }
 
-    const graphKey = `${isWebGL ? 'webgl' : 'webgpu'}_${postProfile}_${aaMode}_${gtaoQ}_${ssrQ}_${mbQ}_${bloomVal.toFixed(2)}_${upscaling}_${sharpeningVal.toFixed(2)}_${scale}`;
+    const graphKey = `${isWebGL ? 'webgl' : 'webgpu'}_${postProfile}_${aaMode}_${gtaoOn ? gtaoQ : 'off'}_${ssrOn ? ssrQ : 'off'}_${mbOn ? mbQ : 'off'}_${bloomVal.toFixed(2)}_${upscaling}_${sharpeningVal.toFixed(2)}_${scale}`;
     if (graphKey === this.currentKey) return;
     this.currentKey = graphKey;
+
+    // Release previous intermediate post-processing passes & render targets before rebuilding
+    this.disposeGraphNodes();
+
+    // Recreate PassNode cleanly whenever MRT attachment count changes so FBO attachments never mismatch
+    if (needsMrt !== this.mrtActive) {
+      try {
+        if (this.scenePass && typeof this.scenePass.dispose === 'function') {
+          this.scenePass.dispose();
+        }
+        this.scenePass = pass(this.scene, this.camera);
+        if (needsMrt) {
+          // Pack metalness (.r) and roughness (.g) into a single RGBA16F attachment (3 MRT targets total)
+          this.scenePass.setMRT(
+            mrt({
+              output: output,
+              normal: normalView,
+              metalrough: vec4(metalness, roughness, float(0.0), float(1.0)),
+            })
+          );
+        }
+        this.mrtActive = needsMrt;
+      } catch (mrtErr) {
+        console.warn('MRT configuration update fallback:', mrtErr);
+        this.mrtActive = false;
+        try {
+          if (this.scenePass && typeof this.scenePass.dispose === 'function') {
+            this.scenePass.dispose();
+          }
+          this.scenePass = pass(this.scene, this.camera);
+        } catch (e) {}
+      }
+    }
 
     // Adjust motion blur samples based on quality
     const mbSamplesMap: Record<string, number> = { low: 4, medium: 6, high: 8, ultra: 12 };
@@ -133,19 +187,18 @@ export class WebGPUAdvancedPipeline {
 
       let currentNode: any;
 
-      if (!isWebGL) {
+      if (this.mrtActive) {
         const colorTex = this.scenePass.getTextureNode('output');
         const normalTex = this.scenePass.getTextureNode('normal');
         const depthTex = this.scenePass.getTextureNode('depth');
-        const metalTex = this.scenePass.getTextureNode('metalness');
-        const roughTex = this.scenePass.getTextureNode('roughness');
+        const metalRoughTex = this.scenePass.getTextureNode('metalrough');
 
         currentNode = colorTex;
 
         // 1. Ground Truth Ambient Occlusion (GTAO) — applied before specular SSR so contact shadows look natural
         if (gtaoOn) {
           try {
-            const aoPass = ao(depthTex, normalTex, this.camera);
+            const aoPass = this.trackDisposable(ao(depthTex, normalTex, this.camera));
             if (aoPass.samples && aoPass.samples.value !== undefined) {
               aoPass.samples.value = gtaoQ === 'low' ? 6 : gtaoQ === 'medium' ? 10 : gtaoQ === 'high' ? 14 : 16;
             }
@@ -167,7 +220,9 @@ export class WebGPUAdvancedPipeline {
         // 2. Screen Space Reflections (SSR) — real-time reflections on gunmetal, wet blood puddles, and glass
         if (ssrOn) {
           try {
-            const ssrPass = ssr(colorTex, depthTex, normalTex, metalTex, roughTex, this.camera);
+            const ssrPass = this.trackDisposable(
+              ssr(colorTex, depthTex, normalTex, metalRoughTex.r, metalRoughTex.g, this.camera)
+            );
 
             if (ssrPass.maxDistance && ssrPass.maxDistance.value !== undefined) {
               ssrPass.maxDistance.value = ssrQ === 'low' ? 3.2 : ssrQ === 'medium' ? 5.5 : ssrQ === 'high' ? 8.5 : 12.0;
@@ -182,39 +237,42 @@ export class WebGPUAdvancedPipeline {
               ssrPass.blurQuality.value = ssrQ === 'low' ? 1 : ssrQ === 'medium' ? 2 : ssrQ === 'high' ? 2 : 3;
             }
             if (ssrPass.opacity && ssrPass.opacity.value !== undefined) {
-              ssrPass.opacity.value = ssrQ === 'low' ? 0.55 : ssrQ === 'medium' ? 0.72 : ssrQ === 'high' ? 0.88 : 1.0;
+              ssrPass.opacity.value = ssrQ === 'low' ? 0.20 : ssrQ === 'medium' ? 0.26 : ssrQ === 'high' ? 0.32 : 0.38;
             }
             if (ssrPass.resolutionScale !== undefined) {
               ssrPass.resolutionScale = ssrQ === 'low' ? 0.5 : ssrQ === 'medium' ? 0.75 : 1.0;
             }
 
-            const ssrColor = vec3(ssrPass.rgb);
+            const ssrGain = ssrQ === 'low' ? 0.45 : ssrQ === 'medium' ? 0.55 : ssrQ === 'high' ? 0.65 : 0.72;
+            const ssrColor = vec3(ssrPass.rgb).mul(float(ssrGain));
             currentNode = vec4(currentNode.rgb.add(ssrColor), currentNode.a);
           } catch (e) {
             console.warn('SSR pass setup fallback:', e);
           }
         }
       } else {
-        // Standard WebGL Beauty pass output node
+        // Fast single-target Beauty pass (used when both GTAO & SSR are disabled)
         currentNode = typeof this.scenePass.getTextureNode === 'function'
           ? this.scenePass.getTextureNode()
           : this.scenePass;
       }
 
-      // 3. Calibrated HDR Bloom (glowing filaments, embers, TV CRT tubes, eyes, muzzle flash)
-      if (bloomVal > 0) {
+      // 3. Calibrated HDR Bloom (confined to hot filaments, embers, TV CRT tubes, eyes, muzzle flash)
+      if (bloomVal > 0.01) {
         try {
           const bloomStrengthMult =
-            postProfile === 'cinematic' ? 0.82 : postProfile === 'high' ? 0.65 : 0.42;
+            postProfile === 'cinematic' ? 0.38 : postProfile === 'high' ? 0.32 : 0.26;
           const bloomRadius =
-            postProfile === 'cinematic' ? 0.82 : postProfile === 'high' ? 0.68 : 0.52;
+            postProfile === 'cinematic' ? 0.56 : postProfile === 'high' ? 0.48 : 0.38;
           const bloomThreshold =
-            postProfile === 'cinematic' ? 0.56 : postProfile === 'high' ? 0.64 : 0.76;
-          const bloomNode = bloom(
-            currentNode,
-            bloomVal * bloomStrengthMult,
-            bloomRadius,
-            bloomThreshold
+            postProfile === 'cinematic' ? 0.84 : postProfile === 'high' ? 0.88 : 0.92;
+          const bloomNode = this.trackDisposable(
+            bloom(
+              currentNode,
+              bloomVal * bloomStrengthMult,
+              bloomRadius,
+              bloomThreshold
+            )
           );
           currentNode = currentNode.add(bloomNode);
         } catch (e) {
@@ -222,34 +280,49 @@ export class WebGPUAdvancedPipeline {
         }
       }
 
-      // 4. Optical Lens Calibration (Vignette, Chromatic Dispersion, Subtle Film Grain)
+      // 4. Gritty Optical Lens Calibration
       if (postProfile === 'high' || postProfile === 'cinematic') {
         try {
-          const caNode = chromaticAberration(currentNode, this.uAberrationStrength, vec2(0.5, 0.5), float(1.06));
+          const caNode = this.trackDisposable(
+            chromaticAberration(currentNode, this.uAberrationStrength, vec2(0.5, 0.5), float(1.06))
+          );
           currentNode = caNode;
         } catch (e) {
           console.warn('Chromatic aberration pass setup fallback:', e);
         }
 
-        // Subtle atmospheric optical vignette framing the interrogation table
-        const screenDist = length(uv().sub(vec2(0.5, 0.5)));
-        const vignetteMask = float(1.0).sub(smoothstep(float(0.32), float(0.86), screenDist).mul(this.uVignetteStrength));
+        // Subtle gritty bleach-bypass style desaturation & shadow depth without washing out highlights
+        const luma = currentNode.r.mul(0.299).add(currentNode.g.mul(0.587)).add(currentNode.b.mul(0.114));
+        const gritSat = postProfile === 'cinematic' ? float(0.88) : float(0.93);
+        const gradedRgb = mix(vec3(luma), currentNode.rgb, gritSat);
+        currentNode = vec4(gradedRgb, currentNode.a);
+
+        // Atmospheric optical vignette framing the gritty scene
+        const screenDist = length(screenUV.sub(vec2(0.5, 0.5)));
+        const vignetteMask = float(1.0).sub(smoothstep(float(0.30), float(0.85), screenDist).mul(this.uVignetteStrength));
         currentNode = vec4(currentNode.rgb.mul(vignetteMask), currentNode.a);
 
-        if (postProfile === 'cinematic') {
-          try {
-            currentNode = film(currentNode, float(0.028));
-          } catch (e) {
-            console.warn('Film grain pass setup fallback:', e);
-          }
+        try {
+          const grainStrength = postProfile === 'cinematic' ? float(0.036) : float(0.018);
+          currentNode = this.trackDisposable(film(currentNode, grainStrength));
+        } catch (e) {
+          console.warn('Film grain pass setup fallback:', e);
         }
+      } else {
+        // Zero-extra-pass inline noir mood on Low preset (fused ALU vignette + slight gritty contrast)
+        const screenDist = length(screenUV.sub(vec2(0.5, 0.5)));
+        const vignetteMask = float(1.0).sub(smoothstep(float(0.36), float(0.88), screenDist).mul(this.uVignetteStrength));
+        currentNode = vec4(currentNode.rgb.mul(vignetteMask), currentNode.a);
       }
 
-      // 5. Object & Recoil Velocity Motion Blur
+      // 5. Object & Recoil Velocity Motion Blur (completely bypassed when disabled)
       if (mbOn) {
         try {
-          const mbInput = typeof currentNode.sample === 'function' ? currentNode : convertToTexture(currentNode);
-          const mbNode = motionBlur(mbInput, this.uVelocity, int(mbSamples));
+          const mbInput =
+            typeof currentNode.sample === 'function'
+              ? currentNode
+              : this.trackDisposable(convertToTexture(currentNode));
+          const mbNode = this.trackDisposable(motionBlur(mbInput, this.uVelocity, int(mbSamples)));
           currentNode = mbNode;
         } catch (e) {
           console.warn('Motion Blur pass setup fallback:', e);
@@ -259,9 +332,9 @@ export class WebGPUAdvancedPipeline {
       // 6. Anti-Aliasing (SMAA / FXAA) — runs before Spatial Upscaling for crisp edge reconstruction
       try {
         if (aaMode === 'smaa') {
-          currentNode = smaa(currentNode);
+          currentNode = this.trackDisposable(smaa(currentNode));
         } else {
-          currentNode = fxaa(currentNode);
+          currentNode = this.trackDisposable(fxaa(currentNode));
         }
       } catch (e) {
         console.warn('Anti-aliasing pass setup fallback:', e);
@@ -270,7 +343,7 @@ export class WebGPUAdvancedPipeline {
       // 7. Spatial Upscaling & Robust Contrast-Adaptive Sharpening (active when not Native 100%)
       if (upscaling !== 'native') {
         try {
-          currentNode = fsr1(currentNode, contrastAdaptiveSharpness);
+          currentNode = this.trackDisposable(fsr1(currentNode, contrastAdaptiveSharpness));
         } catch (e) {
           console.warn('Spatial Upscaling / Contrast-Adaptive Sharpening pass fallback:', e);
         }
@@ -279,7 +352,7 @@ export class WebGPUAdvancedPipeline {
       this.renderPipeline.outputNode = currentNode;
       this.renderPipeline.needsUpdate = true;
     } catch (err) {
-      console.warn('WebGPU Advanced Pipeline rebuild error, falling back to scenePass:', err);
+      console.warn('Advanced Pipeline rebuild error, falling back to scenePass:', err);
       this.renderPipeline.outputNode = this.scenePass;
     }
   }
@@ -317,10 +390,18 @@ export class WebGPUAdvancedPipeline {
   }
 
   public dispose() {
+    this.disposeGraphNodes();
+    if (this.scenePass && typeof this.scenePass.dispose === 'function') {
+      try {
+        this.scenePass.dispose();
+      } catch (e) {}
+    }
+    this.scenePass = null;
     if (this.renderPipeline && typeof this.renderPipeline.dispose === 'function') {
       try {
         this.renderPipeline.dispose();
       } catch (e) {}
     }
+    this.renderPipeline = null;
   }
 }
