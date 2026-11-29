@@ -39,8 +39,26 @@ interface CachedGraph {
   mbSamples: number;
 }
 
-/** Max graphs kept alive (live graph + the four preset variants). Each owns its own render targets (GTAO/SSR/bloom/scene), so keep this small. */
+/** Hard cap on graphs kept alive (live graph + the four preset variants). Each owns its own render targets (GTAO/SSR/bloom/scene). */
 const MAX_CACHED_GRAPHS = 5;
+
+/**
+ * Approximate render-target bytes one graph holds per internal-resolution pixel. Measured on WebGPU via
+ * renderer.info.memory.texturesSize: Ultra (native) ~117 B/px, High/Cinematic (upscaled) ~210-225 B/px
+ * (GTAO/SSR/bloom/MRT scene targets). 160 is a middle estimate.
+ */
+const GRAPH_BYTES_PER_PIXEL = 160;
+
+/** Render-target memory budget (MB) for all cached graphs, by rough hardware tier. Undefined tier uses the standard budget. */
+export const graphCacheBudgetMB = (tier?: string): number => {
+  switch (tier) {
+    case 'high_throughput': return 1024;
+    case 'constrained_integrated': return 384;
+    case 'software_emulated': return 0; // live graph only
+    case 'standard_desktop':
+    default: return 768;
+  }
+};
 
 /**
  * Post-processing-relevant fields of the four graphics presets (mirrors SettingsPanel.applyGraphicsPreset).
@@ -132,8 +150,27 @@ export class WebGPUAdvancedPipeline {
     this.disposableNodes.length = 0;
   }
 
+  private cacheBudgetMB = graphCacheBudgetMB();
+
+  public setCacheBudgetMB(mb: number) {
+    this.cacheBudgetMB = mb;
+  }
+
+  /** How many graphs fit the memory budget at the current drawing-buffer size (always at least the live one). */
+  public get graphCacheLimit(): number {
+    try {
+      const size = this.renderer?.getDrawingBufferSize?.(new THREE.Vector2());
+      if (!size || !size.x || !size.y) return MAX_CACHED_GRAPHS;
+      const graphMB = (size.x * size.y * this.lastScale * this.lastScale * GRAPH_BYTES_PER_PIXEL) / 1048576;
+      return Math.max(1, Math.min(MAX_CACHED_GRAPHS, Math.floor(this.cacheBudgetMB / Math.max(1, graphMB))));
+    } catch {
+      return MAX_CACHED_GRAPHS;
+    }
+  }
+
   private evictOldest() {
-    while (this.graphCache.size > MAX_CACHED_GRAPHS) {
+    const limit = this.graphCacheLimit;
+    while (this.graphCache.size > limit) {
       const oldestKey = this.graphCache.keys().next().value as string;
       const entry = this.graphCache.get(oldestKey)!;
       if (entry === this.activeGraph) {
@@ -143,6 +180,19 @@ export class WebGPUAdvancedPipeline {
         continue;
       }
       this.graphCache.delete(oldestKey);
+      this.disposeEntry(entry);
+    }
+  }
+
+  /**
+   * Drops every cached graph except the live one. Call when a shadow map is disposed/recreated: dormant graphs
+   * keep render objects bound to the old (destroyed) shadow texture, and only the live graph's bindings refresh,
+   * so switching back to a dormant graph would submit a destroyed texture (WebGPU validation error).
+   */
+  public invalidateDormantGraphs() {
+    for (const [key, entry] of this.graphCache) {
+      if (entry === this.activeGraph) continue;
+      this.graphCache.delete(key);
       this.disposeEntry(entry);
     }
   }
@@ -439,7 +489,7 @@ export class WebGPUAdvancedPipeline {
       this.graphCache.set(graphKey, entry);
       this.activeGraph = entry;
       this.evictOldest();
-      perfLog(`graph miss ${graphKey}: ${endBuildSpan({ cached: this.graphCache.size }).toFixed(2)}ms (cache ${this.graphCache.size}/${MAX_CACHED_GRAPHS})`);
+      perfLog(`graph miss ${graphKey}: ${endBuildSpan({ cached: this.graphCache.size }).toFixed(2)}ms (cache ${this.graphCache.size}/${this.graphCacheLimit})`);
       this.beginFirstFrameSpan('miss', graphKey);
     } catch (err) {
       endBuildSpan({ failed: true });
@@ -450,7 +500,17 @@ export class WebGPUAdvancedPipeline {
     }
   }
 
+  private hasRendered = false;
+
+  /** renderer.info.memory snapshot (public three API): unique programs, render targets and texture bytes. */
+  private memorySnapshot() {
+    const m = this.renderer?.info?.memory;
+    return { programs: m?.programs ?? 0, renderTargets: m?.renderTargets ?? 0, texturesMB: +((m?.texturesSize ?? 0) / 1048576).toFixed(1) };
+  }
+
   private beginFirstFrameSpan(outcome: 'hit' | 'miss', graphKey: string) {
+    // The very first render is the warm-up render, not a switch; only measure switches after that.
+    if (!this.hasRendered) return;
     this.endFirstFrameSpan = perfSpan('graph:first-frame', { outcome, graphKey });
   }
 
@@ -469,15 +529,19 @@ export class WebGPUAdvancedPipeline {
     const base = this.lastSettings;
     const baseScale = this.lastScale;
     if (!base || !this.renderPipeline) return;
-    const endPrewarm = perfSpan('prewarm', { variants: variants.length });
-    for (const variant of variants) {
+    // The live graph takes one slot; building more variants than the budget keeps would just evict them again.
+    const slots = Math.max(0, this.graphCacheLimit - 1);
+    const endPrewarm = perfSpan('prewarm', { variants: Math.min(variants.length, slots), limit: this.graphCacheLimit, before: this.memorySnapshot() });
+    for (const variant of variants.slice(0, slots)) {
       if (!shouldContinue()) break;
       try {
         const merged = { ...base, ...variant } as ControllerSettings;
         this.rebuildGraph(merged, upscalingPresetScale(merged.webGpuUpscalingPreset || 'quality'));
         const endRender = perfSpan('prewarm:render', { graphKey: this.currentKey });
         this.renderPipeline.render();
-        endRender();
+        const after = this.memorySnapshot();
+        const ms = endRender(after);
+        perfLog(`prewarm render ${this.currentKey}: ${ms.toFixed(0)}ms`, after);
         this.endFirstFrameSpan = null; // prewarm renders are measured above
       } catch (e) {
         console.warn('Post-processing prewarm variant skipped:', e);
@@ -486,7 +550,7 @@ export class WebGPUAdvancedPipeline {
     // Restore the live settings (cache hit if it was among the variants, otherwise a rebuild).
     this.rebuildGraph(base, baseScale);
     this.endFirstFrameSpan = null;
-    perfLog(`prewarm total: ${endPrewarm({ cached: this.graphCache.size }).toFixed(1)}ms, ${this.graphCache.size} graphs cached`);
+    perfLog(`prewarm total: ${endPrewarm({ cached: this.graphCache.size, after: this.memorySnapshot() }).toFixed(1)}ms, ${this.graphCache.size} graphs cached`, this.memorySnapshot());
   }
 
   public updateFrame(
@@ -518,6 +582,7 @@ export class WebGPUAdvancedPipeline {
   public render() {
     if (this.renderPipeline) {
       this.renderPipeline.render();
+      this.hasRendered = true;
       if (this.endFirstFrameSpan) {
         const ms = this.endFirstFrameSpan();
         this.endFirstFrameSpan = null;

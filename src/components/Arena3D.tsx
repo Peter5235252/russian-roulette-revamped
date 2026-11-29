@@ -10,7 +10,7 @@ import { createClubEnvironment, ClubNpcRecord, DroppedRevolverRecord } from '../
 import { WebGPUComputeBloodSystem } from '../graphics/WebGPUComputeBlood';
 import { WebGPUComputeSparksSystem } from '../graphics/WebGPUComputeSparks';
 import { WebGPUVolumetricSmokeSystem } from '../graphics/WebGPUVolumetricSmoke';
-import { WebGPUAdvancedPipeline, POST_PROCESSING_PRESET_VARIANTS, upscalingPresetScale } from '../graphics/WebGPUAdvancedPipeline';
+import { WebGPUAdvancedPipeline, POST_PROCESSING_PRESET_VARIANTS, graphCacheBudgetMB, upscalingPresetScale } from '../graphics/WebGPUAdvancedPipeline';
 import { PERF_LOG, createPhaseTracker, perfLog, perfSpan } from '../graphics/perfMarks';
 import { createDetailedRevolverModel, createDetailedSeveredBarrelPiece, RevolverRig } from '../graphics/RevolverModel';
 import { createGoreGeometries, createDealerWoundsSystem, createWristSlashWoundGroup, createMedkitForearmSystem } from '../graphics/LowPolyGore';
@@ -4174,6 +4174,8 @@ export function Arena3D({
                   try { child.shadow.map.dispose(); } catch (e) {}
                   child.shadow.map = null;
                 }
+                // Cached post-processing graphs other than the live one still reference the disposed shadow map.
+                advancedPipeline?.invalidateDormantGraphs();
               }
             }
           }
@@ -12412,6 +12414,7 @@ export function Arena3D({
 
       try {
         advancedPipeline = new WebGPUAdvancedPipeline(r, scene, camera);
+        advancedPipeline.setCacheBudgetMB(graphCacheBudgetMB(roughHardwareProfile?.tier));
         if (!advancedPipeline.renderPipeline) {
           scenePass = pass(scene, camera);
           renderPipeline = new RenderPipeline(r);
@@ -12715,7 +12718,11 @@ export function Arena3D({
         // Pre-build and pre-compile the preset post-processing graphs so switching presets or toggling
         // GTAO/SSR/bloom/motion blur later is a cache hit instead of a mid-game rebuild + shader compile.
         try {
-          advancedPipeline.prewarm(POST_PROCESSING_PRESET_VARIANTS, () => !isCancelled);
+          // Prewarm costs seconds of load time and render-target memory per graph, so skip it on weak hardware.
+          const hwTier = roughHardwareProfile?.tier;
+          if (hwTier === 'standard_desktop' || hwTier === 'high_throughput') {
+            advancedPipeline.prewarm(POST_PROCESSING_PRESET_VARIANTS, () => !isCancelled);
+          }
         } catch (e) {
           console.warn('Post-processing prewarm skipped:', e);
         }
@@ -12985,6 +12992,7 @@ export function Arena3D({
           const mem = (r as any).info?.memory;
           console.groupCollapsed(`[perf] warm-up ${totalMs.toFixed(0)}ms (${backendLabel})`);
           console.table(warmupPhases.finish().map((p) => ({ phase: p.phase, ms: Math.round(p.ms) })));
+          console.info('hardware tier / graph cache limit', roughHardwareProfile?.tier, advancedPipeline?.graphCacheLimit);
           console.info('renderer.info.memory', {
             programs: mem?.programs,
             renderTargets: mem?.renderTargets,
