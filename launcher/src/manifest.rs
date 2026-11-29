@@ -70,6 +70,12 @@ pub struct ArtifactFile {
     pub path: String,
     pub sha256: String,
     pub size: u64,
+    /// Whether the extracted file must carry the executable bit (Unix only).
+    #[serde(default)]
+    pub executable: bool,
+    /// When set, the entry is a symlink (macOS framework alias) pointing here.
+    #[serde(default)]
+    pub link_target: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -296,6 +302,8 @@ mod tests {
                 path: "game/russian-roulette".into(),
                 sha256: "b".repeat(64),
                 size: 1,
+                executable: false,
+                link_target: None,
             }],
         }
     }

@@ -1,7 +1,8 @@
-import { Difficulty, ItemType, PlayerState } from '../types';
+import { Difficulty, GameBranch, ItemType, PlayerState } from '../types';
 
 export interface TacticalInput {
   difficulty: Difficulty;
+  branch?: GameBranch;
   dealer: PlayerState;
   player: PlayerState;
   liveCount: number;

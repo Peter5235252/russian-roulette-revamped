@@ -10,7 +10,7 @@ import { createClubEnvironment, ClubNpcRecord, DroppedRevolverRecord } from '../
 import { WebGPUComputeBloodSystem } from '../graphics/WebGPUComputeBlood';
 import { WebGPUComputeSparksSystem } from '../graphics/WebGPUComputeSparks';
 import { WebGPUVolumetricSmokeSystem } from '../graphics/WebGPUVolumetricSmoke';
-import { WebGPUAdvancedPipeline } from '../graphics/WebGPUAdvancedPipeline';
+import { WebGPUAdvancedPipeline, POST_PROCESSING_PRESET_VARIANTS, upscalingPresetScale } from '../graphics/WebGPUAdvancedPipeline';
 import { createDetailedRevolverModel, createDetailedSeveredBarrelPiece, RevolverRig } from '../graphics/RevolverModel';
 import { createGoreGeometries, createDealerWoundsSystem, createWristSlashWoundGroup, createMedkitForearmSystem } from '../graphics/LowPolyGore';
 import { motion } from 'motion/react';
@@ -4053,14 +4053,7 @@ export function Arena3D({
       const sharpening = graphics.webGpuSharpening !== undefined ? graphics.webGpuSharpening : 0.6;
 
       // Determine internal render scale from spatial upscaling preset
-      let scale = 0.77;
-      switch (upscalingPreset) {
-        case 'native': scale = 1.0; break;
-        case 'ultra_quality': scale = 0.88; break;
-        case 'quality': scale = 0.77; break;
-        case 'balanced': scale = 0.67; break;
-        case 'performance': scale = 0.50; break;
-      }
+      const scale = upscalingPresetScale(upscalingPreset);
 
       if (scenePass && typeof scenePass.setResolutionScale === 'function') {
         scenePass.setResolutionScale(scale);
@@ -12714,6 +12707,13 @@ export function Arena3D({
           advancedPipeline.render();
         } catch (e) {
           try { r.render(scene, camera); } catch (e2) {}
+        }
+        // Pre-build and pre-compile the preset post-processing graphs so switching presets or toggling
+        // GTAO/SSR/bloom/motion blur later is a cache hit instead of a mid-game rebuild + shader compile.
+        try {
+          advancedPipeline.prewarm(POST_PROCESSING_PRESET_VARIANTS, () => !isCancelled);
+        } catch (e) {
+          console.warn('Post-processing prewarm skipped:', e);
         }
       } else if (renderPipeline) {
         try {
