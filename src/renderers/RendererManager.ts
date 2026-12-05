@@ -1,52 +1,36 @@
 import { WebGPURenderer } from 'three/webgpu';
+import { reportRenderer } from '../desktop';
+import { isWebGPUSupported } from './webgpuSupport';
+import {
+  RENDERER_NOTICE_EVENT,
+  isSessionWebGLFallback,
+  clearSessionWebGLFallback,
+  notifyRendererNotice,
+  fallbackToWebGLForSession,
+  registerDeviceLoss,
+  type RendererLossInfo,
+} from './sessionFallback';
 
-let cachedWebGpuSupport: Promise<{ supported: boolean; reason?: string }> | null = null;
+export { isWebGPUSupported };
 
-export const isWebGPUSupported = async (forceRecheck: boolean = false): Promise<{ supported: boolean; reason?: string }> => {
-  if (!forceRecheck && cachedWebGpuSupport) {
-    return cachedWebGpuSupport;
-  }
-
-  const checkPromise = (async (): Promise<{ supported: boolean; reason?: string }> => {
-    const gpu = typeof navigator !== 'undefined' ? (navigator as any).gpu : undefined;
-    if (!gpu) {
-      return {
-        supported: false,
-        reason: 'WebGPU API (navigator.gpu) is not supported or disabled in your browser.',
-      };
-    }
-    try {
-      let adapter = null;
-      try {
-        adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
-      } catch {
-        // ignore and try default requestAdapter below
-      }
-      if (!adapter) {
-        try {
-          adapter = await gpu.requestAdapter();
-        } catch {
-          // ignore
-        }
-      }
-      if (!adapter) {
-        return {
-          supported: false,
-          reason: 'No compatible WebGPU adapter found on system.',
-        };
-      }
-      return { supported: true };
-    } catch (err: any) {
-      return {
-        supported: false,
-        reason: err?.message || 'Failed to request WebGPU adapter.',
-      };
-    }
-  })();
-
-  cachedWebGpuSupport = checkPromise;
-  return checkPromise;
+export {
+  RENDERER_NOTICE_EVENT,
+  isSessionWebGLFallback,
+  clearSessionWebGLFallback,
+  notifyRendererNotice,
+  fallbackToWebGLForSession,
+  registerDeviceLoss,
 };
+export type { RendererLossInfo };
+
+const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
 
 const acquireWebGL2Context = (canvas: HTMLCanvasElement): WebGL2RenderingContext | null => {
   const attempts: Array<WebGLContextAttributes | undefined> = [
@@ -104,10 +88,16 @@ const acquireWebGL2ContextWithRetry = async (
 
 export const createWebGPURenderer = async (
   canvas: HTMLCanvasElement,
-  options?: { forceWebGL?: boolean }
+  options?: {
+    forceWebGL?: boolean;
+    /** Re-probe the WebGPU adapter instead of trusting the cached answer (used when rebuilding after a loss). */
+    recheck?: boolean;
+    /** Called once when the GPU device / GL context behind this renderer is lost (not on intentional dispose). */
+    onLost?: (info: RendererLossInfo, renderer: any) => void;
+  }
 ) => {
-  const check = await isWebGPUSupported();
-  const shouldUseWebGL = !check.supported || options?.forceWebGL === true;
+  const check = await isWebGPUSupported(options?.recheck === true);
+  const shouldUseWebGL = !check.supported || options?.forceWebGL === true || isSessionWebGLFallback();
 
   if (shouldUseWebGL && !check.supported) {
     console.info(`WebGPU is unsupported (${check.reason || 'no compatible adapter'}). Initializing WebGL 2.0 backend.`);
@@ -189,7 +179,63 @@ export const createWebGPURenderer = async (
     } catch (e) {}
   };
 
-  await (renderer as any).init();
+  try {
+    await withTimeout((renderer as any).init(), 20000, 'Renderer init');
+  } catch (err) {
+    isDisposed = true;
+    try { originalDispose(); } catch {}
+    throw err;
+  }
+
+  // Device loss / context loss / validation errors: report once, never for intentional teardown.
+  let lossReported = false;
+  const reportLoss = (info: RendererLossInfo) => {
+    if (isDisposed || lossReported) return;
+    lossReported = true;
+    console.warn(`[renderer] ${info.api} lost (${info.reason}): ${info.message}`);
+    try { options?.onLost?.(info, renderer); } catch (e) { console.warn('[renderer] onLost handler failed', e); }
+  };
+  const e2eRecent: string[] = ((window as any).__rrGpuErrors ??= []);
+  try {
+    const dev = (renderer as any)?.backend?.device;
+    if (dev && dev.lost && typeof dev.lost.then === 'function') {
+      dev.lost.then((lost: any) => reportLoss({ api: 'WebGPU', reason: String(lost?.reason ?? 'unknown'), message: String(lost?.message ?? '') }));
+      dev.addEventListener?.('uncapturederror', (event: any) => {
+        const msg = String(event?.error?.message ?? event?.error ?? 'unknown GPU error');
+        if (e2eRecent.length < 20) e2eRecent.push(msg);
+        console.warn('[renderer] uncaptured WebGPU error:', msg);
+      });
+      (renderer as any).__rrLoseDevice = () => { try { dev.destroy(); } catch {} };
+    }
+  } catch {}
+  try {
+    if ((renderer as any)?.backend?.isWebGLBackend === true) {
+      canvas.addEventListener('webglcontextlost', (event) => {
+        // preventDefault keeps a restore possible and stops the browser treating the canvas as dead.
+        event.preventDefault();
+        reportLoss({ api: 'WebGL', reason: 'contextlost', message: 'WebGL context lost' });
+      });
+      (renderer as any).__rrLoseDevice = () => {
+        try {
+          const gl = (renderer as any).backend?.gl ?? canvas.getContext('webgl2');
+          gl?.getExtension('WEBGL_lose_context')?.loseContext();
+        } catch {}
+      };
+    }
+  } catch {}
+
+  // Tell the desktop launcher (if any) which renderer the game really got.
+  try {
+    const backend = (renderer as any).backend;
+    const isWebGL = backend?.isWebGLBackend === true;
+    const info = backend?.adapter?.info;
+    reportRenderer({
+      backend: isWebGL ? 'webgl2' : 'webgpu',
+      fallback: isWebGL && !check.supported ? true : undefined,
+      reason: isWebGL ? (check.supported ? (options?.forceWebGL ? 'WebGL 2 selected in settings' : undefined) : check.reason) : undefined,
+      adapter: info ? [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ') : undefined,
+    });
+  } catch {}
 
   // Guard Three.js internal device.popErrorScope() calls against OperationError rejections on device teardown/loss
   try {

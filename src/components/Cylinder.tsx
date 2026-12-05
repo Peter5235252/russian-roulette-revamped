@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Chamber } from '../types';
 import { playBulletLoad } from '../audio';
+import { useLiveBlankPalette, LIVE_GLYPH, BLANK_GLYPH } from '../settings/accessibility';
 
 interface CylinderProps {
   chambers: Chamber[];
@@ -9,6 +10,7 @@ interface CylinderProps {
 }
 
 export function Cylinder({ chambers, currentIndex, spinning }: CylinderProps) {
+  const palette = useLiveBlankPalette();
   const [revealedCount, setRevealedCount] = useState(chambers?.length || 0);
 
   useEffect(() => {
@@ -58,7 +60,17 @@ export function Cylinder({ chambers, currentIndex, spinning }: CylinderProps) {
               style={{ left: `${x}%`, top: `${y}%` }}
             >
               {!chamber.isSpent && isVisible && (
-                  <div className="absolute inset-2 rounded-full bg-gradient-to-br from-yellow-700/20 to-yellow-900/40 border border-yellow-800/30"></div>
+                  <div
+                    className="absolute inset-1 rounded-full border flex items-center justify-center text-sm font-bold leading-none"
+                    style={{
+                      borderColor: chamber.isLive ? palette.live : palette.blank,
+                      backgroundColor: chamber.isLive ? palette.liveBg : palette.blankBg,
+                      color: chamber.isLive ? palette.live : palette.blank,
+                    }}
+                    aria-label={chamber.isLive ? 'live round' : 'blank round'}
+                  >
+                    {chamber.isLive ? LIVE_GLYPH : BLANK_GLYPH}
+                  </div>
               )}
             </div>
           );

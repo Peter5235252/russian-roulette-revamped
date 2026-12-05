@@ -33,6 +33,10 @@ pub enum ManifestError {
     UnsafeFilePath(String),
     #[error("no artifact supports {0}")]
     UnsupportedTarget(Target),
+    #[error("this release has no Chromium runtime for {0}")]
+    MissingRuntime(Target),
+    #[error("runtime {0} has invalid metadata")]
+    InvalidRuntime(String),
     #[error("unsupported operating system or architecture: {0}")]
     UnsupportedHost(&'static str),
 }
@@ -48,6 +52,26 @@ pub struct ReleaseManifest {
     #[serde(default)]
     pub minimum_launcher_version: Option<String>,
     pub artifacts: Vec<Artifact>,
+    /// Pinned Chromium runtimes (one per target) the launcher downloads as a separate component.
+    #[serde(default)]
+    pub runtimes: Vec<RuntimeArtifact>,
+}
+
+/// The bundled Chromium (Chrome for Testing) that hosts the game window. It is a separate download so
+/// the launcher binary and the game package stay small and Chromium can be updated on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeArtifact {
+    pub target: Target,
+    pub version: String,
+    pub url: String,
+    pub format: ArtifactFormat,
+    pub size: u64,
+    pub sha256: String,
+    /// Leading directory inside the archive that is removed on extraction (for example `chrome-linux64/`).
+    pub strip_prefix: String,
+    /// Browser executable relative to the extracted runtime directory. It is never passed through a shell.
+    pub entrypoint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,7 +183,22 @@ impl ReleaseManifest {
                 return Err(ManifestError::InvalidMetadata);
             }
         }
+        let mut runtime_targets = HashSet::new();
+        for runtime in &self.runtimes {
+            validate_runtime(runtime)?;
+            if !runtime_targets.insert(&runtime.target) {
+                return Err(ManifestError::InvalidMetadata);
+            }
+        }
         Ok(())
+    }
+
+    pub fn runtime_for(&self, target: &Target) -> Result<&RuntimeArtifact, ManifestError> {
+        self.validate()?;
+        self.runtimes
+            .iter()
+            .find(|runtime| runtime.target == *target)
+            .ok_or_else(|| ManifestError::MissingRuntime(target.clone()))
     }
 
     pub fn artifact_for(&self, target: &Target) -> Result<&Artifact, ManifestError> {
@@ -235,6 +274,49 @@ pub fn validate_artifact(artifact: &Artifact) -> Result<(), ManifestError> {
         return Err(ManifestError::InvalidMetadata);
     }
     Ok(())
+}
+
+pub fn validate_runtime(runtime: &RuntimeArtifact) -> Result<(), ManifestError> {
+    https_url(&runtime.url)?;
+    let bad = || ManifestError::InvalidRuntime(runtime.version.clone());
+    if runtime.version.is_empty()
+        || runtime.version.len() > 32
+        || !runtime.version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return Err(bad());
+    }
+    if runtime.size == 0 || runtime.size > 1_500_000_000 {
+        return Err(ManifestError::InvalidSize(runtime.url.clone()));
+    }
+    if !valid_sha256(&runtime.sha256) {
+        return Err(ManifestError::InvalidChecksum(runtime.url.clone()));
+    }
+    let prefix_ok = runtime.strip_prefix.is_empty()
+        || runtime
+            .strip_prefix
+            .strip_suffix('/')
+            .is_some_and(is_safe_runtime_path);
+    if !prefix_ok || !is_safe_runtime_path(&runtime.entrypoint) {
+        return Err(ManifestError::UnsafeEntrypoint(runtime.url.clone()));
+    }
+    Ok(())
+}
+
+/// Path check for files inside the Chromium runtime. Unlike game files these may contain spaces
+/// (`Google Chrome for Testing.app`) but are still relative, normalized and free of Windows-hostile characters.
+pub fn is_safe_runtime_path(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 512
+        && value.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.starts_with(' ')
+                && !part.ends_with([' ', '.'])
+                && !part
+                    .chars()
+                    .any(|c| c.is_control() || "\\:*?\"<>|".contains(c))
+        })
 }
 
 pub fn is_safe_relative(path: &Path) -> bool {
@@ -316,6 +398,7 @@ mod tests {
             published_at: "2026-01-01".into(),
             release_notes_url: None,
             minimum_launcher_version: None,
+            runtimes: vec![],
             artifacts: vec![artifact("http://example.test/game.tar.gz")],
         };
         assert!(matches!(
@@ -331,11 +414,71 @@ mod tests {
             published_at: "2026-01-01".into(),
             release_notes_url: None,
             minimum_launcher_version: None,
+            runtimes: vec![],
             artifacts: vec![unsafe_path],
         };
         assert!(matches!(
             manifest.validate(),
             Err(ManifestError::UnsafeEntrypoint(_))
         ));
+    }
+
+    fn runtime() -> RuntimeArtifact {
+        RuntimeArtifact {
+            target: Target {
+                os: OperatingSystem::Macos,
+                arch: Architecture::Aarch64,
+            },
+            version: "158.0.8127.107".into(),
+            url: "https://example.test/chrome.zip".into(),
+            format: ArtifactFormat::Zip,
+            size: 42,
+            sha256: "a".repeat(64),
+            strip_prefix: "chrome-mac-arm64/".into(),
+            entrypoint: "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing".into(),
+        }
+    }
+
+    #[test]
+    fn validates_runtime_pins() {
+        validate_runtime(&runtime()).unwrap();
+        for mutate in [
+            (|r: &mut RuntimeArtifact| r.url = "http://example.test/c.zip".into()) as fn(&mut RuntimeArtifact),
+            |r| r.sha256 = "xyz".into(),
+            |r| r.entrypoint = "../chrome".into(),
+            |r| r.entrypoint = "/usr/bin/chrome".into(),
+            |r| r.entrypoint = "a\\b".into(),
+            |r| r.strip_prefix = "chrome".into(),
+            |r| r.version = "1.0; rm".into(),
+            |r| r.size = 0,
+        ] {
+            let mut bad = runtime();
+            mutate(&mut bad);
+            assert!(validate_runtime(&bad).is_err());
+        }
+        assert!(is_safe_runtime_path("Google Chrome for Testing.app/Contents/Info.plist"));
+        assert!(!is_safe_runtime_path("a//b"));
+        assert!(!is_safe_runtime_path("a/../b"));
+    }
+
+    #[test]
+    fn the_checked_in_runtime_pins_cover_every_target() {
+        let pins: serde_json::Value = serde_json::from_str(include_str!("../runtime.json")).unwrap();
+        let version = pins["version"].as_str().unwrap();
+        for target in ["linux-x86_64", "windows-x86_64", "macos-aarch64", "macos-x86_64"] {
+            let pin = &pins["targets"][target];
+            let (os, arch) = target.split_once('-').unwrap();
+            let runtime = RuntimeArtifact {
+                target: serde_json::from_value(serde_json::json!({"os": os, "arch": arch})).unwrap(),
+                version: version.into(),
+                url: pin["url"].as_str().unwrap().into(),
+                format: ArtifactFormat::Zip,
+                size: pin["size"].as_u64().unwrap(),
+                sha256: pin["sha256"].as_str().unwrap().into(),
+                strip_prefix: pin["stripPrefix"].as_str().unwrap().into(),
+                entrypoint: pin["entrypoint"].as_str().unwrap().into(),
+            };
+            validate_runtime(&runtime).unwrap();
+        }
     }
 }

@@ -76,9 +76,34 @@ pub fn download(
     artifact: &Artifact,
     directory: &std::path::Path,
     cancelled: &AtomicBool,
-    mut progress: impl FnMut(Progress),
+    progress: impl FnMut(Progress),
 ) -> Result<NamedTempFile> {
     crate::manifest::validate_artifact(artifact)?;
+    download_resource(
+        &Resource {
+            url: &artifact.url,
+            size: artifact.size,
+            sha256: &artifact.sha256,
+        },
+        directory,
+        cancelled,
+        progress,
+    )
+}
+
+/// A remote file identified by its pinned size and SHA-256.
+pub struct Resource<'a> {
+    pub url: &'a str,
+    pub size: u64,
+    pub sha256: &'a str,
+}
+
+pub fn download_resource(
+    artifact: &Resource<'_>,
+    directory: &std::path::Path,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(Progress),
+) -> Result<NamedTempFile> {
     let mut file = NamedTempFile::new_in(directory)?;
     let started = Instant::now();
     let mut report = started;

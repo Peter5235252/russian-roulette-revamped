@@ -1,15 +1,17 @@
-//! Serves the packaged game over a stable loopback origin for browser storage.
+//! Serves the packaged game over a stable loopback origin (the launcher's app window and its
+//! storage depend on it). It never opens a browser: the launcher owns the window.
+//! `POST /__roulette/renderer` lets the game report which renderer it got; it is logged to stdout.
 use anyhow::{bail, Result};
 use russian_roulette_launcher::{GAME_ADDRESS, PREVIEW_ADDRESS};
-use std::{fs::File, path::Path};
+use std::{fs::File, io::Read, path::Path};
 use tiny_http::{Header, Method, Response, Server};
 
 fn main() -> Result<()> {
-    let mut serve_only = false;
     let mut address = GAME_ADDRESS;
     for option in std::env::args().skip(1) {
         match option.as_str() {
-            "--serve-only" => serve_only = true,
+            // Accepted for compatibility with older launchers; serving is all this binary does.
+            "--serve-only" => {}
             "--preview" => address = PREVIEW_ADDRESS,
             _ => bail!("Usage: roulette-game [--serve-only] [--preview]"),
         }
@@ -19,18 +21,34 @@ fn main() -> Result<()> {
         bail!("The installed site has no entry point");
     }
     let server = Server::http(address).map_err(|error| anyhow::anyhow!("{error}"))?;
-    if !serve_only {
-        open::that_detached_with_timeout(
-            format!("http://{address}/"),
-            std::time::Duration::from_secs(2),
-        )?;
-    }
-    for request in server.incoming_requests() {
+    println!("[server] serving {} on http://{address}/", site.display());
+    for mut request in server.incoming_requests() {
         let host_ok = request
             .headers()
             .iter()
             .any(|header| header.field.equiv("Host") && header.value.as_str() == address);
-        if !host_ok || request.method() != &Method::Get {
+        if !host_ok {
+            let _ = request.respond(Response::empty(403));
+            continue;
+        }
+        if request.method() == &Method::Post && request.url() == "/__roulette/renderer" {
+            let same_origin = request.headers().iter().any(|header| {
+                header.field.equiv("Origin") && header.value.as_str() == format!("http://{address}")
+            });
+            if !same_origin {
+                let _ = request.respond(Response::empty(403));
+                continue;
+            }
+            let mut body = String::new();
+            let _ = request.as_reader().take(1024).read_to_string(&mut body);
+            // One log line per report; control characters cannot forge extra lines.
+            let clean: String = body.chars().filter(|c| !c.is_control()).collect();
+            println!("[renderer] {clean}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let _ = request.respond(Response::empty(204));
+            continue;
+        }
+        if request.method() != &Method::Get {
             let _ = request.respond(Response::empty(403));
             continue;
         }

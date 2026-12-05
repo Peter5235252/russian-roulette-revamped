@@ -15,3 +15,7 @@ repository = "https://github.com/Peter5235252/russian-roulette-revamped"
 [workspace.dependencies]
 serde = { version = "1.0.228", features = ["derive"] }
 thiserror = "2.0.17"
+
+# Hashing a ~400 MB Chromium runtime is unusably slow unoptimised; keep the hash crates fast in dev and test builds.
+[profile.dev.package.sha2]
+opt-level = 3
