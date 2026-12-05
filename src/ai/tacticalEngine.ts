@@ -13,6 +13,11 @@ export interface TacticalInput {
   dealerDamageReductionActive: boolean;
   playerDamageReductionActive: boolean;
   itemsUsedThisTurn: number;
+  /** Pending tourniquet: the next live hit on this participant is halved. */
+  dealerHalveNextHit?: boolean;
+  playerHalveNextHit?: boolean;
+  /** Random source in [0, 1); defaults to Math.random. Pass a seeded source for reproducible runs. */
+  rng?: () => number;
 }
 
 export type TacticalDecision =
@@ -20,17 +25,21 @@ export type TacticalDecision =
   | { action: 'SHOOT'; target: 'player' | 'dealer'; reasoning: string };
 
 const BASE_DAMAGE = 35;
-const CIGARETTE_MITIGATION = 30;
+/** Share of every hit a lit cigarette absorbs (the Rust core's CIGARETTE_REDUCTION_PERCENT). */
+const CIGARETTE_REDUCTION_PERCENT = 40;
 
 function computeShotDamage(
   shooter: 'player' | 'dealer',
   target: 'player' | 'dealer',
   doubleDamageActive: boolean,
-  targetCigActive: boolean
+  targetCigActive: boolean,
+  targetHalveNextHit = false
 ): number {
   let dmg = target === shooter ? BASE_DAMAGE * 2 : BASE_DAMAGE;
   if (doubleDamageActive) dmg *= 2;
-  if (targetCigActive) dmg = Math.max(0, dmg - CIGARETTE_MITIGATION);
+  // Mirrors the Rust core: tourniquet halves (rounding up) before the cigarette.
+  if (targetHalveNextHit) dmg = Math.ceil(dmg / 2);
+  if (targetCigActive) dmg -= Math.floor((dmg * CIGARETTE_REDUCTION_PERCENT) / 100);
   return dmg;
 }
 
@@ -44,10 +53,14 @@ function getEffectiveKnownShell(
   return knownCurrentShell;
 }
 
-function getPlayerThreatDamage(playerItems: ItemType[], dealerCigActive: boolean): number {
+function getPlayerThreatDamage(
+  playerItems: ItemType[],
+  dealerCigActive: boolean,
+  dealerHalve = false
+): number {
   const hasDouble =
     playerItems.includes('SCALPEL') || playerItems.includes('RAZORBLADE');
-  return computeShotDamage('player', 'dealer', hasDouble, dealerCigActive);
+  return computeShotDamage('player', 'dealer', hasDouble, dealerCigActive, dealerHalve);
 }
 
 // ============================================================================
@@ -61,12 +74,20 @@ interface SimState {
   dHp: number;
   pHp: number;
   dMaxHp: number;
+  pMaxHp: number;
   d2x: boolean;
   dCig: boolean;
   pCig: boolean;
+  dHalf: boolean; // dealer holds a pending tourniquet
+  pHalf: boolean; // player holds a pending tourniquet
   turn: 'dealer' | 'player';
   items: ItemType[]; // Dealer remaining usable items (excluding already spent in branch)
   pItems: ItemType[]; // Player items snapshot (for terminal threat)
+}
+
+/** Mirrors the Rust core's Pentagram: the same fraction of another maximum, never below 1. */
+function scaleHealth(health: number, fromMax: number, toMax: number): number {
+  return Math.min(Math.max(1, toMax), Math.max(1, Math.floor((health * toMax) / Math.max(1, fromMax) + 0.5)));
 }
 
 function removeOneItem(items: ItemType[], item: ItemType): ItemType[] {
@@ -85,7 +106,7 @@ function scoreTerminal(s: SimState, ruthlessness: number): number {
   const maxHpFactor = s.dMaxHp * 0.15;
 
   // Penalize leaving dealer inside player's next-turn kill range
-  const pThreat = getPlayerThreatDamage(s.pItems, s.dCig);
+  const pThreat = getPlayerThreatDamage(s.pItems, s.dCig, s.dHalf);
   const pGuaranteedLiveThreat =
     s.pItems.includes('MIRROR') || s.pItems.includes('RAZORBLADE') || s.b === 0;
 
@@ -99,7 +120,7 @@ function scoreTerminal(s: SimState, ruthlessness: number): number {
   }
 
   // Reward keeping player inside dealer's kill range
-  const dKillRange = computeShotDamage('dealer', 'player', s.d2x, s.pCig);
+  const dKillRange = computeShotDamage('dealer', 'player', s.d2x, s.pCig, s.pHalf);
   let finishBonus = 0;
   if (s.pHp <= dKillRange) {
     finishBonus += 45 * ruthlessness;
@@ -119,11 +140,12 @@ function scoreTerminal(s: SimState, ruthlessness: number): number {
       case 'DEFIBRILLATOR': invScore += 12; break;
       case 'WHISKEY': invScore += 10; break;
       case 'PLIERS': invScore += 8; break;
-      case 'TOURNIQUET': invScore += 2; break;
+      case 'TOURNIQUET': invScore += 11; break;
     }
   }
 
   const cigBonus = s.dCig ? 18 : 0;
+  const halfBonus = s.dHalf ? 14 : 0;
   const doubleBonus = s.d2x ? 24 : 0;
   const turnBonus = s.turn === 'dealer' ? 22 : -18;
 
@@ -137,6 +159,7 @@ function scoreTerminal(s: SimState, ruthlessness: number): number {
     finishBonus +
     invScore +
     cigBonus +
+    halfBonus +
     doubleBonus +
     turnBonus +
     reloadPenalty
@@ -159,8 +182,8 @@ function evaluateSim(
     // Approximate rational opponent response for expectiminimax horizon
     const total = s.l + s.b;
     const pLive = s.l / total;
-    const dThreatBase = computeShotDamage('player', 'dealer', false, s.dCig);
-    const dThreat2x = computeShotDamage('player', 'dealer', true, s.dCig);
+    const dThreatBase = computeShotDamage('player', 'dealer', false, s.dCig, s.dHalf);
+    const dThreat2x = computeShotDamage('player', 'dealer', true, s.dCig, s.dHalf);
     const pHasMirror = s.pItems.includes('MIRROR');
     const pHasDouble = s.pItems.includes('SCALPEL') || s.pItems.includes('RAZORBLADE');
 
@@ -187,7 +210,7 @@ function evaluateSim(
     return scoreTerminal(postPlayer, ruthlessness);
   }
 
-  const key = `${s.l},${s.b},${s.known === null ? 'u' : s.known ? '1' : '0'},${s.dHp},${s.pHp},${s.dMaxHp},${s.d2x ? 1 : 0},${s.dCig ? 1 : 0},${s.pCig ? 1 : 0},${depth},${s.items.join('.')}`;
+  const key = `${s.l},${s.b},${s.known === null ? 'u' : s.known ? '1' : '0'},${s.dHp},${s.pHp},${s.dMaxHp},${s.pMaxHp},${s.d2x ? 1 : 0},${s.dCig ? 1 : 0},${s.pCig ? 1 : 0},${s.dHalf ? 1 : 0},${s.pHalf ? 1 : 0},${depth},${s.items.join('.')}`;
   const cached = memo.get(key);
   if (cached !== undefined) return cached;
 
@@ -202,12 +225,13 @@ function evaluateSim(
   {
     let val = 0;
     if (pLive > 0) {
-      const dmg = computeShotDamage('dealer', 'player', s.d2x, s.pCig);
+      const dmg = computeShotDamage('dealer', 'player', s.d2x, s.pCig, s.pHalf);
       const nextLive: SimState = {
         ...s,
         l: s.l - 1,
         known: null,
         pHp: Math.max(0, s.pHp - dmg),
+        pHalf: false,
         d2x: false,
         turn: 'player',
       };
@@ -230,12 +254,13 @@ function evaluateSim(
   {
     let val = 0;
     if (pLive > 0) {
-      const dmg = computeShotDamage('dealer', 'dealer', s.d2x, s.dCig);
+      const dmg = computeShotDamage('dealer', 'dealer', s.d2x, s.dCig, s.dHalf);
       const nextLive: SimState = {
         ...s,
         l: s.l - 1,
         known: null,
         dHp: Math.max(0, s.dHp - dmg),
+        dHalf: false,
         d2x: false,
         turn: 'player',
       };
@@ -355,11 +380,12 @@ function evaluateSim(
           break;
         }
         case 'PENTAGRAM': {
-          if (s.pHp <= s.dHp) break;
+          // The Pentagram swaps health percentages (each side keeps its own maximum).
+          if (s.pHp / s.pMaxHp <= s.dHp / s.dMaxHp) break;
           const next: SimState = {
             ...s,
-            dHp: s.pHp,
-            pHp: s.dHp,
+            dHp: scaleHealth(s.pHp, s.pMaxHp, s.dMaxHp),
+            pHp: scaleHealth(s.dHp, s.dMaxHp, s.pMaxHp),
             items: remItems,
           };
           const val = evaluateSim(next, depth - 1, ruthlessness, memo);
@@ -422,13 +448,9 @@ function evaluateSim(
           break;
         }
         case 'TOURNIQUET': {
-          // Only spend if helpful near maxHP or clearing space for next round
-          if (s.items.length < 7 && s.dHp < s.dMaxHp) break;
-          const next: SimState = {
-            ...s,
-            dMaxHp: s.dMaxHp + 1,
-            items: remItems,
-          };
+          // Arms a one-hit halving shield; pointless with no live shell left or already armed.
+          if (s.dHalf || s.l === 0) break;
+          const next: SimState = { ...s, dHalf: true, items: remItems };
           const val = evaluateSim(next, depth - 1, ruthlessness, memo);
           if (val > bestScore) bestScore = val;
           break;
@@ -457,6 +479,8 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
     playerDamageReductionActive,
     itemsUsedThisTurn,
   } = input;
+  const dHalf = Boolean(input.dealerHalveNextHit);
+  const pHalf = Boolean(input.playerHalveNextHit);
 
   const d2x = doubleDamageActive === 'dealer';
   const effectiveKnown = getEffectiveKnownShell(knownCurrentShell, l, b);
@@ -465,8 +489,8 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
   const pLive = effectiveKnown === true ? 1 : effectiveKnown === false ? 0 : total > 0 ? l / total : 0.5;
 
   // --- STEP 1: INSTANT GUARANTEED LETHAL EXECUTION CHECKS ---
-  const currentPlayerShotDmg = computeShotDamage('dealer', 'player', d2x, playerDamageReductionActive);
-  const doubledPlayerShotDmg = computeShotDamage('dealer', 'player', true, playerDamageReductionActive);
+  const currentPlayerShotDmg = computeShotDamage('dealer', 'player', d2x, playerDamageReductionActive, pHalf);
+  const doubledPlayerShotDmg = computeShotDamage('dealer', 'player', true, playerDamageReductionActive, pHalf);
 
   if (effectiveKnown === true) {
     if (player.health <= currentPlayerShotDmg) {
@@ -492,13 +516,16 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
     }
   }
 
-  // Pentagram lethal reversal check: if dealer HP <= lethal shot AND player HP is much higher
-  if (player.health > dealer.health) {
+  // Pentagram lethal reversal check: after the percentage swap the player holds the dealer's fraction of health.
+  const playerFraction = player.health / player.maxHealth;
+  const dealerFraction = dealer.health / dealer.maxHealth;
+  if (playerFraction > dealerFraction) {
     const pentaIdx = items.indexOf('PENTAGRAM');
+    const playerAfterSwap = scaleHealth(dealer.health, dealer.maxHealth, player.maxHealth);
     const canKillAfterSwap =
       effectiveKnown === true &&
-      (dealer.health <= currentPlayerShotDmg ||
-        (dealer.health <= doubledPlayerShotDmg && !d2x && items.includes('SCALPEL')));
+      (playerAfterSwap <= currentPlayerShotDmg ||
+        (playerAfterSwap <= doubledPlayerShotDmg && !d2x && items.includes('SCALPEL')));
     if (pentaIdx !== -1 && canKillAfterSwap) {
       return { action: 'USE_ITEM', itemIndex: pentaIdx, reasoning: 'Executing Pentagram swap into guaranteed same-turn kill.' };
     }
@@ -512,9 +539,12 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
     dHp: dealer.health,
     pHp: player.health,
     dMaxHp: dealer.maxHealth,
+    pMaxHp: player.maxHealth,
     d2x,
     dCig: dealerDamageReductionActive,
     pCig: playerDamageReductionActive,
+    dHalf,
+    pHalf,
     turn: 'dealer',
     items: items.slice(),
     pItems: player.items.slice(),
@@ -525,7 +555,7 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
   // Score SHOOT('player')
   let shootPlayerScore = 0;
   if (pLive > 0) {
-    const dmg = computeShotDamage('dealer', 'player', d2x, playerDamageReductionActive);
+    const dmg = computeShotDamage('dealer', 'player', d2x, playerDamageReductionActive, pHalf);
     shootPlayerScore +=
       pLive *
       evaluateSim(
@@ -534,6 +564,7 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
           l: l - 1,
           known: null,
           pHp: Math.max(0, player.health - dmg),
+          pHalf: false,
           d2x: false,
           turn: 'player',
         },
@@ -562,7 +593,7 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
   // Score SHOOT('dealer')
   let shootSelfScore = 0;
   if (pLive > 0) {
-    const dmg = computeShotDamage('dealer', 'dealer', d2x, dealerDamageReductionActive);
+    const dmg = computeShotDamage('dealer', 'dealer', d2x, dealerDamageReductionActive, dHalf);
     shootSelfScore +=
       pLive *
       evaluateSim(
@@ -571,6 +602,7 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
           l: l - 1,
           known: null,
           dHp: Math.max(0, dealer.health - dmg),
+          dHalf: false,
           d2x: false,
           turn: 'player',
         },
@@ -734,10 +766,15 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
           break;
         }
         case 'PENTAGRAM': {
-          const minGain = isNightmare ? 15 : 25;
-          if (player.health - dealer.health < minGain) break;
+          const minGain = isNightmare ? 0.15 : 0.25;
+          if (playerFraction - dealerFraction < minGain) break;
           candidateScore = evaluateSim(
-            { ...rootSim, dHp: player.health, pHp: dealer.health, items: remItems },
+            {
+              ...rootSim,
+              dHp: scaleHealth(player.health, player.maxHealth, dealer.maxHealth),
+              pHp: scaleHealth(dealer.health, dealer.maxHealth, player.maxHealth),
+              items: remItems,
+            },
             searchDepth,
             ruthlessness,
             memo
@@ -747,7 +784,7 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
         }
         case 'MEDKIT': {
           const missing = dealer.maxHealth - dealer.health;
-          const threat = getPlayerThreatDamage(player.items, dealerDamageReductionActive);
+          const threat = getPlayerThreatDamage(player.items, dealerDamageReductionActive, dHalf);
           if (missing < 35 && dealer.health > threat) break;
           candidateScore = evaluateSim(
             { ...rootSim, dHp: dealer.maxHealth, items: remItems },
@@ -760,7 +797,7 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
         }
         case 'SYRINGE': {
           const missing = dealer.maxHealth - dealer.health;
-          const threat = getPlayerThreatDamage(player.items, dealerDamageReductionActive);
+          const threat = getPlayerThreatDamage(player.items, dealerDamageReductionActive, dHalf);
           if (missing < 30 && dealer.health > threat) break;
           candidateScore = evaluateSim(
             { ...rootSim, dHp: Math.min(dealer.maxHealth, dealer.health + 50), items: remItems },
@@ -787,7 +824,7 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
           if (dealer.maxHealth < 30) break;
           const nextMax = Math.max(10, dealer.maxHealth - 10);
           const nextHp = Math.min(nextMax, dealer.health + 40);
-          const threat = getPlayerThreatDamage(player.items, dealerDamageReductionActive);
+          const threat = getPlayerThreatDamage(player.items, dealerDamageReductionActive, dHalf);
           if (nextHp - dealer.health < 20 && dealer.health > threat) break;
           candidateScore = evaluateSim(
             { ...rootSim, dHp: nextHp, dMaxHp: nextMax, items: remItems },
@@ -808,20 +845,19 @@ function decideHighTierDealerMove(input: TacticalInput): TacticalDecision {
             ruthlessness,
             memo
           );
-          reason = 'Lighting Cigarette (-30 incoming damage) before contested turn.';
+          reason = 'Lighting Cigarette (-40% incoming damage) before contested turn.';
           break;
         }
         case 'TOURNIQUET': {
-          if (itemsUsedThisTurn > 0) break;
-          if (dealer.health === dealer.maxHealth && items.includes('MEDKIT')) {
-            candidateScore = evaluateSim(
-              { ...rootSim, dMaxHp: dealer.maxHealth + 1, items: remItems },
-              searchDepth,
-              ruthlessness,
-              memo
-            );
-            reason = 'Applying Tourniquet to expand max HP cap.';
-          }
+          // Halves the next live hit on the dealer; useless with no live shell or already armed.
+          if (dHalf || l === 0 || effectiveKnown === false) break;
+          candidateScore = evaluateSim(
+            { ...rootSim, dHalf: true, items: remItems },
+            searchDepth,
+            ruthlessness,
+            memo
+          );
+          reason = 'Applying Tourniquet to halve the next live hit.';
           break;
         }
       }
@@ -860,8 +896,9 @@ function decideHardDealerMove(input: TacticalInput): TacticalDecision {
   const items = dealer.items;
   const total = l + b;
   const pLive = effectiveKnown === true ? 1 : effectiveKnown === false ? 0 : total > 0 ? l / total : 0.5;
-  const dmgNormal = computeShotDamage('dealer', 'player', d2x, playerDamageReductionActive);
-  const dmg2x = computeShotDamage('dealer', 'player', true, playerDamageReductionActive);
+  const pHalf = Boolean(input.playerHalveNextHit);
+  const dmgNormal = computeShotDamage('dealer', 'player', d2x, playerDamageReductionActive, pHalf);
+  const dmg2x = computeShotDamage('dealer', 'player', true, playerDamageReductionActive, pHalf);
 
   // 1. Confirmed live finishes
   if (effectiveKnown === true) {
@@ -906,7 +943,7 @@ function decideHardDealerMove(input: TacticalInput): TacticalDecision {
 
     // Pentagram when meaningfully behind
     const pentaIdx = items.indexOf('PENTAGRAM');
-    if (pentaIdx !== -1 && dealer.health <= 55 && player.health - dealer.health >= 30) {
+    if (pentaIdx !== -1 && dealer.health / dealer.maxHealth <= 0.45 && player.health / player.maxHealth - dealer.health / dealer.maxHealth >= 0.25) {
       return { action: 'USE_ITEM', itemIndex: pentaIdx, reasoning: 'Hard: Reversing health deficit with Pentagram.' };
     }
 
@@ -928,6 +965,11 @@ function decideHardDealerMove(input: TacticalInput): TacticalDecision {
     // Cigarette defense when threatened
     if (!dealerDamageReductionActive && dealer.health <= 70 && l > 0 && items.includes('CIGARETTE')) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('CIGARETTE'), reasoning: 'Hard: Cigarette damage reduction.' };
+    }
+
+    // Tourniquet halves the next live hit when one is plausible and the dealer is hurt
+    if (!input.dealerHalveNextHit && dealer.health <= 70 && l > 0 && pLive >= 0.4 && items.includes('TOURNIQUET')) {
+      return { action: 'USE_ITEM', itemIndex: items.indexOf('TOURNIQUET'), reasoning: 'Hard: Tourniquet to halve the next live hit.' };
     }
 
     // Scalpel when odds strongly favor live
@@ -952,6 +994,7 @@ function decideHardDealerMove(input: TacticalInput): TacticalDecision {
 // ============================================================================
 
 function decideNormalDealerMove(input: TacticalInput): TacticalDecision {
+  const rand = input.rng ?? Math.random;
   const {
     dealer,
     player,
@@ -974,7 +1017,7 @@ function decideNormalDealerMove(input: TacticalInput): TacticalDecision {
   const effectiveKnown =
     knownCurrentShell !== null
       ? knownCurrentShell
-      : countedKnown !== null && total === 1 && Math.random() < 0.15
+      : countedKnown !== null && total === 1 && rand() < 0.15
         ? null
         : countedKnown;
 
@@ -988,7 +1031,7 @@ function decideNormalDealerMove(input: TacticalInput): TacticalDecision {
       items.includes('SCALPEL') &&
       player.health <= 70 &&
       !playerDamageReductionActive &&
-      Math.random() < 0.65
+      rand() < 0.65
     ) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('SCALPEL'), reasoning: 'Normal: Sawing barrel for confirmed finisher.' };
     }
@@ -997,42 +1040,45 @@ function decideNormalDealerMove(input: TacticalInput): TacticalDecision {
 
   if (effectiveKnown === false) {
     // Occasional human hesitation or cocky bluff instead of robotic 100% turn-chaining
-    if (knownCurrentShell === null && Math.random() < 0.15) {
+    if (knownCurrentShell === null && rand() < 0.15) {
       return { action: 'SHOOT', target: 'player', reasoning: 'Normal: Second-guessing blank and firing at player.' };
     }
     return { action: 'SHOOT', target: 'dealer', reasoning: 'Normal: Firing blank at self to retain turn.' };
   }
 
   // Pragmatic capped item use (strictly max 1 per turn on Normal, with ~22% chance to just gamble directly)
-  if (itemsUsedThisTurn < 1 && Math.random() < 0.78) {
-    if (dealer.health <= dealer.maxHealth - 55 && items.includes('MEDKIT') && Math.random() < 0.8) {
+  if (itemsUsedThisTurn < 1 && rand() < 0.78) {
+    if (dealer.health <= dealer.maxHealth - 55 && items.includes('MEDKIT') && rand() < 0.8) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('MEDKIT'), reasoning: 'Normal: Healing with Medkit.' };
     }
-    if (dealer.health <= dealer.maxHealth - 55 && items.includes('SYRINGE') && Math.random() < 0.8) {
+    if (dealer.health <= dealer.maxHealth - 55 && items.includes('SYRINGE') && rand() < 0.8) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('SYRINGE'), reasoning: 'Normal: Healing with Syringe.' };
     }
-    if (dealer.health <= dealer.maxHealth - 30 && items.includes('WHISKEY') && Math.random() < 0.75) {
+    if (dealer.health <= dealer.maxHealth - 30 && items.includes('WHISKEY') && rand() < 0.75) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('WHISKEY'), reasoning: 'Normal: Taking Whiskey sip.' };
     }
-    if (dealer.health <= 25 && player.health >= 80 && items.includes('PENTAGRAM') && Math.random() < 0.65) {
+    if (dealer.health / dealer.maxHealth <= 0.25 && player.health / player.maxHealth >= 0.8 && items.includes('PENTAGRAM') && rand() < 0.65) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('PENTAGRAM'), reasoning: 'Normal: Desperate Pentagram swap.' };
     }
-    if (dealer.health <= 25 && dealer.maxHealth >= 30 && items.includes('DEFIBRILLATOR') && Math.random() < 0.7) {
+    if (dealer.health <= 25 && dealer.maxHealth >= 30 && items.includes('DEFIBRILLATOR') && rand() < 0.7) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('DEFIBRILLATOR'), reasoning: 'Normal: Emergency Defibrillator.' };
     }
-    if (!dealerDamageReductionActive && dealer.health < 45 && items.includes('CIGARETTE') && Math.random() < 0.7) {
+    if (!input.dealerHalveNextHit && dealer.health < 55 && l > 0 && items.includes('TOURNIQUET') && rand() < 0.6) {
+      return { action: 'USE_ITEM', itemIndex: items.indexOf('TOURNIQUET'), reasoning: 'Normal: Cinching Tourniquet.' };
+    }
+    if (!dealerDamageReductionActive && dealer.health < 45 && items.includes('CIGARETTE') && rand() < 0.7) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('CIGARETTE'), reasoning: 'Normal: Lighting Cigarette.' };
     }
-    if (l > 0 && b > 0 && items.includes('MIRROR') && Math.random() < 0.55) {
+    if (l > 0 && b > 0 && items.includes('MIRROR') && rand() < 0.55) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('MIRROR'), reasoning: 'Normal: Checking chamber with Mirror.' };
     }
-    if (!d2x && pLive >= 0.75 && items.includes('SCALPEL') && Math.random() < 0.7) {
+    if (!d2x && pLive >= 0.75 && items.includes('SCALPEL') && rand() < 0.7) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('SCALPEL'), reasoning: 'Normal: Confident Scalpel.' };
     }
-    if (dealer.health >= 65 && pLive >= 0.6 && items.includes('RAZORBLADE') && Math.random() < 0.28) {
+    if (dealer.health >= 65 && pLive >= 0.6 && items.includes('RAZORBLADE') && rand() < 0.28) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('RAZORBLADE'), reasoning: 'Normal: Aggressive Razorblade.' };
     }
-    if (pLive < 0.35 && b > 0 && dealer.health > 35 && items.includes('PLIERS') && Math.random() < 0.35) {
+    if (pLive < 0.35 && b > 0 && dealer.health > 35 && items.includes('PLIERS') && rand() < 0.35) {
       return { action: 'USE_ITEM', itemIndex: items.indexOf('PLIERS'), reasoning: 'Normal: Ejecting blank with Pliers.' };
     }
   }
@@ -1045,9 +1091,9 @@ function decideNormalDealerMove(input: TacticalInput): TacticalDecision {
   let shootPlayerBias = pLive;
   if (retaliationActive) shootPlayerBias += 0.10;
   if (dealer.health <= 50) shootPlayerBias += 0.14;
-  shootPlayerBias += (Math.random() - 0.5) * 0.28;
+  shootPlayerBias += (rand() - 0.5) * 0.28;
 
-  return Math.random() < Math.max(0.08, Math.min(0.92, shootPlayerBias))
+  return rand() < Math.max(0.08, Math.min(0.92, shootPlayerBias))
     ? { action: 'SHOOT', target: 'player', reasoning: 'Normal: Pressing fire against player.' }
     : { action: 'SHOOT', target: 'dealer', reasoning: 'Normal: Risking self-shot.' };
 }

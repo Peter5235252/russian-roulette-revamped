@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'motion/react';
-import { X, Monitor, Sparkles, Volume2, Gamepad2, Cpu, AlertTriangle, Smartphone } from 'lucide-react';
+import { X, Monitor, Sparkles, Volume2, Gamepad2, Cpu, AlertTriangle, Smartphone, Accessibility } from 'lucide-react';
 import { CustomSelect, SelectOption } from './CustomSelect';
 import { IndustrialScrollArea } from './IndustrialScrollArea';
+import { replayTutorial, skipTutorialNow, useTutorial } from '../progress/useTutorial';
 import { ControllerGlyph, CONTROLLER_LAYOUT_META } from './ControllerGlyph';
 import { getMasterVolume, getAmbientVolume, setMasterVolume, setAmbientVolume, playUIHover, playUIClick, playUISliderTick } from '../audio';
 import {
@@ -20,6 +21,22 @@ import {
   ReflectionQuality,
   EffectQuality,
 } from '../controller';
+import {
+  useAccessibility,
+  setAccessibility,
+  applyComfortPreset,
+  getActiveComfortPreset,
+  getLiveBlankPalette,
+  LIVE_GLYPH,
+  BLANK_GLYPH,
+  COMFORT_PRESETS,
+  type GoreLevel,
+  type ShakeLevel,
+  type ColorblindMode,
+  type SubtitleSpeed,
+  type SubtitleSize,
+  type ComfortPreset,
+} from '../settings/accessibility';
 import { Difficulty } from '../types';
 import { isWebGPUSupported } from '../renderers/RendererManager';
 
@@ -28,7 +45,35 @@ interface SettingsPanelProps {
   onClose: () => void;
 }
 
-type TabType = 'graphics' | 'audio' | 'controls';
+type TabType = 'graphics' | 'audio' | 'controls' | 'accessibility';
+
+const TAB_ORDER: TabType[] = ['graphics', 'audio', 'controls', 'accessibility'];
+const cycleTab = (curr: TabType, dir: 1 | -1): TabType =>
+  TAB_ORDER[(TAB_ORDER.indexOf(curr) + dir + TAB_ORDER.length) % TAB_ORDER.length];
+
+const levelOptions: SelectOption<GoreLevel>[] = [
+  { value: 'off', label: 'Off' },
+  { value: 'low', label: 'Low' },
+  { value: 'normal', label: 'Normal' },
+  { value: 'high', label: 'High' },
+];
+const colorblindOptions: SelectOption<ColorblindMode>[] = [
+  { value: 'off', label: 'Off' },
+  { value: 'deuteranopia', label: 'Deuteranopia (green-weak)' },
+  { value: 'protanopia', label: 'Protanopia (red-weak)' },
+  { value: 'tritanopia', label: 'Tritanopia (blue-weak)' },
+];
+const subtitleSpeedOptions: SelectOption<SubtitleSpeed>[] = [
+  { value: 'slow', label: 'Slow (x1.5 longer)' },
+  { value: 'normal', label: 'Normal' },
+  { value: 'fast', label: 'Fast (x0.65)' },
+];
+const subtitleSizeOptions: SelectOption<SubtitleSize>[] = [
+  { value: 'small', label: 'Small' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'large', label: 'Large' },
+];
+const PRESET_LABELS: Record<ComfortPreset, string> = { minimal: 'Minimal', low: 'Low', default: 'Default', intense: 'Intense' };
 
 type OptionalEffectOption = 'off' | EffectQuality;
 
@@ -50,6 +95,10 @@ const optionalEffectQualityOptions: SelectOption<OptionalEffectOption>[] = [
 export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const settings = getControllerSettings();
   const [activeTab, setActiveTab] = useState<TabType>('graphics');
+  const a11y = useAccessibility();
+  const a11yPreset = getActiveComfortPreset(a11y);
+  const tutorial = useTutorial();
+  const cbPalette = getLiveBlankPalette(a11y.colorblind);
 
   const [masterVol, setMasterVol] = useState(getMasterVolume());
   const [ambientVol, setAmbientVol] = useState(getAmbientVolume());
@@ -195,13 +244,13 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
       const sem = readSemanticGamepad(gp, s.controllerLayout);
 
       if (sem.lb && !prevLB) {
-        setActiveTab((curr) => (curr === 'controls' ? 'audio' : curr === 'audio' ? 'graphics' : 'controls'));
+        setActiveTab((curr) => cycleTab(curr, -1));
         focusIndex = 0;
         playUIClick('toggle');
         vibrateGamepad('click');
       }
       if (sem.rb && !prevRB) {
-        setActiveTab((curr) => (curr === 'graphics' ? 'audio' : curr === 'audio' ? 'controls' : 'graphics'));
+        setActiveTab((curr) => cycleTab(curr, 1));
         focusIndex = 0;
         playUIClick('toggle');
         vibrateGamepad('click');
@@ -485,6 +534,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
     { id: 'graphics', label: 'Display & Graphics', icon: <Monitor size={16} /> },
     { id: 'audio', label: 'Audio & Haptics', icon: <Volume2 size={16} /> },
     { id: 'controls', label: 'Controls', icon: <Gamepad2 size={16} /> },
+    { id: 'accessibility', label: 'Comfort & Access', icon: <Accessibility size={16} /> },
   ];
 
   return (
@@ -528,7 +578,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
         </div>
 
         {/* Tab Navigation */}
-        <div className="grid grid-cols-3 border-b border-[#26262b] bg-[#0e0e11] p-2 gap-1.5 shrink-0">
+        <div className="grid grid-cols-2 sm:grid-cols-4 border-b border-[#26262b] bg-[#0e0e11] p-2 gap-1.5 shrink-0">
           {tabs.map((tab) => {
             const isActive = activeTab === tab.id;
             return (
@@ -1068,6 +1118,121 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                     />
                   </div>
                 )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 5: COMFORT & ACCESSIBILITY */}
+          {activeTab === 'accessibility' && (
+            <div className="space-y-4">
+              <div className="p-4 border border-[#26262b] bg-[#101013] space-y-3 font-mono">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <span className="text-xs font-bold uppercase text-neutral-100 tracking-wider">Comfort Preset</span>
+                  <span className="text-[11px] text-neutral-500">
+                    {a11yPreset === 'custom' ? 'Custom' : PRESET_LABELS[a11yPreset]}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2" role="radiogroup" aria-label="Comfort preset">
+                  {(Object.keys(COMFORT_PRESETS) as ComfortPreset[]).map((p) => (
+                    <button
+                      key={p}
+                      role="radio"
+                      aria-checked={a11yPreset === p}
+                      onClick={() => { applyComfortPreset(p); playUIClick('toggle'); }}
+                      className={`min-h-[40px] px-3 py-2 text-xs font-bold uppercase tracking-wider border cursor-pointer transition-colors ${
+                        a11yPreset === p
+                          ? 'bg-[#250909] border-red-800 text-neutral-100'
+                          : 'bg-[#121215] border-[#26262b] text-neutral-400 hover:text-neutral-200'
+                      }`}
+                    >
+                      {PRESET_LABELS[p]}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-[#26262b]">
+                  <CustomSelect<GoreLevel>
+                    label="Gore Intensity"
+                    options={levelOptions}
+                    value={a11y.gore}
+                    onChange={(val) => setAccessibility({ gore: val })}
+                  />
+                  <CustomSelect<ShakeLevel>
+                    label="Screen Shake"
+                    options={levelOptions}
+                    value={a11y.shake}
+                    onChange={(val) => setAccessibility({ shake: val })}
+                  />
+                </div>
+                <p className="text-[11px] text-neutral-500 leading-snug">
+                  Gore Off removes blood and gore entirely and replaces the red hit flash with a neutral dark vignette.
+                  Screen Shake covers camera shake, recoil kick and UI shake.
+                </p>
+              </div>
+
+              <div className="p-4 border border-[#26262b] bg-[#101013] space-y-3 font-mono">
+                <CustomSelect<ColorblindMode>
+                  label="Colorblind Mode"
+                  options={colorblindOptions}
+                  value={a11y.colorblind}
+                  onChange={(val) => setAccessibility({ colorblind: val })}
+                />
+                <div className="flex items-center gap-4 text-xs font-bold" aria-label="Live and blank preview">
+                  <span style={{ color: cbPalette.live }}>{LIVE_GLYPH} LIVE</span>
+                  <span style={{ color: cbPalette.blank }}>{BLANK_GLYPH} BLANK</span>
+                </div>
+                <p className="text-[11px] text-neutral-500 leading-snug">
+                  Live and blank rounds are always marked with a shape ({LIVE_GLYPH} / {BLANK_GLYPH}) in addition to colour.
+                </p>
+              </div>
+
+              <div className="p-4 border border-[#26262b] bg-[#101013] space-y-3 font-mono">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <CustomSelect<SubtitleSpeed>
+                    label="Subtitle Speed"
+                    options={subtitleSpeedOptions}
+                    value={a11y.subtitleSpeed}
+                    onChange={(val) => setAccessibility({ subtitleSpeed: val })}
+                  />
+                  <CustomSelect<SubtitleSize>
+                    label="Subtitle Size"
+                    options={subtitleSizeOptions}
+                    value={a11y.subtitleSize}
+                    onChange={(val) => setAccessibility({ subtitleSize: val })}
+                  />
+                </div>
+              </div>
+
+              <div className="p-4 border border-[#26262b] bg-[#101013] space-y-3 font-mono" data-testid="tutorial-settings">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div>
+                    <span className="text-xs font-bold uppercase text-neutral-100 tracking-wider block">Tutorial Coach Marks</span>
+                    <span className="text-[11px] text-neutral-500">
+                      {!tutorial.completed && !tutorial.skipped
+                        ? `Showing hints in your match (${tutorial.seen.length}/4 seen)`
+                        : tutorial.skipped ? 'Skipped' : 'Completed'}
+                    </span>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={tutorial.skipped || tutorial.completed}
+                      onClick={() => { skipTutorialNow(); playUIClick('toggle'); }}
+                      className="px-3 py-1.5 border font-mono text-[10px] font-bold uppercase tracking-wider cursor-pointer bg-[#121215] border-[#26262b] text-neutral-300 hover:bg-[#18181c] disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      SKIP
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { replayTutorial(); playUIClick('toggle'); }}
+                      className="px-3 py-1.5 border font-mono text-[10px] font-bold uppercase tracking-wider cursor-pointer bg-[#250909] border-red-800 text-neutral-100 hover:bg-[#3a0c0c]"
+                    >
+                      REPLAY
+                    </button>
+                  </div>
+                </div>
+                <p className="text-[11px] text-neutral-500 leading-snug">
+                  Short cards appear during your first match: the cylinder, shooting yourself or the Dealer, items and the shop. Replay shows them again in your next turn or match.
+                </p>
               </div>
             </div>
           )}

@@ -1,15 +1,19 @@
 import { vibrateGamepad, getControllerSettings } from './controller';
+import { getGoreScale } from './settings/accessibility';
+
+// Self-hosted CC0 Freesound previews (see public/audio/README.txt); works offline in the launcher.
+const AUDIO_BASE = `${import.meta.env.BASE_URL}audio/`;
 
 const SOUND_URLS = {
-  cock: 'https://cdn.freesound.org/previews/402/402790_7111288-hq.mp3',
-  gunshot: 'https://cdn.freesound.org/previews/396/396316_5937039-hq.mp3',
-  click: 'https://cdn.freesound.org/previews/677/677159_7157894-hq.mp3',
-  heartbeat: 'https://cdn.freesound.org/previews/332/332821_5859881-lq.mp3',
-  load: 'https://cdn.freesound.org/previews/139/139001_2534439-hq.mp3',
-  ambient: 'https://cdn.freesound.org/previews/799/799355_2520418-lq.mp3',
+  cock: `${AUDIO_BASE}cock.mp3`,
+  gunshot: `${AUDIO_BASE}gunshot.mp3`,
+  click: `${AUDIO_BASE}click.mp3`,
+  heartbeat: `${AUDIO_BASE}heartbeat.mp3`,
+  load: `${AUDIO_BASE}load.mp3`,
+  ambient: `${AUDIO_BASE}ambient.mp3`,
   syringeCap: 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABgAZGF0YQQAAAAAAAAA',
   syringeSlam: 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABgAZGF0YQQAAAAAAAAA',
-  thump: 'https://cdn.freesound.org/previews/454/454418_612689-hq.mp3',
+  thump: `${AUDIO_BASE}thump.mp3`,
 };
 
 const audioInstances = new Map<string, HTMLAudioElement>();
@@ -328,7 +332,7 @@ export const playPurchaseSound = () => {
 
 export const playBloodSplatter = () => {
   const s = getControllerSettings();
-  if (s.bloodEffectsEnabled === false) return;
+  if (s.bloodEffectsEnabled === false || getGoreScale() <= 0) return;
   playBloodImpactSplatter(1.05);
 };
 
@@ -755,7 +759,7 @@ export const playSyringeCap = () => {
 
 export const playRazorSlice = () => {
   const s = getControllerSettings();
-  if (s.bloodEffectsEnabled !== false) {
+  if (s.bloodEffectsEnabled !== false && getGoreScale() > 0) {
     playBloodImpactSplatter(0.72);
   }
   try {
@@ -2615,7 +2619,7 @@ export const playBloodDrip = (
   intensity: number = 0.65
 ) => {
   const s = getControllerSettings();
-  if (s.bloodEffectsEnabled === false) return;
+  if (s.bloodEffectsEnabled === false || getGoreScale() <= 0) return;
 
   const nowMs = performance.now();
   // Natural irregular spacing + finite clotting budget so dripping stays audible then tapers to silence
@@ -2764,7 +2768,7 @@ export const playBloodDrip = (
  */
 export const playBloodImpactSplatter = (intensity: number = 1.0) => {
   const s = getControllerSettings();
-  if (s.bloodEffectsEnabled === false) return;
+  if (s.bloodEffectsEnabled === false || getGoreScale() <= 0) return;
 
   try {
     const ctx = getAudioContext();

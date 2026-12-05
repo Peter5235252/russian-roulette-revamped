@@ -1,15 +1,30 @@
 use russian_roulette_game_core::{
     create_round as core_create_round, decide_classic_dealer_move,
     resolve_item as core_resolve_item, resolve_shot as core_resolve_shot,
+    roll_floats as core_roll_floats, roll_item_drops as core_roll_item_drops, API_VERSION as CORE_API_VERSION,
 };
 use wasm_bindgen::prelude::*;
 
 /// Increment when a breaking change is made to the browser ↔ core contract.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = CORE_API_VERSION;
 
 #[wasm_bindgen]
 pub fn api_version() -> u32 {
     API_VERSION
+}
+
+/// Content hash of the Rust sources, injected by `scripts/wasm-tools.mjs`
+/// through the `GAME_CORE_FINGERPRINT` environment variable at compile time.
+/// The browser compares it with the hash Vite computes from the same sources
+/// and refuses to run a stale rules engine.
+pub const BUILD_FINGERPRINT: &str = match option_env!("GAME_CORE_FINGERPRINT") {
+    Some(value) => value,
+    None => "unset",
+};
+
+#[wasm_bindgen]
+pub fn build_fingerprint() -> String {
+    BUILD_FINGERPRINT.to_string()
 }
 
 #[wasm_bindgen]
@@ -25,6 +40,16 @@ pub fn resolve_shot(input: JsValue) -> Result<JsValue, JsValue> {
 #[wasm_bindgen]
 pub fn resolve_item(input: JsValue) -> Result<JsValue, JsValue> {
     transform(input, core_resolve_item)
+}
+
+#[wasm_bindgen]
+pub fn roll_item_drops(input: JsValue) -> Result<JsValue, JsValue> {
+    transform(input, core_roll_item_drops)
+}
+
+#[wasm_bindgen]
+pub fn roll_floats(input: JsValue) -> Result<JsValue, JsValue> {
+    transform(input, core_roll_floats)
 }
 
 #[wasm_bindgen]

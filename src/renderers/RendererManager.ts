@@ -1,52 +1,8 @@
 import { WebGPURenderer } from 'three/webgpu';
+import { reportRenderer } from '../desktop';
+import { isWebGPUSupported } from './webgpuSupport';
 
-let cachedWebGpuSupport: Promise<{ supported: boolean; reason?: string }> | null = null;
-
-export const isWebGPUSupported = async (forceRecheck: boolean = false): Promise<{ supported: boolean; reason?: string }> => {
-  if (!forceRecheck && cachedWebGpuSupport) {
-    return cachedWebGpuSupport;
-  }
-
-  const checkPromise = (async (): Promise<{ supported: boolean; reason?: string }> => {
-    const gpu = typeof navigator !== 'undefined' ? (navigator as any).gpu : undefined;
-    if (!gpu) {
-      return {
-        supported: false,
-        reason: 'WebGPU API (navigator.gpu) is not supported or disabled in your browser.',
-      };
-    }
-    try {
-      let adapter = null;
-      try {
-        adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
-      } catch {
-        // ignore and try default requestAdapter below
-      }
-      if (!adapter) {
-        try {
-          adapter = await gpu.requestAdapter();
-        } catch {
-          // ignore
-        }
-      }
-      if (!adapter) {
-        return {
-          supported: false,
-          reason: 'No compatible WebGPU adapter found on system.',
-        };
-      }
-      return { supported: true };
-    } catch (err: any) {
-      return {
-        supported: false,
-        reason: err?.message || 'Failed to request WebGPU adapter.',
-      };
-    }
-  })();
-
-  cachedWebGpuSupport = checkPromise;
-  return checkPromise;
-};
+export { isWebGPUSupported };
 
 const acquireWebGL2Context = (canvas: HTMLCanvasElement): WebGL2RenderingContext | null => {
   const attempts: Array<WebGLContextAttributes | undefined> = [
@@ -190,6 +146,19 @@ export const createWebGPURenderer = async (
   };
 
   await (renderer as any).init();
+
+  // Tell the desktop launcher (if any) which renderer the game really got.
+  try {
+    const backend = (renderer as any).backend;
+    const isWebGL = backend?.isWebGLBackend === true;
+    const info = backend?.adapter?.info;
+    reportRenderer({
+      backend: isWebGL ? 'webgl2' : 'webgpu',
+      fallback: isWebGL && !check.supported ? true : undefined,
+      reason: isWebGL ? (check.supported ? (options?.forceWebGL ? 'WebGL 2 selected in settings' : undefined) : check.reason) : undefined,
+      adapter: info ? [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ') : undefined,
+    });
+  } catch {}
 
   // Guard Three.js internal device.popErrorScope() calls against OperationError rejections on device teardown/loss
   try {

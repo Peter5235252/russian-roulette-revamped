@@ -19,6 +19,17 @@ TARGETS = {"linux-x86_64", "windows-x86_64", "macos-x86_64", "macos-aarch64"}
 REPOSITORY = "https://github.com/Peter5235252/russian-roulette-revamped"
 
 
+def runtime_pin(target):
+    """The pinned Chromium (Chrome for Testing) runtime for a target, from launcher/runtime.json.
+    The runtime is downloaded by the launcher at install time, not shipped inside the game package."""
+    pins = json.loads((pathlib.Path(__file__).resolve().parents[1] / "launcher" / "runtime.json").read_text(encoding="utf-8"))
+    pin = pins["targets"][target]
+    os_name, arch = target.split("-", 1)
+    return {"target": {"os": os_name, "arch": arch}, "version": pins["version"], "url": pin["url"], "format": "zip",
+            "size": pin["size"], "sha256": pin["sha256"], "stripPrefix": pin["stripPrefix"],
+            "entrypoint": pin["entrypoint"]}
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -70,6 +81,9 @@ def package_launcher(target, binaries, output):
         installed = macos / executable.name
         shutil.copy2(executable, installed)
         installed.chmod(0o755)
+        resources = contents / "Resources"
+        resources.mkdir()
+        shutil.copy2(workspace / "launcher" / "assets" / "icon.icns", resources / "icon.icns")
         with (contents / "Info.plist").open("wb") as plist:
             plistlib.dump({
                 "CFBundleIdentifier": "io.github.Peter5235252.RouletteRevamped",
@@ -77,6 +91,7 @@ def package_launcher(target, binaries, output):
                 "CFBundleDisplayName": "Russian Roulette Revamped",
                 "CFBundlePackageType": "APPL",
                 "CFBundleExecutable": executable.name,
+                "CFBundleIconFile": "icon",
                 "CFBundleVersion": version,
                 "CFBundleShortVersionString": version,
                 "LSApplicationCategoryType": "public.app-category.games",
@@ -107,6 +122,8 @@ def package(target, source, binaries, output):
         "sha256": digest(archive),
         "entrypoint": entry,
         "files": [note(file, relative) for file, relative in entries],
+        # Consumed by the launcher's local-preview mode; the published manifest lists runtimes separately.
+        "runtime": runtime_pin(target),
     }
     (output / f"{target}.json").write_text(json.dumps(metadata), encoding="utf-8")
 
@@ -117,6 +134,7 @@ def manifest(tag, inputs, output):
         raise ValueError("Expected a release tag of the form vMAJOR.MINOR.PATCH")
     output.mkdir(parents=True, exist_ok=True)
     artifacts = []
+    runtimes = []
     for target in sorted(TARGETS):
         directory = inputs / target
         metadata = json.loads((directory / f"{target}.json").read_text(encoding="utf-8"))
@@ -126,8 +144,10 @@ def manifest(tag, inputs, output):
             raise ValueError(f"Invalid archive for {target}")
         for file in (game, launcher):
             shutil.copyfile(file, output / file.name)
+        metadata.pop("runtime", None)
         metadata["url"] = f"{REPOSITORY}/releases/download/{tag}/{game.name}"
         artifacts.append(metadata)
+        runtimes.append(runtime_pin(target))
     result = {
         "schemaVersion": 1,
         "gameVersion": version[1],
@@ -135,6 +155,7 @@ def manifest(tag, inputs, output):
         "releaseNotesUrl": f"{REPOSITORY}/releases/tag/{tag}",
         "minimumLauncherVersion": "0.1.0",
         "artifacts": artifacts,
+        "runtimes": runtimes,
     }
     (output / "manifest.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     checksums = [f"{digest(file)}  {file.name}" for file in sorted(output.iterdir())]

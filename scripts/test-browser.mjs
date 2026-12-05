@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { computeFingerprint } from './wasm-tools.mjs';
 import { extname, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { dailySeed, utcDateKey } from '../src/progress/daily.ts';
 
 const { chromium, firefox } = process.env.ROULETTE_PLAYWRIGHT_MODULE
   ? await import(pathToFileURL(process.env.ROULETTE_PLAYWRIGHT_MODULE))
   : await import('playwright');
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
 const prefix = '/russian-roulette-revamped/';
-const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm' };
+const info = JSON.parse(await readFile(new URL('../dist/build-info.json', import.meta.url), 'utf8'));
+assert.equal(info.fingerprint, computeFingerprint(), 'dist is stale: rebuild with npm run build:pages');
+// Firefox is local-only (ROULETTE_BROWSER=Firefox or ROULETTE_FIREFOX=1); CI runs Chromium.
+const mime = { '.html': 'text/html', '.json': 'application/json', '.png': 'image/png', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm' };
 const server = createServer(async (request, response) => {
   const path = new URL(request.url, 'http://127.0.0.1').pathname;
   const asset = path.startsWith(prefix) ? path.slice(prefix.length) || 'index.html' : '';
@@ -38,6 +43,7 @@ try {
   ];
   for (const [name, engine, options] of engines) {
     if (process.env.ROULETTE_BROWSER && process.env.ROULETTE_BROWSER !== name) continue;
+    if (!process.env.ROULETTE_BROWSER && name === 'Firefox' && process.env.ROULETTE_FIREFOX !== '1') continue;
     const browser = await engine.launch({ headless: process.env.ROULETTE_HEADED !== '1', ...options });
     let page;
     const messages = [];
@@ -47,6 +53,15 @@ try {
       page.on('pageerror', (error) => errors.push(String(error)));
       page.on('console', (message) => {
         if (['error', 'warning'].includes(message.type()) && messages.length < 25) messages.push(message.text());
+        // External requests (Google Fonts, ...) are blocked on purpose; anything else is a failure.
+        const blockedExternal = /^Failed to load resource/.test(message.text()) && !message.location().url.startsWith(url);
+        if (message.type() === 'error' && !blockedExternal) errors.push(`console.error: ${message.text()} @ ${message.location().url}`);
+      });
+      page.on('requestfailed', (request) => {
+        // Chromium cancels in-flight <audio preload=metadata> fetches (net::ERR_ABORTED) once metadata is
+        // read or on reload; this static test server has no Range support. Benign, so ignore audio only.
+        const benignMediaAbort = /\/audio\/[\w-]+\.mp3$/.test(request.url()) && request.failure()?.errorText === 'net::ERR_ABORTED';
+        if (request.url().startsWith(url) && !benignMediaAbort) errors.push(`request failed: ${request.url()} ${request.failure()?.errorText}`);
       });
       await page.route('**/*', (route) => route.request().url().startsWith(url) ? route.continue() : route.abort());
       if (process.env.ROULETTE_RENDERER !== 'webgpu') {
@@ -61,12 +76,19 @@ try {
           return context;
         };
       });
-      const wasm = page.waitForResponse((result) => result.url() === url + 'wasm/russian_roulette_wasm_bg.wasm');
-      await page.goto(url);
-      assert.equal((await wasm).status(), 200);
-      const start = page.getByRole('button', { name: 'ENTER CHAMBER' });
-      await start.waitFor();
+      const wasm = page.waitForResponse((result) => result.url().endsWith('.wasm'));
+      await page.goto(url + '?e2e');
+      const wasmResponse = await wasm;
+      assert.equal(wasmResponse.status(), 200);
+      // The WASM must come from the content-hashed asset recorded at build time.
+      assert.equal(wasmResponse.url(), url + info.wasm);
+      assert.match(info.wasm, /^assets\/russian_roulette_wasm_bg-[\w-]{8,}\.wasm$/);
+      assert.equal(wasmResponse.headers()['content-type'], 'application/wasm');
+      // Disabled with "Loading rules engine…" until coreStatus === 'ready'.
+      const start = page.getByRole('button', { name: 'ENTER CLUB' });
+      await start.waitFor({ timeout: 30_000 });
       assert.ok(await start.isEnabled());
+      assert.equal(await page.getByText('RULES ENGINE FAILED').count(), 0);
       const branch = process.env.ROULETTE_BRANCH === 'CLASSIC' ? 'CLASSIC' : 'REVAMPED';
       if (branch === 'CLASSIC') {
         await page.getByRole('tab', { name: 'CLASSIC', exact: true }).click();
@@ -78,9 +100,9 @@ try {
         assert.ok(await page.evaluate(() => document.createElement('canvas').getContext('webgl2') !== null),
           `${name} did not expose WebGL 2 in this environment`);
       }
-      const expected = await page.evaluate(async ({ base, branch }) => {
-        const core = await import(base + 'wasm/russian_roulette_wasm.js');
-        await core.default();
+      const expected = await page.evaluate(async ({ base, branch, glue, wasmAsset }) => {
+        const core = await import(base + glue);
+        await core.default({ module_or_path: base + wasmAsset });
         const seed = Array.from({ length: 99 }, (_, i) => i + 1).find(candidate => {
           const round = core.create_round({ branch, difficulty: 'NORMAL', seed: candidate });
           return !round.chambers[0].isLive;
@@ -95,8 +117,16 @@ try {
           return original.call(this, target);
         };
         return out.liveCount;
-      }, { base: url, branch });
+      }, { base: url, branch, glue: info.glue, wasmAsset: info.wasm });
       await start.click();
+      // The match opens in the club (EXPLORING); sit at the table through the ?e2e hook.
+      await page.waitForFunction(() => window.__rrE2E, undefined, { timeout: 45_000 });
+      const gameStateIs = (state) => page.waitForFunction(
+        (expected) => document.querySelector('[data-gamestate]')?.dataset.gamestate === expected,
+        state, { timeout: 60_000, polling: 100 });
+      await gameStateIs('EXPLORING');
+      await page.evaluate(() => window.__rrE2E.enterTable());
+      await gameStateIs('PLAYER_TURN');
       const self = page.getByText('SHOOT SELF', { exact: true });
       await self.waitFor({ timeout: 45_000, state: 'attached' });
       assert.equal(await page.locator('canvas').count(), 1);
@@ -117,10 +147,64 @@ try {
       if (process.env.ROULETTE_RENDERER === 'webgpu') {
         assert.ok(await page.evaluate(() => window.testRendererContexts.includes('webgpu')));
       }
+      // --- Save / Continue: a checkpoint was written when the turn started again after the blank self-shot.
+      const readSave = () => page.evaluate(() => JSON.parse(localStorage.getItem('rr_save_v1') ?? 'null'));
+      await page.waitForFunction(() => {
+        const save = JSON.parse(localStorage.getItem('rr_save_v1') ?? 'null');
+        return save && save.match.chambers.filter(c => !c.isSpent).length === 5;
+      }, undefined, { timeout: 20_000 });
+      const saved = await readSave();
+      assert.equal(saved.schema, 1);
+      assert.equal(saved.core.fingerprint, info.fingerprint);
+      assert.equal(saved.match.turn, 'player');
       await page.reload();
-      await start.waitFor();
+      const cont = page.getByRole('button', { name: 'CONTINUE' });
+      await cont.waitFor({ timeout: 30_000 });
+      assert.match(await page.getByTestId('save-summary').innerText(), new RegExp(branch));
+      assert.equal(await page.getByRole('button', { name: 'ENTER CLUB' }).count(), 0);
+      await page.waitForFunction(() => !document.querySelector('button[aria-busy="true"]'), undefined, { timeout: 30_000 });
+      await cont.click();
+      // Resumes at the table (no club walk) at the start of the saved turn with the same cylinder.
+      await page.getByText('SHOOT SELF', { exact: true }).waitFor({ timeout: 90_000, state: 'attached' });
+      await page.waitForFunction(() =>
+        [...document.querySelectorAll('span')].some(el => el.textContent === 'CYLINDER' && el.parentElement.textContent === 'CYLINDER5'),
+        undefined, { timeout: 30_000 });
+      const resumed = await readSave();
+      assert.deepEqual(resumed.match.chambers, saved.match.chambers);
+      assert.equal(resumed.match.player.health, saved.match.player.health);
+      assert.deepEqual(resumed.match.player.items, saved.match.player.items);
+
+      // --- Daily Chamber: fixed seed, HARD + REVAMPED, same cylinder as create_round(dailySeed).
+      await page.reload();
+      await cont.waitFor({ timeout: 30_000 });
+      await page.getByRole('button', { name: 'DAILY CHAMBER' }).click();
+      const key = utcDateKey(Date.now());
+      assert.equal(await page.getByTestId('daily-date').innerText(), key);
+      await page.getByRole('button', { name: 'PLAY DAILY CHAMBER' }).click();
+      await page.getByRole('button', { name: 'DISCARD & START' }).click(); // a save existed
+      await page.waitForFunction(() => window.__rrE2E, undefined, { timeout: 90_000 });
+      for (let attempt = 0; attempt < 90; attempt++) {
+        await page.evaluate(() => window.__rrE2E.enterTable());
+        const ready = await page.evaluate(() => JSON.parse(localStorage.getItem('rr_save_v1') ?? 'null')?.match.daily != null);
+        if (ready) break;
+        await page.waitForTimeout(1000);
+      }
+      const daily = await readSave();
+      assert.deepEqual(daily.match.daily, { key, official: true });
+      assert.equal(daily.match.difficulty, 'HARD');
+      assert.equal(daily.match.branch, 'REVAMPED');
+      assert.equal(daily.match.initialSeed, dailySeed(key));
+      const dailyCylinder = await page.evaluate(async ({ base, glue, wasmAsset, seed }) => {
+        const core = await import(base + glue);
+        await core.default({ module_or_path: base + wasmAsset });
+        return core.create_round({ branch: 'REVAMPED', difficulty: 'HARD', seed }).chambers.map(c => c.isLive);
+      }, { base: url, glue: info.glue, wasmAsset: info.wasm, seed: dailySeed(key) });
+      assert.deepEqual(daily.match.chambers.map(c => c.isLive), dailyCylinder);
+      assert.equal(await page.evaluate(() => Object.keys(JSON.parse(localStorage.getItem('rr_daily_v1')).attempts).length), 1);
+      await page.reload();
+      await cont.waitFor({ timeout: 30_000 });
       assert.deepEqual(errors, []);
-      console.log(`${name} ${browser.version()} passed subpath, WASM, gameplay and reload checks`);
+      console.log(`${name} ${browser.version()} passed subpath, hashed WASM, gameplay, console and reload checks`);
     } catch (error) {
       console.error(name, messages, await page?.locator('body').innerText().catch(() => ''));
       throw error;

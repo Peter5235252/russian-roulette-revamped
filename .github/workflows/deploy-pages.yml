@@ -18,39 +18,45 @@ concurrency:
 
 jobs:
   build:
-    name: Build browser version
+    name: Test and build browser version
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - name: Check out source
         uses: actions/checkout@v7
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
+      - name: Set up toolchain (Node 24, Rust + wasm32, wasm-bindgen, npm ci)
+        uses: ./.github/actions/setup-wasm-toolchain
 
-      - name: Set up Rust with the browser target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
+      - name: Rust tests (game core, WASM boundary, launcher)
+        run: cargo test --locked --workspace
 
-      - name: Install the matching wasm-bindgen CLI
-        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Type-check
+        run: npm run lint
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Dialogue tests
+        run: npm run test:dialogue
 
-      - name: Check types and native rules
-        run: |
-          npm run lint
-          cargo test --locked -p russian-roulette-game-core
+      - name: Save, stats, daily-seed and tutorial tests
+        run: npm run test:progress
 
-      - name: Build static site
+      - name: Build the WASM rules engine from the Rust sources
+        run: npm run build:wasm
+
+      - name: Build static site (hashed WASM asset, Pages subpath)
         run: npm run build:pages
 
-      - name: Exercise compiled game rules
+      - name: Exercise the compiled game rules in dist
         run: npm run test:wasm
+
+      - name: Balance simulation smoke run (quick, no item sweep)
+        run: node scripts/balance-sim.mjs --quick --no-ablation --matches 150
+
+      - name: Install Chromium for the browser smoke test
+        run: npx playwright install --with-deps chromium
+
+      - name: Browser smoke test (served under /russian-roulette-revamped/)
+        run: npm run test:browser
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
