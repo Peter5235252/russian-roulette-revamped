@@ -134,6 +134,37 @@ try {
       assert.match(await count.innerText(), /6/);
       const totals = count.locator('..');
       assert.match(await totals.innerText(), new RegExp('LIVE\\s+' + expected));
+      // --- GPU loss recovery: simulate a lost device / GL context mid-match; the renderer and canvas are rebuilt
+      // from scratch and the match (state, cylinder, HUD) is untouched.
+      const rendererInfo = () => page.evaluate(() => window.__rrE2E.rendererInfo());
+      const loseAndRecover = async (expectBackend) => {
+        const before = await rendererInfo();
+        const cylinderBefore = await count.locator('..').innerText();
+        await page.evaluate(() => window.__rrE2E.loseDevice());
+        await page.waitForFunction((n) => {
+          const i = window.__rrE2E.rendererInfo();
+          return i && i.recoveries > n && !i.switching && i.backend !== 'none';
+        }, before.recoveries, { timeout: 120_000, polling: 200 });
+        const after = await rendererInfo();
+        assert.equal(after.backend, expectBackend, 'rebuilt on the expected backend');
+        assert.equal(after.canvasCount, 1, 'old canvas was removed');
+        assert.equal(after.contextLost, false);
+        // The rebuilt renderer keeps drawing frames.
+        await page.waitForFunction((frames) => window.__rrE2E.rendererInfo().frames > frames + 5, after.frames, { timeout: 30_000 });
+        assert.equal(await page.locator('[data-gamestate]').getAttribute('data-gamestate'), 'PLAYER_TURN');
+        assert.equal(await count.locator('..').innerText(), cylinderBefore);
+        assert.equal(await page.getByText('SHOOT SELF', { exact: true }).count(), 1);
+        return after;
+      };
+      if (process.env.ROULETTE_RENDERER === 'webgpu') {
+        // Loss 1: destroyed device -> fresh WebGPU. Loss 2 (same session): falls back to WebGL 2.
+        await loseAndRecover('webgpu');
+        await loseAndRecover('webgl2');
+        await page.getByTestId('renderer-notice').waitFor({ timeout: 10_000 });
+      } else {
+        await loseAndRecover('webgl2');
+        await loseAndRecover('webgl2');
+      }
       await self.evaluate((element) => element.click());
       await page.waitForFunction(() =>
         [...document.querySelectorAll('span')].some(el => el.textContent === 'CYLINDER' && el.parentElement.textContent === 'CYLINDER5'),

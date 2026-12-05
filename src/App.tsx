@@ -38,6 +38,7 @@ import {
   vibrateGamepad,
 } from "./controller";
 import { isWebGPUSupported } from "./renderers/webgpuSupport";
+import { RENDERER_NOTICE_EVENT } from "./renderers/sessionFallback";
 
 // Heavy screens are split out of the entry chunk: the menu paints first and the
 // 3D arena (three.js, club, audio synths) streams in while the player reads it.
@@ -185,12 +186,37 @@ export default function App() {
   // sit down through this hook. It is only registered when the URL asks for it.
   useEffect(() => {
     if (!new URLSearchParams(window.location.search).has("e2e")) return;
-    const hook = { enterTable: () => enterTableFromExploration() };
+    type RendererHook = { loseDevice: () => void; info: () => Record<string, unknown> };
+    const renderer = () => (window as unknown as { __rrE2ERenderer?: RendererHook }).__rrE2ERenderer;
+    const hook = {
+      enterTable: () => enterTableFromExploration(),
+      /** Simulates a GPU device / GL context loss on the live renderer. */
+      loseDevice: () => renderer()?.loseDevice(),
+      rendererInfo: () => renderer()?.info() ?? null,
+    };
     (window as unknown as { __rrE2E?: typeof hook }).__rrE2E = hook;
     return () => {
       delete (window as unknown as { __rrE2E?: typeof hook }).__rrE2E;
     };
   }, [enterTableFromExploration]);
+
+  // Small non-blocking notice when the renderer was rebuilt or fell back after a GPU loss.
+  const [rendererNotice, setRendererNotice] = useState<string | null>(null);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onNotice = (event: Event) => {
+      const message = (event as CustomEvent<{ message?: string }>).detail?.message;
+      if (!message) return;
+      setRendererNotice(message);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => setRendererNotice(null), 7000);
+    };
+    window.addEventListener(RENDERER_NOTICE_EVENT, onNotice);
+    return () => {
+      window.removeEventListener(RENDERER_NOTICE_EVENT, onNotice);
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
 
   const [showDeathScreen, setShowDeathScreen] = useState(false);
   const [selectedItemIndex, setSelectedItemIndex] = useState(0);
@@ -754,6 +780,17 @@ export default function App() {
           )}
         </AnimatePresence>
       </Suspense>
+
+      {rendererNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="renderer-notice"
+          className="fixed bottom-3 left-3 z-[90] max-w-xs pointer-events-none border border-red-900/70 bg-black/80 px-3 py-2 font-mono text-[10px] uppercase tracking-wider text-neutral-300"
+        >
+          {rendererNotice}
+        </div>
+      )}
 
       {/* Persistently mounted 3D Arena World — compiled once per session so Menu/Death never recompile WGSL or GLSL shaders */}
       {arenaMounted && (

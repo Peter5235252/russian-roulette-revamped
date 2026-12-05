@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'motion/react';
 import { X, Monitor, Sparkles, Volume2, Gamepad2, Cpu, AlertTriangle, Smartphone, Accessibility } from 'lucide-react';
+import { clearSessionWebGLFallback, isSessionWebGLFallback, RENDERER_NOTICE_EVENT } from '../renderers/sessionFallback';
 import { CustomSelect, SelectOption } from './CustomSelect';
 import { IndustrialScrollArea } from './IndustrialScrollArea';
 import { replayTutorial, skipTutorialNow, useTutorial } from '../progress/useTutorial';
@@ -38,7 +39,7 @@ import {
   type ComfortPreset,
 } from '../settings/accessibility';
 import { Difficulty } from '../types';
-import { isWebGPUSupported } from '../renderers/RendererManager';
+import { isWebGPUSupported } from '../renderers/webgpuSupport';
 
 interface SettingsPanelProps {
   difficulty?: Difficulty;
@@ -336,7 +337,14 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
     });
   }, []);
 
-  const isWebGLActive = !isWebGpuSupportedOnHardware || graphicsBackend === 'webgl';
+  // The automatic session fallback (after a GPU loss) also counts as "WebGL active", whatever the stored choice says.
+  const [, bumpRendererNotice] = useState(0);
+  useEffect(() => {
+    const onNotice = () => bumpRendererNotice(n => n + 1);
+    window.addEventListener(RENDERER_NOTICE_EVENT, onNotice);
+    return () => window.removeEventListener(RENDERER_NOTICE_EVENT, onNotice);
+  }, []);
+  const isWebGLActive = !isWebGpuSupportedOnHardware || graphicsBackend === 'webgl' || isSessionWebGLFallback();
 
   useEffect(() => {
     return subscribeControllerSettings(s => {
@@ -661,6 +669,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                       aria-pressed={!isWebGLActive}
                       onClick={() => {
                         if (isWebGpuSupportedOnHardware && isWebGLActive) {
+                          clearSessionWebGLFallback();
                           setGraphicsBackend('webgpu');
                           setControllerSettings({ graphicsBackend: 'webgpu' });
                         }

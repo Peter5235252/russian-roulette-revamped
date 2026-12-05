@@ -91,6 +91,10 @@ import { ControllerGlyph, getControllerGlyphHtml } from './ControllerGlyph';
 import {
   createWebGPURenderer,
   isWebGPUSupported,
+  isSessionWebGLFallback,
+  fallbackToWebGLForSession,
+  registerDeviceLoss,
+  type RendererLossInfo,
 } from '../renderers/RendererManager';
 import {
   estimateRoughHardwareProfile,
@@ -4480,10 +4484,12 @@ export function Arena3D({
 
     // Subscribe to settings changes synchronously so cleanup can unsubscribe without leaks
     const unsubscribeSettings = subscribeControllerSettings((updatedSettings) => {
-      const nextTargetWebGL = !checkWebGpuSupported || updatedSettings.graphicsBackend === 'webgl';
-      if (hasCompletedInitialInit && nextTargetWebGL !== desiredWebGL) {
+      const nextTargetWebGL = !checkWebGpuSupported || updatedSettings.graphicsBackend === 'webgl' || isSessionWebGLFallback();
+      // A missing renderer (lost, rebuild failed) always needs a rebuild, even when the chosen backend did not change.
+      const rendererMissing = !renderer && !isBackendSwitching;
+      if (hasCompletedInitialInit && (nextTargetWebGL !== desiredWebGL || rendererMissing)) {
         desiredWebGL = nextTargetWebGL;
-        void switchRenderingBackend(nextTargetWebGL);
+        void switchRenderingBackend(nextTargetWebGL, rendererMissing);
       }
 
       const nextGKey = computeGraphicsSettingsKey(updatedSettings);
@@ -4986,7 +4992,7 @@ export function Arena3D({
           queueSubtitleSequence([
             {
               speaker: 'YOU',
-              text: "Pockets are dry. Loot a dropped revolver off the floor.",
+              text: "Pockets are empty. Find a dropped revolver.",
               durationMs: 2600,
             },
           ]);
@@ -5039,7 +5045,7 @@ export function Arena3D({
           queueSubtitleSequence([
             {
               speaker: 'YOU',
-              text: "Click—dry cylinder. Grab spare rounds from a dropped revolver!",
+              text: "Click. Dry. Grab rounds off a dropped revolver!",
               durationMs: 2600,
             },
           ]);
@@ -5225,7 +5231,7 @@ export function Arena3D({
         const remaining = clubEnv.hostiles.filter((x) => x.alive).length;
         if (remaining === 0 && !escAllClearSubShown) {
           escAllClearSubShown = true;
-          queueSubtitleSequence([{ speaker: 'YOU', text: "Last one's down. Out the loading exit—now.", durationMs: 3400 }]);
+          queueSubtitleSequence([{ speaker: 'YOU', text: "That's the last one. Out the loading exit. Now!", durationMs: 3400 }]);
         }
       }
     };
@@ -5301,8 +5307,8 @@ export function Arena3D({
               {
                 speaker: 'YOU',
                 text: escCasePicked
-                  ? "Six in the wheel, twelve loose rounds in my coat. Make every shot count."
-                  : "Six in the cylinder, twelve spare rounds. Grab the sixty grand off the crate.",
+                  ? "Six in the wheel, twelve loose in my coat. Make 'em count."
+                  : "Six in the cylinder, twelve spare. Now the sixty grand off the crate.",
                 durationMs: 3200,
               },
             ]);
@@ -5321,7 +5327,7 @@ export function Arena3D({
             queueSubtitleSequence([
               {
                 speaker: 'YOU',
-                text: `Stripped +${gained} live rounds from his revolver.`,
+                text: `Got +${gained} live rounds off his revolver.`,
                 durationMs: 2200,
               },
             ]);
@@ -5349,10 +5355,10 @@ export function Arena3D({
                 {
                   speaker: 'YOU',
                   text: !escGunPicked && !escCasePicked
-                    ? "Grab the revolver and the sixty grand before stepping out."
+                    ? "Revolver and the sixty grand. Then out."
                     : !escGunPicked
-                      ? "Not walking out there unarmed. Grab the revolver."
-                      : "Not leaving sixty grand behind. Grab the briefcase.",
+                      ? "Not going out there unarmed. Get the revolver."
+                      : "Not leaving sixty grand behind. Get the briefcase.",
                   durationMs: 2800,
                 },
               ]);
@@ -5367,7 +5373,7 @@ export function Arena3D({
           if (target.interactType === 'EXIT_DOORS') {
             if (!escCasePicked || !escGunPicked) {
               playTapSound();
-              queueSubtitleSequence([{ speaker: 'YOU', text: "Grab the revolver and the cash first.", durationMs: 2600 }]);
+              queueSubtitleSequence([{ speaker: 'YOU', text: "Revolver and cash first. Move.", durationMs: 2600 }]);
               return;
             }
             const aliveLeft = clubEnv.hostiles.filter((h) => h.alive).length;
@@ -5376,7 +5382,7 @@ export function Arena3D({
               queueSubtitleSequence([
                 {
                   speaker: 'YOU',
-                  text: `Can't turn my back on them—${aliveLeft} ${aliveLeft === 1 ? 'gunman' : 'gunmen'} still standing.`,
+                  text: `Can't turn my back. ${aliveLeft} ${aliveLeft === 1 ? 'gunman' : 'gunmen'} still standing.`,
                   durationMs: 2600,
                 },
               ]);
@@ -5393,13 +5399,13 @@ export function Arena3D({
           if (target.interactType === 'CAR_DOOR') {
             if (!escCasePicked || !escGunPicked) {
               playTapSound();
-              queueSubtitleSequence([{ speaker: 'YOU', text: "Grab the revolver and the briefcase first.", durationMs: 2600 }]);
+              queueSubtitleSequence([{ speaker: 'YOU', text: "Revolver and briefcase first. Move.", durationMs: 2600 }]);
               return;
             }
             const aliveLeft = clubEnv.hostiles.filter((h) => h.alive).length;
             if (aliveLeft > 0) {
               playTapSound();
-              queueSubtitleSequence([{ speaker: 'YOU', text: "Clear everyone inside first.", durationMs: 2400 }]);
+              queueSubtitleSequence([{ speaker: 'YOU', text: "Gotta clear the room first.", durationMs: 2400 }]);
               return;
             }
             escapeStage = 'ENTERING_CAR';
@@ -6021,6 +6027,11 @@ export function Arena3D({
     let hasCompletedInitialInit = false;
     let isBackendSwitching = false;
     let pendingSwitchTargetWebGL: boolean | null = null;
+    let pendingSwitchForce = false;
+    let abortActiveSwitch: ((reason: Error) => void) | null = null;
+    // Device / context loss that arrived before the first init finished; recovered right after it.
+    let lossBeforeInit: RendererLossInfo | null = null;
+    const e2eRenderer = { frames: 0, recoveries: 0, loseDevice: () => {}, info: () => ({}) as Record<string, unknown> };
     let needsPausedRedraw = false;
     let pausePerfAt: number | null = isPausedRef.current ? performance.now() : null;
     let pauseDateAt: number | null = isPausedRef.current ? Date.now() : null;
@@ -6831,10 +6842,10 @@ export function Arena3D({
                 {
                   speaker: 'YOU',
                   text: !escGunPicked && !escCasePicked
-                    ? "Grab the revolver and the sixty grand before stepping out."
+                    ? "Revolver and the sixty grand. Then out."
                     : !escGunPicked
-                      ? "Not walking out there unarmed. Grab the revolver."
-                      : "Grab the sixty grand off the crate first.",
+                      ? "Not going out there unarmed. Get the revolver."
+                      : "Sixty grand off the crate first.",
                   durationMs: 2600,
                 },
               ]);
@@ -6858,7 +6869,7 @@ export function Arena3D({
             queueSubtitleSequence([
               {
                 speaker: 'RIVAL DEALER',
-                text: "He iced the boss and took the case! Cut the lights—drop this bastard!",
+                text: "He iced the boss and took the case! Kill the lights! Drop him!",
                 durationMs: 4400,
               },
             ]);
@@ -11587,7 +11598,7 @@ export function Arena3D({
         if (escapeStage === 'PUT_GUN_DOWN') {
           if (!escIntroSub && stT >= 0.04) {
             escIntroSub = true;
-            queueSubtitleSequence([{ speaker: 'YOU', text: "He's down. Stand up, take the gun and the cash.", durationMs: 2400 }]);
+            queueSubtitleSequence([{ speaker: 'YOU', text: "He's down. Up. Take the gun and the cash.", durationMs: 2400 }]);
           }
           const p = smooth(0.05, 0.68, stT);
           const fromPos = escapeGunStartPos.y < 0.45
@@ -11656,7 +11667,7 @@ export function Arena3D({
             fpStepIsRight = true;
             escapeStage = 'ON_FOOT';
             setEscapeStageUi('ON_FOOT');
-            queueSubtitleSequence([{ speaker: 'YOU', text: "Grab the revolver and the cash before stepping out.", durationMs: 3200 }]);
+            queueSubtitleSequence([{ speaker: 'YOU', text: "Gun and cash first. Then out.", durationMs: 3200 }]);
           }
         } else if (escapeStage === 'ON_FOOT') {
           if (escCombatDead) {
@@ -11754,8 +11765,8 @@ export function Arena3D({
               {
                 speaker: 'YOU',
                 text: escGunPicked
-                  ? "Briefcase in my left, revolver in my right. Out through the club."
-                  : "Sixty grand secured. Now grab the revolver before stepping out.",
+                  ? "Briefcase left, revolver right. Out through the club."
+                  : "Sixty grand, got it. Revolver next. Then out.",
                 durationMs: 3200,
               },
             ]);
@@ -11809,7 +11820,7 @@ export function Arena3D({
             fpPitch = -0.22;
             escapeStage = 'IN_CAR_OFF';
             setEscapeStageUi('IN_CAR_OFF');
-            queueSubtitleSequence([{ speaker: 'YOU', text: "Turn the key. Let's disappear.", durationMs: 2600 }]);
+            queueSubtitleSequence([{ speaker: 'YOU', text: "Turn the key. Let's get out of here.", durationMs: 2600 }]);
           }
         } else if (escapeStage === 'IN_CAR_OFF') {
           clubEnv.carDriverDoorPivot.rotation.y = 0;
@@ -12661,6 +12672,7 @@ export function Arena3D({
         } catch {}
       }
 
+      e2eRenderer.frames += 1;
       // Render with Advanced Pipeline (GTAO + SSR + Motion Blur + Spatial Upscaling)
       if (advancedPipeline) {
         const recoilKick = (Math.abs(ar.cameraKickPitch || 0) + Math.abs(ar.cameraKickRoll || 0)) * getShakeScale();
@@ -12804,7 +12816,17 @@ export function Arena3D({
             });
             mirrorReflectorMesh.material = mirrorReflectorMat;
           }
-        } else if (!mirrorReflectorNode) {
+        } else if (!mirrorReflectorNode || isBackendRecompile) {
+          if (mirrorReflectorNode) {
+            // Rebuild from a clean slate: the old reflector owns a render target on the previous device.
+            try { mirrorReflectorNode.dispose?.(); } catch (e) {}
+            try {
+              if (mirrorReflectorNode.target && mirrorReflectorMesh.children.includes(mirrorReflectorNode.target)) {
+                mirrorReflectorMesh.remove(mirrorReflectorNode.target);
+              }
+            } catch (e) {}
+            mirrorReflectorNode = null;
+          }
           try {
             mirrorReflectorNode = reflector({ resolutionScale: 0.5, bounces: false });
             const reflMat = new MeshBasicNodeMaterial();
@@ -13175,15 +13197,21 @@ export function Arena3D({
       restoreStagedScene();
     };
 
-    const switchRenderingBackend = async (targetWebGL: boolean) => {
+    const switchRenderingBackend = async (targetWebGL: boolean, force = false): Promise<void> => {
       if (isCancelled || !hasCompletedInitialInit) return;
       if (isBackendSwitching) {
         pendingSwitchTargetWebGL = targetWebGL;
+        pendingSwitchForce = pendingSwitchForce || force;
         return;
       }
-      if (targetWebGL === activeIsWebGLSession) return;
+      if (!force && targetWebGL === activeIsWebGLSession) return;
 
       isBackendSwitching = true;
+      // A failed earlier attempt leaves the error latched, which freezes the render loop and blocks queued switches.
+      if (webGpuErrorRef.current) {
+        setWebGpuError(null);
+        webGpuErrorRef.current = null;
+      }
       const switchStart = performance.now();
       const targetLabel = targetWebGL ? 'WEBGL 2.0 · GLSL' : 'WEBGPU · WGSL';
       const reportSwitchProgress = (stage: string, progress: number, compiled = 0, total = 0) => {
@@ -13198,6 +13226,8 @@ export function Arena3D({
         });
       };
 
+      const aborted = new Promise<never>((_, reject) => { abortActiveSwitch = reject; });
+      aborted.catch(() => {});
       try {
         reportSwitchProgress('SWITCHING RENDER BACKEND', 4, 0, 0);
         await yieldToMain();
@@ -13229,7 +13259,13 @@ export function Arena3D({
         container.appendChild(nextCanvas);
 
         try {
-          const r = await createWebGPURenderer(nextCanvas, { forceWebGL: targetWebGL });
+          // After a loss, probe the adapter again instead of trusting the cached pre-crash answer.
+          if (force) {
+            const recheck = await isWebGPUSupported(true);
+            checkWebGpuSupported = recheck.supported;
+            if (!recheck.supported) targetWebGL = true;
+          }
+          const r = await createWebGPURenderer(nextCanvas, { forceWebGL: targetWebGL, recheck: force, onLost: handleRendererLost });
           if (isCancelled) {
             try { r.dispose(); } catch {}
             nextCanvas.remove();
@@ -13244,7 +13280,11 @@ export function Arena3D({
             return;
           }
 
-          await configureRendererAndCompileShaders(r, resolvedWebGL, true, reportSwitchProgress);
+          await Promise.race([
+            configureRendererAndCompileShaders(r, resolvedWebGL, true, reportSwitchProgress),
+            aborted,
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Shader compilation timed out')), 180000)),
+          ]);
           if (isCancelled) {
             disposeActiveRendererStack();
             nextCanvas.remove();
@@ -13255,9 +13295,12 @@ export function Arena3D({
           nextCanvas.style.inset = '';
           nextCanvas.style.opacity = '1';
           nextCanvas.style.pointerEvents = '';
-          if (activeCanvas.parentNode === container) {
-            activeCanvas.replaceWith(nextCanvas);
+          const retiredCanvas = activeCanvas;
+          if (retiredCanvas.parentNode === container) {
+            retiredCanvas.replaceWith(nextCanvas);
           }
+          // Release the old drawing buffer and its GPU context right away.
+          try { retiredCanvas.width = 0; retiredCanvas.height = 0; } catch {}
           activeCanvas = nextCanvas;
           (canvasRef as React.MutableRefObject<HTMLCanvasElement | null>).current = nextCanvas;
 
@@ -13271,25 +13314,77 @@ export function Arena3D({
         } catch (err: any) {
           nextCanvas.remove();
           if (isCancelled) return;
+          if (!targetWebGL && checkWebGpuSupported) {
+            // WebGPU would not come back: pin the session to WebGL 2 and try that instead of staying black.
+            console.warn('WebGPU rebuild failed, falling back to WebGL 2:', err);
+            fallbackToWebGLForSession('WebGPU could not restart. Switched to WebGL 2 for this session.');
+            desiredWebGL = true;
+            pendingSwitchTargetWebGL = true;
+            pendingSwitchForce = true;
+            return;
+          }
           console.error('Backend switch failed:', err);
-          const errMessage = err?.message || 'Failed to switch rendering backend.';
+          const errMessage = force
+            ? 'The GPU crashed and the graphics could not be restarted. Reload the page, or restart the browser if it keeps happening.'
+            : (err?.message || 'Failed to switch rendering backend.');
           setWebGpuError(errMessage);
           webGpuErrorRef.current = errMessage;
           onCompileErrorRef.current?.(errMessage);
         }
       } finally {
         isBackendSwitching = false;
+        abortActiveSwitch = null;
         if (pendingSwitchTargetWebGL !== null && !isCancelled && !webGpuErrorRef.current) {
           const queuedTarget = pendingSwitchTargetWebGL;
+          const queuedForce = pendingSwitchForce;
           pendingSwitchTargetWebGL = null;
-          if (queuedTarget !== activeIsWebGLSession) {
-            void switchRenderingBackend(queuedTarget);
+          pendingSwitchForce = false;
+          if (queuedForce || queuedTarget !== activeIsWebGLSession) {
+            void switchRenderingBackend(queuedTarget, queuedForce);
           }
         } else {
           pendingSwitchTargetWebGL = null;
+          pendingSwitchForce = false;
         }
       }
     };
+
+    // GPU device / GL context lost: tear the renderer and canvas down and rebuild (WebGL 2 after a repeat or unexpected WebGPU loss).
+    // The scene graph and all game state live outside the renderer, so the match carries on after the rebuild.
+    const handleRendererLost = (info: RendererLossInfo, lostRenderer?: any) => {
+      if (isCancelled) return;
+      if (lostRenderer && renderer && lostRenderer !== renderer) return; // stale renderer from an earlier backend
+      if (!hasCompletedInitialInit) {
+        lossBeforeInit = info;
+        return;
+      }
+      if (isBackendSwitching && abortActiveSwitch) {
+        // The replacement renderer died while compiling: unblock the switch, it retries on WebGL 2.
+        registerDeviceLoss(info);
+        abortActiveSwitch(new Error(`Device lost during switch (${info.reason})`));
+        return;
+      }
+      const useWebGL = registerDeviceLoss(info) || !checkWebGpuSupported;
+      e2eRenderer.recoveries += 1;
+      desiredWebGL = useWebGL;
+      void switchRenderingBackend(useWebGL, true);
+    };
+
+    e2eRenderer.loseDevice = () => { try { renderer?.__rrLoseDevice?.(); } catch {} };
+    e2eRenderer.info = () => ({
+      backend: renderer ? (renderer.backend?.isWebGLBackend === true ? 'webgl2' : 'webgpu') : 'none',
+      frames: e2eRenderer.frames,
+      recoveries: e2eRenderer.recoveries,
+      switching: isBackendSwitching,
+      canvasCount: container.querySelectorAll('canvas').length,
+      contextLost: (() => {
+        try { return renderer?.backend?.gl?.isContextLost?.() ?? false; } catch { return false; }
+      })(),
+      gpuErrors: (window as any).__rrGpuErrors ?? [],
+    });
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('e2e')) {
+      (window as any).__rrE2ERenderer = e2eRenderer;
+    }
 
     const runInitAndCompileShaders = async () => {
       const startTime = performance.now();
@@ -13322,11 +13417,11 @@ export function Arena3D({
         if (isCancelled) return;
 
         checkWebGpuSupported = check.supported;
-        const targetWebGL = !check.supported || ctrlSettings.graphicsBackend === 'webgl';
+        const targetWebGL = !check.supported || ctrlSettings.graphicsBackend === 'webgl' || isSessionWebGLFallback();
         desiredWebGL = targetWebGL;
         backendLabel = targetWebGL ? 'WEBGL 2.0 · GLSL' : 'WEBGPU · WGSL';
 
-        const r = await createWebGPURenderer(activeCanvas, { forceWebGL: targetWebGL });
+        const r = await createWebGPURenderer(activeCanvas, { forceWebGL: targetWebGL, onLost: handleRendererLost });
         if (isCancelled) {
           try { r.dispose(); } catch (e) {}
           return;
@@ -13368,7 +13463,11 @@ export function Arena3D({
         lastRawFrameTime = performance.now();
         needsPausedRedraw = isPausedRef.current;
         animate();
-        if (desiredWebGL !== activeIsWebGLSession && !isCancelled) {
+        if (lossBeforeInit && !isCancelled) {
+          const early = lossBeforeInit;
+          lossBeforeInit = null;
+          handleRendererLost(early);
+        } else if (desiredWebGL !== activeIsWebGLSession && !isCancelled) {
           void switchRenderingBackend(desiredWebGL);
         }
       } catch (err: any) {
@@ -13384,6 +13483,7 @@ export function Arena3D({
     runInitAndCompileShaders();
     return () => {
       isCancelled = true;
+      if ((window as any).__rrE2ERenderer === e2eRenderer) delete (window as any).__rrE2ERenderer;
       pauseTransitionCallbackRef.current = null;
       stopAmbientDrone();
       stopClubMusic();
