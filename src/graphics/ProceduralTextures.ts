@@ -27,6 +27,19 @@ export interface ProceduralTextureSet {
   cloakBumpMap: THREE.CanvasTexture;
   cloakNormalMap: THREE.DataTexture;
   smokeSpriteMap: THREE.CanvasTexture;
+  bloodSplatMap: THREE.CanvasTexture;
+  bloodSplatRoughnessMap: THREE.CanvasTexture;
+  bloodSplatNormalMap: THREE.DataTexture;
+  bloodStreakMap: THREE.CanvasTexture;
+  bloodStreakNormalMap: THREE.DataTexture;
+  clubFloorMap: THREE.CanvasTexture;
+  clubFloorRoughnessMap: THREE.CanvasTexture;
+  clubFloorNormalMap: THREE.DataTexture;
+  facadeWindowMap: THREE.CanvasTexture;
+  facadeWindowEmissiveMap: THREE.CanvasTexture;
+  corrugatedMap: THREE.CanvasTexture;
+  corrugatedNormalMap: THREE.DataTexture;
+  flyerCollageMap: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -596,13 +609,371 @@ export function createProceduralTextureSet(): ProceduralTextureSet {
 
   // 9. Soft Radial Smoke / Dust Mote Sprite (128x128)
   const [smokeCanvas, smokeCtx] = makeCanvas(128, 128);
-  const grad = smokeCtx.createRadialGradient(64, 64, 4, 64, 64, 62);
+  const grad = smokeCtx.createRadialGradient(64, 64, 2, 64, 64, 54);
   grad.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
-  grad.addColorStop(0.35, 'rgba(235, 240, 245, 0.55)');
-  grad.addColorStop(0.7, 'rgba(200, 205, 212, 0.16)');
-  grad.addColorStop(1, 'rgba(180, 185, 192, 0.0)');
+  grad.addColorStop(0.25, 'rgba(255, 255, 255, 0.68)');
+  grad.addColorStop(0.5, 'rgba(245, 248, 250, 0.32)');
+  grad.addColorStop(0.75, 'rgba(235, 240, 245, 0.09)');
+  grad.addColorStop(0.92, 'rgba(225, 230, 236, 0.015)');
+  grad.addColorStop(1, 'rgba(220, 225, 232, 0.0)');
   smokeCtx.fillStyle = grad;
   smokeCtx.fillRect(0, 0, 128, 128);
+
+  // 10. Organic High-Velocity Arterial Blood Spatter Decal (256x256, non-repeating)
+  const [splatColCanvas, splatColCtx] = makeCanvas(256, 256);
+  const [splatHeightCanvas, splatHeightCtx] = makeCanvas(256, 256);
+  const [splatRoughCanvas, splatRoughCtx] = makeCanvas(256, 256);
+  splatColCtx.clearRect(0, 0, 256, 256);
+  splatHeightCtx.fillStyle = '#000000';
+  splatHeightCtx.fillRect(0, 0, 256, 256);
+  splatRoughCtx.fillStyle = '#383838';
+  splatRoughCtx.fillRect(0, 0, 256, 256);
+
+  // Irregular multi-lobe coagulated core (no round circle!)
+  for (let l = 0; l < 11; l++) {
+    const ang = (l / 11) * Math.PI * 2 + (rand() - 0.5) * 0.45;
+    const dist = 6 + rand() * 24;
+    const lx = 128 + Math.cos(ang) * dist;
+    const ly = 128 + Math.sin(ang) * dist;
+    const rx = 20 + rand() * 24;
+    const ry = 14 + rand() * 22;
+
+    splatColCtx.save();
+    splatColCtx.translate(lx, ly);
+    splatColCtx.rotate(ang);
+    splatColCtx.scale(1, ry / rx);
+    const cg = splatColCtx.createRadialGradient(0, 0, 2, 0, 0, rx);
+    cg.addColorStop(0, 'rgba(255, 255, 255, 0.99)');
+    cg.addColorStop(0.62, 'rgba(232, 212, 212, 0.96)');
+    cg.addColorStop(0.88, 'rgba(175, 130, 130, 0.88)');
+    cg.addColorStop(1, 'rgba(140, 90, 90, 0.0)');
+    splatColCtx.fillStyle = cg;
+    splatColCtx.beginPath();
+    splatColCtx.arc(0, 0, rx, 0, Math.PI * 2);
+    splatColCtx.fill();
+    splatColCtx.restore();
+
+    splatHeightCtx.save();
+    splatHeightCtx.translate(lx, ly);
+    splatHeightCtx.rotate(ang);
+    splatHeightCtx.scale(1, ry / rx);
+    const hg = splatHeightCtx.createRadialGradient(0, 0, 2, 0, 0, rx);
+    hg.addColorStop(0, 'rgba(225, 225, 225, 0.95)');
+    hg.addColorStop(0.75, 'rgba(165, 165, 165, 0.78)');
+    hg.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    splatHeightCtx.fillStyle = hg;
+    splatHeightCtx.beginPath();
+    splatHeightCtx.arc(0, 0, rx, 0, Math.PI * 2);
+    splatHeightCtx.fill();
+    splatHeightCtx.restore();
+  }
+
+  // 34 high-velocity radial arterial spines & teardrop tails breaking silhouette organically
+  for (let sp = 0; sp < 34; sp++) {
+    const a = rand() * Math.PI * 2;
+    const len = 36 + rand() * 76;
+    const startR = 14 + rand() * 14;
+    const baseW = 2.4 + rand() * 7.5;
+    const tipX = 128 + Math.cos(a) * (startR + len);
+    const tipY = 128 + Math.sin(a) * (startR + len);
+    const perpX = -Math.sin(a);
+    const perpY = Math.cos(a);
+
+    splatColCtx.fillStyle = sp % 3 === 0 ? 'rgba(235, 220, 220, 0.92)' : 'rgba(250, 240, 240, 0.96)';
+    splatColCtx.beginPath();
+    splatColCtx.moveTo(128 + Math.cos(a) * startR + perpX * baseW, 128 + Math.sin(a) * startR + perpY * baseW);
+    splatColCtx.lineTo(tipX, tipY);
+    splatColCtx.lineTo(128 + Math.cos(a) * startR - perpX * baseW, 128 + Math.sin(a) * startR - perpY * baseW);
+    splatColCtx.closePath();
+    splatColCtx.fill();
+
+    // Terminal teardrop bead at spine end
+    const beadR = 1.6 + rand() * 4.2;
+    splatColCtx.beginPath();
+    splatColCtx.arc(tipX, tipY, beadR, 0, Math.PI * 2);
+    splatColCtx.fill();
+
+    splatHeightCtx.fillStyle = 'rgba(175, 175, 175, 0.85)';
+    splatHeightCtx.beginPath();
+    splatHeightCtx.moveTo(128 + Math.cos(a) * startR + perpX * baseW * 0.8, 128 + Math.sin(a) * startR + perpY * baseW * 0.8);
+    splatHeightCtx.lineTo(tipX, tipY);
+    splatHeightCtx.lineTo(128 + Math.cos(a) * startR - perpX * baseW * 0.8, 128 + Math.sin(a) * startR - perpY * baseW * 0.8);
+    splatHeightCtx.closePath();
+    splatHeightCtx.fill();
+  }
+
+  // Fine detached satellite arterial aerosol droplets
+  for (let d = 0; d < 64; d++) {
+    const a = rand() * Math.PI * 2;
+    const r = 42 + rand() * 76;
+    const dx = 128 + Math.cos(a) * r;
+    const dy = 128 + Math.sin(a) * r;
+    const dr = 1.0 + rand() * 3.8;
+    splatColCtx.save();
+    splatColCtx.translate(dx, dy);
+    splatColCtx.rotate(a);
+    splatColCtx.scale(1.6, 0.78);
+    splatColCtx.fillStyle = 'rgba(240, 225, 225, 0.90)';
+    splatColCtx.beginPath();
+    splatColCtx.arc(0, 0, dr, 0, Math.PI * 2);
+    splatColCtx.fill();
+    splatColCtx.restore();
+
+    splatHeightCtx.fillStyle = 'rgba(160, 160, 160, 0.8)';
+    splatHeightCtx.beginPath();
+    splatHeightCtx.arc(dx, dy, dr, 0, Math.PI * 2);
+    splatHeightCtx.fill();
+  }
+  // Glossy wet dome center vs slightly tackier dried outer rim
+  const wetCoreGrad = splatRoughCtx.createRadialGradient(128, 128, 10, 128, 128, 110);
+  wetCoreGrad.addColorStop(0, 'rgb(12, 12, 12)');
+  wetCoreGrad.addColorStop(0.55, 'rgb(28, 28, 28)');
+  wetCoreGrad.addColorStop(1, 'rgb(96, 96, 96)');
+  splatRoughCtx.fillStyle = wetCoreGrad;
+  splatRoughCtx.fillRect(0, 0, 256, 256);
+
+  // 11. Directional Blood Castoff / Wall-Drip Streak Map (256x256, elongated along Y / V axis)
+  const [streakColCanvas, streakColCtx] = makeCanvas(256, 256);
+  const [streakHeightCanvas, streakHeightCtx] = makeCanvas(256, 256);
+  streakColCtx.clearRect(0, 0, 256, 256);
+  streakHeightCtx.fillStyle = '#000000';
+  streakHeightCtx.fillRect(0, 0, 256, 256);
+
+  // Main angled impact head + heavy tapering streak tails
+  for (let s = 0; s < 14; s++) {
+    const sx = 128 + (rand() - 0.5) * 72;
+    const sy = 36 + rand() * 38;
+    const tailLen = 95 + rand() * 115;
+    const headW = 6 + rand() * 14;
+    const drift = (rand() - 0.5) * 28;
+    const gradS = streakColCtx.createLinearGradient(sx, sy, sx + drift, sy + tailLen);
+    gradS.addColorStop(0, 'rgba(255, 250, 250, 0.98)');
+    gradS.addColorStop(0.55, 'rgba(230, 200, 200, 0.90)');
+    gradS.addColorStop(1, 'rgba(180, 130, 130, 0.0)');
+    streakColCtx.fillStyle = gradS;
+    streakColCtx.beginPath();
+    streakColCtx.moveTo(sx - headW, sy);
+    streakColCtx.quadraticCurveTo(sx + drift * 0.5 - headW * 0.35, sy + tailLen * 0.5, sx + drift, sy + tailLen);
+    streakColCtx.quadraticCurveTo(sx + drift * 0.5 + headW * 0.35, sy + tailLen * 0.5, sx + headW, sy);
+    streakColCtx.closePath();
+    streakColCtx.fill();
+
+    // Rounded impact origin head
+    streakColCtx.fillStyle = 'rgba(255, 250, 250, 0.98)';
+    streakColCtx.beginPath();
+    streakColCtx.arc(sx, sy, headW * 0.95, 0, Math.PI * 2);
+    streakColCtx.fill();
+
+    streakHeightCtx.fillStyle = 'rgba(200, 200, 200, 0.9)';
+    streakHeightCtx.beginPath();
+    streakHeightCtx.arc(sx, sy, headW * 0.9, 0, Math.PI * 2);
+    streakHeightCtx.fill();
+  }
+  for (let d = 0; d < 40; d++) {
+    const dx = 36 + rand() * 184;
+    const dy = 20 + rand() * 216;
+    const dr = 1.2 + rand() * 3.8;
+    streakColCtx.save();
+    streakColCtx.translate(dx, dy);
+    streakColCtx.scale(0.65, 2.1);
+    streakColCtx.fillStyle = 'rgba(240, 225, 225, 0.88)';
+    streakColCtx.beginPath();
+    streakColCtx.arc(0, 0, dr, 0, Math.PI * 2);
+    streakColCtx.fill();
+    streakColCtx.restore();
+  }
+
+  // 12. Sticky Scuffed Underground Club Concrete Floor (512x512)
+  const [clubFlCanvas, clubFlCtx] = makeCanvas(512, 512);
+  const [clubFlRoughCanvas, clubFlRoughCtx] = makeCanvas(512, 512);
+  const [clubFlBumpCanvas, clubFlBumpCtx] = makeCanvas(512, 512);
+  clubFlCtx.fillStyle = '#121116';
+  clubFlCtx.fillRect(0, 0, 512, 512);
+  clubFlRoughCtx.fillStyle = '#c4c4c4';
+  clubFlRoughCtx.fillRect(0, 0, 512, 512);
+  clubFlBumpCtx.fillStyle = '#808080';
+  clubFlBumpCtx.fillRect(0, 0, 512, 512);
+
+  for (let i = 0; i < 1800; i++) {
+    const x = rand() * 512;
+    const y = rand() * 512;
+    const s = 1 + rand() * 5;
+    clubFlCtx.fillStyle = rand() > 0.5 ? 'rgba(38, 32, 42, 0.25)' : 'rgba(6, 5, 8, 0.36)';
+    clubFlCtx.fillRect(x, y, s, s);
+    clubFlBumpCtx.fillStyle = rand() > 0.5 ? 'rgba(155, 155, 155, 0.28)' : 'rgba(68, 68, 68, 0.32)';
+    clubFlBumpCtx.fillRect(x, y, s, s);
+  }
+  // Scuff boot marks & sticky spilled liquor/club glaze catching neon lights
+  for (let p = 0; p < 18; p++) {
+    const px = rand() * 512;
+    const py = rand() * 512;
+    const pr = 18 + rand() * 48;
+    const cg = clubFlCtx.createRadialGradient(px, py, 2, px, py, pr);
+    cg.addColorStop(0, p % 3 === 0 ? 'rgba(14, 10, 18, 0.6)' : 'rgba(5, 5, 8, 0.55)');
+    cg.addColorStop(1, 'rgba(5, 5, 8, 0)');
+    clubFlCtx.fillStyle = cg;
+    clubFlCtx.beginPath();
+    clubFlCtx.arc(px, py, pr, 0, Math.PI * 2);
+    clubFlCtx.fill();
+
+    const rg = clubFlRoughCtx.createRadialGradient(px, py, 2, px, py, pr);
+    rg.addColorStop(0, 'rgba(26, 26, 26, 0.88)');
+    rg.addColorStop(1, 'rgba(196, 196, 196, 0)');
+    clubFlRoughCtx.fillStyle = rg;
+    clubFlRoughCtx.beginPath();
+    clubFlRoughCtx.arc(px, py, pr, 0, Math.PI * 2);
+    clubFlRoughCtx.fill();
+  }
+  // Gaffer tape X / hazard strips & concrete expansion lines
+  clubFlCtx.strokeStyle = 'rgba(4, 3, 5, 0.85)';
+  clubFlCtx.lineWidth = 2.5;
+  for (let g = 0; g < 512; g += 128) {
+    clubFlCtx.beginPath();
+    clubFlCtx.moveTo(g, 0);
+    clubFlCtx.lineTo(g, 512);
+    clubFlCtx.moveTo(0, g);
+    clubFlCtx.lineTo(512, g);
+    clubFlCtx.stroke();
+  }
+  for (let sc = 0; sc < 24; sc++) {
+    const sx = rand() * 512;
+    const sy = rand() * 512;
+    const ang = rand() * Math.PI * 2;
+    clubFlCtx.strokeStyle = 'rgba(28, 26, 30, 0.45)';
+    clubFlCtx.lineWidth = 3 + rand() * 4;
+    clubFlCtx.beginPath();
+    clubFlCtx.moveTo(sx, sy);
+    clubFlCtx.lineTo(sx + Math.cos(ang) * (12 + rand() * 26), sy + Math.sin(ang) * (12 + rand() * 26));
+    clubFlCtx.stroke();
+  }
+
+  // 13. Multi-Story Night Urban Tenement / Warehouse Window Facade + Emissive Windows (512x512)
+  const [facCanvas, facCtx] = makeCanvas(512, 512);
+  const [facEmisCanvas, facEmisCtx] = makeCanvas(512, 512);
+  facCtx.fillStyle = '#181418';
+  facCtx.fillRect(0, 0, 512, 512);
+  facEmisCtx.fillStyle = '#000000';
+  facEmisCtx.fillRect(0, 0, 512, 512);
+
+  // Subtle weathered brick courses & concrete cornice bands
+  for (let y = 0; y < 512; y += 16) {
+    facCtx.fillStyle = y % 128 < 12 ? '#232229' : (y % 32 === 0 ? 'rgba(10, 9, 12, 0.4)' : 'rgba(34, 24, 24, 0.35)');
+    facCtx.fillRect(0, y, 512, y % 128 < 12 ? 12 : 2);
+  }
+  // 4 stories x 4 window bays
+  for (let row = 0; row < 4; row++) {
+    for (let col = 0; col < 4; col++) {
+      const wx = 26 + col * 124;
+      const wy = 24 + row * 124;
+      const ww = 68;
+      const wh = 82;
+      // Concrete lintel & sill
+      facCtx.fillStyle = '#2a2830';
+      facCtx.fillRect(wx - 5, wy - 7, ww + 10, 8);
+      facCtx.fillRect(wx - 6, wy + wh, ww + 12, 7);
+      // Recessed frame
+      facCtx.fillStyle = '#09090c';
+      facCtx.fillRect(wx, wy, ww, wh);
+
+      const litRoll = rand();
+      if (litRoll < 0.28) {
+        // Warm sodium apartment glow or cool flickering TV room
+        const isWarm = rand() < 0.68;
+        const winCol = isWarm ? '#d98a3c' : '#4a7ea8';
+        const winDark = isWarm ? '#5c3312' : '#1b3045';
+        const wg = facCtx.createLinearGradient(wx, wy, wx, wy + wh);
+        wg.addColorStop(0, winDark);
+        wg.addColorStop(0.55, winCol);
+        wg.addColorStop(1, winDark);
+        facCtx.fillStyle = wg;
+        facCtx.fillRect(wx + 4, wy + 4, ww - 8, wh - 8);
+
+        facEmisCtx.fillStyle = isWarm ? 'rgba(215, 132, 52, 0.72)' : 'rgba(72, 122, 170, 0.58)';
+        facEmisCtx.fillRect(wx + 4, wy + 4, ww - 8, wh - 8);
+        // Blind / curtain silhouette across upper third
+        if (rand() < 0.6) {
+          facEmisCtx.fillStyle = '#000000';
+          facEmisCtx.fillRect(wx + 4, wy + 4, ww - 8, 22 + rand() * 20);
+        }
+      } else {
+        // Dark reflective night glass
+        facCtx.fillStyle = '#0f131b';
+        facCtx.fillRect(wx + 4, wy + 4, ww - 8, wh - 8);
+      }
+      // Window muntin crossbars
+      facCtx.fillStyle = '#121216';
+      facCtx.fillRect(wx + ww * 0.5 - 2, wy + 4, 4, wh - 8);
+      facCtx.fillRect(wx + 4, wy + wh * 0.48 - 2, ww - 8, 4);
+      facEmisCtx.fillStyle = '#000000';
+      facEmisCtx.fillRect(wx + ww * 0.5 - 2, wy + 4, 4, wh - 8);
+      facEmisCtx.fillRect(wx + 4, wy + wh * 0.48 - 2, ww - 8, 4);
+    }
+  }
+
+  // 14. Rusted Corrugated Industrial Shutter / Roll-Up Door (256x256)
+  const [corrCanvas, corrCtx] = makeCanvas(256, 256);
+  const [corrHeightCanvas, corrHeightCtx] = makeCanvas(256, 256);
+  corrCtx.fillStyle = '#23262d';
+  corrCtx.fillRect(0, 0, 256, 256);
+  corrHeightCtx.fillStyle = '#808080';
+  corrHeightCtx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 16) {
+    const gCol = corrCtx.createLinearGradient(0, y, 0, y + 16);
+    gCol.addColorStop(0, '#16181e');
+    gCol.addColorStop(0.5, '#343942');
+    gCol.addColorStop(1, '#14161b');
+    corrCtx.fillStyle = gCol;
+    corrCtx.fillRect(0, y, 256, 16);
+
+    const gH = corrHeightCtx.createLinearGradient(0, y, 0, y + 16);
+    gH.addColorStop(0, '#2a2a2a');
+    gH.addColorStop(0.5, '#e8e8e8');
+    gH.addColorStop(1, '#222222');
+    corrHeightCtx.fillStyle = gH;
+    corrHeightCtx.fillRect(0, y, 256, 16);
+  }
+  for (let r = 0; r < 140; r++) {
+    const rx = rand() * 256;
+    const ry = rand() * 256;
+    corrCtx.fillStyle = rand() > 0.5 ? 'rgba(68, 34, 16, 0.28)' : 'rgba(10, 10, 12, 0.35)';
+    corrCtx.fillRect(rx, ry, 4 + rand() * 14, 2 + rand() * 6);
+  }
+
+  // 15. Underground Wheatpaste Flyers / Stencils / Graffiti Wall Collage (512x256)
+  const [flyerCanvas, flyerCtx] = makeCanvas(512, 256);
+  flyerCtx.fillStyle = '#181519';
+  flyerCtx.fillRect(0, 0, 512, 256);
+  // Dark spray paint tag drips
+  flyerCtx.strokeStyle = 'rgba(185, 28, 28, 0.55)';
+  flyerCtx.lineWidth = 6;
+  flyerCtx.beginPath();
+  flyerCtx.moveTo(28, 195);
+  flyerCtx.bezierCurveTo(110, 85, 190, 210, 290, 110);
+  flyerCtx.stroke();
+  flyerCtx.strokeStyle = 'rgba(34, 211, 238, 0.38)';
+  flyerCtx.lineWidth = 4;
+  flyerCtx.beginPath();
+  flyerCtx.moveTo(310, 215);
+  flyerCtx.lineTo(478, 160);
+  flyerCtx.stroke();
+  const posterColors = ['#a89f8d', '#991b1b', '#ca8a04', '#334155', '#b8b0a0'];
+  for (let f = 0; f < 14; f++) {
+    const px = 22 + rand() * 410;
+    const py = 18 + rand() * 165;
+    const pw = 42 + rand() * 54;
+    const ph = 54 + rand() * 66;
+    flyerCtx.save();
+    flyerCtx.translate(px + pw * 0.5, py + ph * 0.5);
+    flyerCtx.rotate((rand() - 0.5) * 0.28);
+    flyerCtx.fillStyle = posterColors[f % posterColors.length];
+    flyerCtx.fillRect(-pw * 0.5, -ph * 0.5, pw, ph);
+    // Bold stencil bars / torn edges
+    flyerCtx.fillStyle = '#111114';
+    flyerCtx.fillRect(-pw * 0.38, -ph * 0.32, pw * 0.76, ph * 0.16);
+    flyerCtx.fillRect(-pw * 0.34, -ph * 0.05, pw * 0.58, ph * 0.08);
+    flyerCtx.fillRect(-pw * 0.36, ph * 0.14, pw * 0.68, ph * 0.12);
+    flyerCtx.restore();
+  }
 
   const tableMap = finalizeTexture(tableColCanvas, true, 1.5, 1);
   const tableRoughnessMap = finalizeTexture(tableRoughCanvas, false, 1.5, 1);
@@ -622,9 +993,9 @@ export function createProceduralTextureSet(): ProceduralTextureSet {
   const brickRoughnessMap = finalizeTexture(brickRoughCanvas, false, 3.5, 1.8);
   const brickNormalMap = generateNormalMapFromHeight(brickHeightCanvas, 2.8, 3.5, 1.8);
 
-  const asphaltMap = finalizeTexture(asphaltColCanvas, true, 12, 5);
-  const asphaltRoughnessMap = finalizeTexture(asphaltRoughCanvas, false, 12, 5);
-  const asphaltNormalMap = generateNormalMapFromHeight(asphaltHeightCanvas, 2.2, 12, 5);
+  const asphaltMap = finalizeTexture(asphaltColCanvas, true, 14, 6);
+  const asphaltRoughnessMap = finalizeTexture(asphaltRoughCanvas, false, 14, 6);
+  const asphaltNormalMap = generateNormalMapFromHeight(asphaltHeightCanvas, 2.2, 14, 6);
 
   const gunMetalBumpMap = finalizeTexture(gunBumpCanvas, false, 2, 2);
   const gunMetalRoughnessMap = finalizeTexture(gunRoughCanvas, false, 2, 2);
@@ -640,6 +1011,44 @@ export function createProceduralTextureSet(): ProceduralTextureSet {
   const smokeSpriteMap = new THREE.CanvasTexture(smokeCanvas);
   smokeSpriteMap.colorSpace = THREE.SRGBColorSpace;
   smokeSpriteMap.needsUpdate = true;
+
+  const bloodSplatMap = new THREE.CanvasTexture(splatColCanvas);
+  bloodSplatMap.colorSpace = THREE.SRGBColorSpace;
+  bloodSplatMap.wrapS = THREE.ClampToEdgeWrapping;
+  bloodSplatMap.wrapT = THREE.ClampToEdgeWrapping;
+  bloodSplatMap.needsUpdate = true;
+
+  const bloodSplatRoughnessMap = new THREE.CanvasTexture(splatRoughCanvas);
+  bloodSplatRoughnessMap.colorSpace = THREE.NoColorSpace;
+  bloodSplatRoughnessMap.wrapS = THREE.ClampToEdgeWrapping;
+  bloodSplatRoughnessMap.wrapT = THREE.ClampToEdgeWrapping;
+  bloodSplatRoughnessMap.needsUpdate = true;
+
+  const bloodSplatNormalMap = generateNormalMapFromHeight(splatHeightCanvas, 2.8, 1, 1);
+  bloodSplatNormalMap.wrapS = THREE.ClampToEdgeWrapping;
+  bloodSplatNormalMap.wrapT = THREE.ClampToEdgeWrapping;
+
+  const bloodStreakMap = new THREE.CanvasTexture(streakColCanvas);
+  bloodStreakMap.colorSpace = THREE.SRGBColorSpace;
+  bloodStreakMap.wrapS = THREE.ClampToEdgeWrapping;
+  bloodStreakMap.wrapT = THREE.ClampToEdgeWrapping;
+  bloodStreakMap.needsUpdate = true;
+
+  const bloodStreakNormalMap = generateNormalMapFromHeight(streakHeightCanvas, 2.6, 1, 1);
+  bloodStreakNormalMap.wrapS = THREE.ClampToEdgeWrapping;
+  bloodStreakNormalMap.wrapT = THREE.ClampToEdgeWrapping;
+
+  const clubFloorMap = finalizeTexture(clubFlCanvas, true, 5, 5);
+  const clubFloorRoughnessMap = finalizeTexture(clubFlRoughCanvas, false, 5, 5);
+  const clubFloorNormalMap = generateNormalMapFromHeight(clubFlBumpCanvas, 2.4, 5, 5);
+
+  const facadeWindowMap = finalizeTexture(facCanvas, true, 2, 2);
+  const facadeWindowEmissiveMap = finalizeTexture(facEmisCanvas, true, 2, 2);
+
+  const corrugatedMap = finalizeTexture(corrCanvas, true, 2, 2);
+  const corrugatedNormalMap = generateNormalMapFromHeight(corrHeightCanvas, 2.8, 2, 2);
+
+  const flyerCollageMap = finalizeTexture(flyerCanvas, true, 1, 1);
 
   const allTextures: THREE.Texture[] = [
     tableMap,
@@ -668,6 +1077,19 @@ export function createProceduralTextureSet(): ProceduralTextureSet {
     cloakBumpMap,
     cloakNormalMap,
     smokeSpriteMap,
+    bloodSplatMap,
+    bloodSplatRoughnessMap,
+    bloodSplatNormalMap,
+    bloodStreakMap,
+    bloodStreakNormalMap,
+    clubFloorMap,
+    clubFloorRoughnessMap,
+    clubFloorNormalMap,
+    facadeWindowMap,
+    facadeWindowEmissiveMap,
+    corrugatedMap,
+    corrugatedNormalMap,
+    flyerCollageMap,
   ];
 
   return {
@@ -697,6 +1119,19 @@ export function createProceduralTextureSet(): ProceduralTextureSet {
     cloakBumpMap,
     cloakNormalMap,
     smokeSpriteMap,
+    bloodSplatMap,
+    bloodSplatRoughnessMap,
+    bloodSplatNormalMap,
+    bloodStreakMap,
+    bloodStreakNormalMap,
+    clubFloorMap,
+    clubFloorRoughnessMap,
+    clubFloorNormalMap,
+    facadeWindowMap,
+    facadeWindowEmissiveMap,
+    corrugatedMap,
+    corrugatedNormalMap,
+    flyerCollageMap,
     dispose: () => {
       allTextures.forEach((t) => {
         try {
@@ -736,11 +1171,24 @@ export function createArenaEnvironmentScene(): THREE.Scene {
   envScene.add(warmLamp);
 
   // Cool industrial vent / skylight strip behind dealer (rim specular reflection on gun & blade edges)
-  const coolRimMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.7, 2.3, 3.6) });
+  const coolRimMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.9, 2.5, 3.9) });
   const coolRim = new THREE.Mesh(boxGeo, coolRimMat);
   coolRim.position.set(0, 4.5, -9.8);
   coolRim.scale.set(7.5, 1.4, 0.2);
   envScene.add(coolRim);
+
+  // Subtle sodium-amber & cold indigo exterior horizon streaks for wet street puddles & car clearcoat
+  const sodiumBounceMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.6, 1.45, 0.45) });
+  const sodiumBounce = new THREE.Mesh(boxGeo, sodiumBounceMat);
+  sodiumBounce.position.set(8.8, 3.6, 4.2);
+  sodiumBounce.scale.set(0.25, 1.6, 4.6);
+  envScene.add(sodiumBounce);
+
+  const nightZenithMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.38, 0.52, 0.92) });
+  const nightZenith = new THREE.Mesh(boxGeo, nightZenithMat);
+  nightZenith.position.set(0, 9.8, 2.5);
+  nightZenith.scale.set(14.0, 0.2, 8.0);
+  envScene.add(nightZenith);
 
   // Subtle crimson diagnostic TV bounce strip to left-rear
   const crimsonBounceMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.4, 0.28, 0.20) });

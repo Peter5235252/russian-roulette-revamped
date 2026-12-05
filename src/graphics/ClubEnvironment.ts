@@ -1,4 +1,22 @@
 import * as THREE from 'three';
+import { InstancedMesh, MeshBasicNodeMaterial } from 'three/webgpu';
+import {
+  uniform,
+  instancedBufferAttribute,
+  float,
+  vec3,
+  vec4,
+  color,
+  sin,
+  cos,
+  exp,
+  clamp,
+  uv,
+  length,
+  smoothstep,
+  positionLocal,
+  cameraWorldMatrix,
+} from 'three/tsl';
 import { ProceduralTextureSet } from './ProceduralTextures';
 
 export interface WallCollider {
@@ -119,6 +137,14 @@ export interface HostileNpcRecord {
   fallDir: THREE.Vector3;
   headshotKilled: boolean;
   isMoving: boolean;
+  moveSpeed: number;
+  gaitPhase: number;
+  gaitBlend: number;
+  velX: number;
+  velZ: number;
+  aimPitch: number;
+  scaleXZ: number;
+  scaleY: number;
   phaseOffset: number;
   radius: number;
   stepAccum: number;
@@ -132,20 +158,30 @@ export interface ClubNpcRecord {
   role: NpcRole;
   label: string;
   group: THREE.Group;
+  pelvisGroup: THREE.Group;
   hitMesh: THREE.Mesh;
   censorSquare: THREE.Mesh;
   headGroup: THREE.Group;
   torsoGroup: THREE.Group;
   leftArmPivot: THREE.Group;
+  leftElbowPivot: THREE.Group;
   rightArmPivot: THREE.Group;
+  rightElbowPivot: THREE.Group;
   leftLegPivot: THREE.Group;
+  leftKneePivot: THREE.Group;
   rightLegPivot: THREE.Group;
+  rightKneePivot: THREE.Group;
   basePos: THREE.Vector3;
   baseYaw: number;
   radius: number;
   isDancer: boolean;
   danceStyle: number;
   phaseOffset: number;
+  gaitPhase: number;
+  gaitBlend: number;
+  smoothSpeed: number;
+  scaleXZ: number;
+  scaleY: number;
   lineCursor: number;
   walkPath?: Array<{ x: number; z: number }>;
   walkSpeed?: number;
@@ -492,6 +528,171 @@ function createHazardPlacardTexture(title: string, sub: string): THREE.CanvasTex
   return tex;
 }
 
+function createChainLinkTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, 256, 256);
+
+  ctx.strokeStyle = 'rgba(138, 146, 158, 0.92)';
+  ctx.lineWidth = 4;
+  const step = 32;
+  for (let o = -256; o <= 512; o += step) {
+    ctx.beginPath();
+    ctx.moveTo(o, 0);
+    ctx.lineTo(o + 256, 256);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(o + 256, 0);
+    ctx.lineTo(o, 256);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(42, 46, 54, 0.85)';
+  ctx.lineWidth = 1.5;
+  for (let o = -256; o <= 512; o += step) {
+    ctx.beginPath();
+    ctx.moveTo(o + 2, 0);
+    ctx.lineTo(o + 258, 256);
+    ctx.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3.0, 2.5);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createDjDeckScreenTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 160;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#070a10';
+  ctx.fillRect(0, 0, 256, 160);
+  ctx.fillStyle = '#111827';
+  ctx.fillRect(8, 8, 240, 22);
+  ctx.fillStyle = '#22d3ee';
+  ctx.font = 'bold 12px monospace';
+  ctx.fillText('128.0 BPM  //  CH-A LIVE', 16, 23);
+
+  // Waveform strips
+  for (let i = 0; i < 48; i++) {
+    const h1 = 6 + ((Math.sin(i * 0.6) * 0.5 + 0.5) * 28);
+    ctx.fillStyle = i % 5 === 0 ? '#ef4444' : '#38bdf8';
+    ctx.fillRect(10 + i * 4.9, 64 - h1 * 0.5, 3, h1);
+    const h2 = 5 + ((Math.cos(i * 0.45) * 0.5 + 0.5) * 22);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(10 + i * 4.9, 108 - h2 * 0.5, 3, h2);
+  }
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(128, 38);
+  ctx.lineTo(128, 130);
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createHazardTapeTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#c89b14';
+  ctx.fillRect(0, 0, 256, 64);
+  ctx.fillStyle = '#141416';
+  for (let x = -64; x < 320; x += 48) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x + 24, 0);
+    ctx.lineTo(x - 16, 64);
+    ctx.lineTo(x - 40, 64);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // Grime & scuff overlay
+  ctx.fillStyle = 'rgba(12, 10, 8, 0.28)';
+  for (let i = 0; i < 45; i++) {
+    ctx.fillRect((i * 53) % 250, (i * 19) % 58, 12, 6);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.repeat.set(2, 1);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createRoadPuddleAlphaTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, 256, 256);
+
+  const blobs = [
+    [128, 128, 86, 0.92],
+    [82, 114, 54, 0.72],
+    [172, 138, 60, 0.78],
+    [120, 82, 46, 0.65],
+    [144, 174, 48, 0.65],
+  ];
+  blobs.forEach(([bx, by, br, ba]) => {
+    const g = ctx.createRadialGradient(bx, by, br * 0.15, bx, by, br);
+    g.addColorStop(0, `rgba(255,255,255,${ba})`);
+    g.addColorStop(0.7, `rgba(210,210,210,${ba * 0.65})`);
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(bx, by, br, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createSteamWispTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 192;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, 128, 192);
+  for (let i = 0; i < 6; i++) {
+    const t = i / 5;
+    const cx = 64 + Math.sin(i * 1.9) * 14;
+    const cy = 162 - t * 124;
+    const r = 24 + t * 28;
+    const g = ctx.createRadialGradient(cx, cy, 2, cx, cy, r);
+    const a = (1 - t * 0.55) * 0.24;
+    g.addColorStop(0, `rgba(210, 222, 238, ${a})`);
+    g.addColorStop(0.55, `rgba(175, 190, 212, ${a * 0.45})`);
+    g.addColorStop(1, 'rgba(150, 165, 190, 0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+
 export function createClubEnvironment(
   scene: THREE.Scene,
   textures: ProceduralTextureSet
@@ -551,13 +752,14 @@ export function createClubEnvironment(
 
   const clubFloorMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x56565d,
-      roughness: 0.72,
-      metalness: 0.14,
-      map: textures.floorMap,
-      roughnessMap: textures.floorRoughnessMap,
-      normalMap: textures.floorNormalMap,
-      normalScale: new THREE.Vector2(1.15, 1.15),
+      color: 0x626068,
+      roughness: 0.48,
+      metalness: 0.16,
+      map: textures.clubFloorMap,
+      roughnessMap: textures.clubFloorRoughnessMap,
+      normalMap: textures.clubFloorNormalMap,
+      normalScale: new THREE.Vector2(1.25, 1.25),
+      envMapIntensity: 1.28,
     })
   );
 
@@ -1515,59 +1717,512 @@ export function createClubEnvironment(
   exitSign.position.set(0, 3.9, 43.75);
   rootGroup.add(exitSign);
 
-  // --- EXTERIOR DARK WET ALLEY, WAREHOUSE FACADE & REALISTIC MATTE-BLACK GETAWAY SEDAN ---
+  // --- EXTERIOR DARK WET CITY NIGHT STREET, ALLEY CLUTTER, TENEMENTS & GETAWAY CAR ---
+  const streetExteriorGroup = new THREE.Group();
+  streetExteriorGroup.name = 'streetExteriorGroup';
+  rootGroup.add(streetExteriorGroup);
+
   const alleyAsphaltMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x3a3d46,
-      roughness: 0.62,
-      metalness: 0.14,
+      color: 0x353944,
+      roughness: 0.36,
+      metalness: 0.22,
       map: textures.asphaltMap,
       roughnessMap: textures.asphaltRoughnessMap,
       normalMap: textures.asphaltNormalMap,
-      normalScale: new THREE.Vector2(1.1, 1.1),
+      normalScale: new THREE.Vector2(1.25, 1.25),
+      envMapIntensity: 1.55,
     })
   );
-  const alleyGround = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(92, 32)), alleyAsphaltMat);
+  // Tile UVs directly on the road geometry so shared asphalt textures keep sharp grain across 162m
+  const alleyGroundGeo = trackGeo(new THREE.PlaneGeometry(162, 26));
+  const alleyUv = alleyGroundGeo.attributes.uv;
+  for (let ui = 0; ui < alleyUv.count; ui++) {
+    alleyUv.setXY(ui, alleyUv.getX(ui) * 5.2, alleyUv.getY(ui) * 1.45);
+  }
+  const alleyGround = new THREE.Mesh(alleyGroundGeo, alleyAsphaltMat);
   alleyGround.rotation.x = -Math.PI / 2;
-  alleyGround.position.set(16.0, FLOOR_Y - 0.02, 58.0);
-  rootGroup.add(alleyGround);
+  alleyGround.position.set(41.0, FLOOR_Y - 0.02, 55.2); // x: [-40, +122], z: [42.2, 68.2]
+  streetExteriorGroup.add(alleyGround);
 
-  // Exterior escape boundary colliders (keeps player in alley around the car)
+  // Glossy rain-puddle mirror patches scattered along gutters & crosswalks
+  const puddleAlphaTex = createRoadPuddleAlphaTexture();
+  disposableTextures.push(puddleAlphaTex);
+  const puddleMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x0b0e14,
+      roughness: 0.04,
+      metalness: 0.34,
+      alphaMap: puddleAlphaTex,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false,
+      envMapIntensity: 2.1,
+    })
+  );
+  [
+    [-9.5, 48.2, 5.2, 2.8, 0.2],
+    [4.5, 48.8, 4.4, 2.4, -0.35],
+    [13.8, 53.5, 5.8, 3.1, 0.15],
+    [25.5, 60.2, 6.2, 2.9, -0.2],
+    [42.0, 49.0, 5.5, 2.7, 0.3],
+    [61.5, 58.6, 6.5, 3.2, -0.15],
+    [84.0, 50.2, 5.8, 2.8, 0.25],
+  ].forEach(([px, pz, pw, pd, rot]) => {
+    const puddle = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(pw, pd)), puddleMat);
+    puddle.rotation.x = -Math.PI / 2;
+    puddle.rotation.z = rot;
+    puddle.position.set(px, FLOOR_Y - 0.013, pz);
+    streetExteriorGroup.add(puddle);
+  });
+
+  // Raised Concrete Sidewalks, Curbs & Flush Exit Threshold Apron
+  const sidewalkMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x2c2e34,
+      roughness: 0.84,
+      metalness: 0.06,
+      map: textures.wallMap,
+      roughnessMap: textures.wallRoughnessMap,
+      normalMap: textures.wallNormalMap,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+    })
+  );
+  const curbMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x3b3d45, roughness: 0.88, metalness: 0.05 }));
+  const roadYellowMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x9b741c, roughness: 0.68, metalness: 0.05 }));
+  const roadWhiteMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x8e939b, roughness: 0.72, metalness: 0.04 }));
+  const corrugatedMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x383d46,
+      roughness: 0.56,
+      metalness: 0.72,
+      map: textures.corrugatedMap,
+      normalMap: textures.corrugatedNormalMap,
+      normalScale: new THREE.Vector2(1.15, 1.15),
+    })
+  );
+  const facadeMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.86,
+      metalness: 0.06,
+      map: textures.facadeWindowMap,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: textures.facadeWindowEmissiveMap,
+      emissiveIntensity: 1.25,
+    })
+  );
+  const flyerWallMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xd8d2c6,
+      roughness: 0.88,
+      metalness: 0.02,
+      map: textures.flyerCollageMap,
+    })
+  );
+  const dumpsterGreenMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1d2d22, roughness: 0.76, metalness: 0.35 }));
+  const rustedSteelMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x33241d, roughness: 0.74, metalness: 0.52 }));
+  const hazardBollardMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xb38214, roughness: 0.48, metalness: 0.25 }));
+
+  // North Sidewalk flanking club exit apron (keeps x: [-2.2, +2.2] flush for smooth walking)
+  const northSidewalkW = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(36.0, 0.14, 3.4)), sidewalkMat);
+  northSidewalkW.position.set(-20.2, FLOOR_Y + 0.05, 45.7);
+  streetExteriorGroup.add(northSidewalkW);
+  const northSidewalkE = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(118.0, 0.14, 3.4)), sidewalkMat);
+  northSidewalkE.position.set(61.2, FLOOR_Y + 0.05, 45.7);
+  streetExteriorGroup.add(northSidewalkE);
+  const exitApron = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.4, 0.03, 3.4)), sidewalkMat);
+  exitApron.position.set(0, FLOOR_Y - 0.005, 45.7);
+  streetExteriorGroup.add(exitApron);
+
+  // North & South Curbs + South Sidewalk
+  const southSidewalk = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(160.0, 0.14, 4.6)), sidewalkMat);
+  southSidewalk.position.set(40.0, FLOOR_Y + 0.05, 63.9);
+  streetExteriorGroup.add(southSidewalk);
+  const southCurb = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(160.0, 0.16, 0.28)), curbMat);
+  southCurb.position.set(40.0, FLOOR_Y + 0.06, 61.65);
+  streetExteriorGroup.add(southCurb);
+
+  // Double yellow road centerlines & zebra crosswalks
+  [-0.16, 0.16].forEach((czOff) => {
+    const line = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(156, 0.14)), roadYellowMat);
+    line.rotation.x = -Math.PI / 2;
+    line.position.set(40, FLOOR_Y - 0.011, 54.5 + czOff);
+    streetExteriorGroup.add(line);
+  });
+  [-14.5, 24.0].forEach((cx) => {
+    for (let zi = 0; zi < 6; zi++) {
+      const bar = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(2.3, 0.58)), roadWhiteMat);
+      bar.rotation.x = -Math.PI / 2;
+      bar.position.set(cx, FLOOR_Y - 0.01, 48.8 + zi * 2.15);
+      streetExteriorGroup.add(bar);
+    }
+  });
+  // Cast-iron gutter storm drain grates
+  [-9.0, 10.5, 34.0, 62.0].forEach((gx) => {
+    const grate = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.15, 0.04, 0.65)), girderSteelMat);
+    grate.position.set(gx, FLOOR_Y - 0.005, 47.65);
+    streetExteriorGroup.add(grate);
+  });
+
+  // Club Rear Exterior Warehouse Wall Trim: Loading Bay Shutter, Flyers, Bollards & Armored Red Exit Cage Lamp
+  const rearShutter = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.6, 4.2, 0.22)), corrugatedMat);
+  rearShutter.position.set(-7.2, FLOOR_Y + 2.1, 44.22);
+  streetExteriorGroup.add(rearShutter);
+  const rearDockBumper = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(5.2, 0.42, 0.45)), curbMat);
+  rearDockBumper.position.set(-7.2, FLOOR_Y + 0.25, 44.38);
+  streetExteriorGroup.add(rearDockBumper);
+
+  const exitBulkheadCage = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.68, 0.26, 0.24)), girderSteelMat);
+  exitBulkheadCage.position.set(0, 3.65, 44.24);
+  streetExteriorGroup.add(exitBulkheadCage);
+  const exitBulkheadBulb = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.52, 0.16, 0.18)),
+    trackMat(new THREE.MeshBasicMaterial({ color: 0xff3b28 }))
+  );
+  exitBulkheadBulb.position.set(0, 3.65, 44.31);
+  streetExteriorGroup.add(exitBulkheadBulb);
+
+  [-2.55, 2.55].forEach((bx) => {
+    const bollard = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.11, 0.12, 1.05, 10)), hazardBollardMat);
+    bollard.position.set(bx, FLOOR_Y + 0.62, 45.25);
+    streetExteriorGroup.add(bollard);
+  });
+
+  // Wheatpaste flyers & graffiti on club exterior brick wall
+  [
+    [5.0, 1.15, 44.23, 2.2, 1.35],
+    [11.2, 1.25, 44.23, 2.5, 1.45],
+    [-4.0, 1.15, 44.23, 1.6, 1.15],
+  ].forEach(([fx, fy, fz, fw, fh]) => {
+    const poster = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(fw, fh)), flyerWallMat);
+    poster.position.set(fx, fy, fz);
+    streetExteriorGroup.add(poster);
+  });
+
+  // Two Gritty Alley Dumpsters + Trash Bags + Wooden Pallets + Kegs
+  const buildDumpster = (dx: number, dz: number, yaw: number, mat: THREE.Material) => {
+    const dg = new THREE.Group();
+    dg.position.set(dx, FLOOR_Y + 0.12, dz);
+    dg.rotation.y = yaw;
+    const body = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.35, 1.28, 1.45)), mat);
+    body.position.y = 0.64;
+    dg.add(body);
+    const lidMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x101114, roughness: 0.72 }));
+    const lid = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.42, 0.08, 1.52)), lidMat);
+    lid.position.set(0, 1.32, -0.05);
+    lid.rotation.x = -0.14;
+    dg.add(lid);
+    streetExteriorGroup.add(dg);
+  };
+  buildDumpster(-12.4, 45.35, 0.06, dumpsterGreenMat);
+  buildDumpster(7.8, 45.3, -0.04, rustedSteelMat);
+
+  const trashBagMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x0b0c10, roughness: 0.24, metalness: 0.18, envMapIntensity: 1.2 }));
+  [
+    [-10.8, 45.2, 0.34],
+    [-10.3, 45.55, 0.28],
+    [9.4, 45.15, 0.36],
+    [9.9, 45.45, 0.26],
+  ].forEach(([tx, tz, tr]) => {
+    const bag = new THREE.Mesh(trackGeo(new THREE.DodecahedronGeometry(tr, 0)), trashBagMat);
+    bag.scale.set(1.15, 0.78, 1.0);
+    bag.position.set(tx, FLOOR_Y + 0.12 + tr * 0.62, tz);
+    streetExteriorGroup.add(bag);
+  });
+  const extPallet = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.3, 0.16, 1.1)), darkWoodMat);
+  extPallet.position.set(5.2, FLOOR_Y + 0.72, 44.36);
+  extPallet.rotation.x = 1.32;
+  streetExteriorGroup.add(extPallet);
+
+  // Exterior escape boundary colliders (keeps player in alley around the car while car drives east unimpeded)
   colliders.push({ minX: -16.5, maxX: -15.5, minZ: 43.8, maxZ: 62.0, escapeOnly: true });
   colliders.push({ minX: 22.0, maxX: 23.0, minZ: 43.8, maxZ: 62.0, escapeOnly: true });
   colliders.push({ minX: -16.5, maxX: 23.0, minZ: 58.0, maxZ: 59.0, escapeOnly: true });
   // Car body perimeter collider so player walks cleanly beside the driver door
   colliders.push({ minX: -4.72, maxX: 0.32, minZ: 48.42, maxZ: 50.82, escapeOnly: true });
 
-  // Distant industrial building silhouettes across the dark street
-  const blockMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x0c0d11, roughness: 0.95 }));
+  // Multi-Story Urban Tenement & Warehouse Streetscapes along South (z=66..75) & North Continuation
+  const blockMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x101218, roughness: 0.94 }));
+  const fireEscapeMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1a1d24, roughness: 0.68, metalness: 0.65 }));
+  const addFireEscape = (fx: number, fz: number, floors: number, facingNorth: boolean) => {
+    const dir = facingNorth ? -1 : 1;
+    for (let fl = 0; fl < floors; fl++) {
+      const fy = FLOOR_Y + 3.6 + fl * 3.1;
+      const plat = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.4, 0.1, 1.15)), fireEscapeMat);
+      plat.position.set(fx, fy, fz + dir * 0.58);
+      streetExteriorGroup.add(plat);
+      const rail = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.4, 0.85, 0.06)), fireEscapeMat);
+      rail.position.set(fx, fy + 0.45, fz + dir * 1.12);
+      streetExteriorGroup.add(rail);
+      if (fl < floors - 1) {
+        const ladder = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.45, 3.2, 0.08)), fireEscapeMat);
+        ladder.position.set(fx + (fl % 2 === 0 ? 0.9 : -0.9), fy + 1.55, fz + dir * 0.7);
+        ladder.rotation.z = fl % 2 === 0 ? 0.32 : -0.32;
+        streetExteriorGroup.add(ladder);
+      }
+    }
+  };
+
+  // South street tenements & shuttered shops (facing North toward the street)
   [
-    [-8, 66, 18, 12, 8],
-    [14, 67, 20, 14, 8],
-    [38, 66, 22, 11, 8],
-    [28, 41, 14, 10, 6],
-  ].forEach(([bx, bz, bw, bh, bd]) => {
-    const bldg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(bw, bh, bd)), blockMat);
-    bldg.position.set(bx, FLOOR_Y + bh * 0.5, bz);
-    rootGroup.add(bldg);
+    { x: -30, z: 70.2, w: 19, h: 14.5, d: 8.4, fireEsc: false },
+    { x: -10, z: 70.0, w: 19.5, h: 16.0, d: 8.2, fireEsc: true, floors: 4 },
+    { x: 11, z: 70.4, w: 20.5, h: 13.5, d: 8.6, fireEsc: false },
+    { x: 33, z: 70.0, w: 21.0, h: 16.8, d: 8.2, fireEsc: true, floors: 4 },
+    { x: 55, z: 70.3, w: 20.0, h: 12.8, d: 8.4, fireEsc: false },
+    { x: 77, z: 70.0, w: 21.5, h: 15.5, d: 8.2, fireEsc: true, floors: 4 },
+    { x: 100, z: 70.2, w: 22.0, h: 14.0, d: 8.4, fireEsc: false },
+  ].forEach((b, idx) => {
+    const mesh = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(b.w, b.h, b.d)), facadeMat);
+    mesh.position.set(b.x, FLOOR_Y + b.h * 0.5, b.z);
+    streetExteriorGroup.add(mesh);
+    const parapet = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(b.w + 0.4, 0.55, b.d + 0.4)), blockMat);
+    parapet.position.set(b.x, FLOOR_Y + b.h + 0.25, b.z);
+    streetExteriorGroup.add(parapet);
+    // Ground-floor corrugated steel storefront shutter
+    const shutter = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(b.w * 0.62, 3.1, 0.25)), corrugatedMat);
+    shutter.position.set(b.x, FLOOR_Y + 1.65, b.z - b.d * 0.5 - 0.05);
+    streetExteriorGroup.add(shutter);
+    if (b.fireEsc) {
+      addFireEscape(b.x + (idx % 2 === 0 ? -3.0 : 3.0), b.z - b.d * 0.5, b.floors ?? 3, true);
+    }
   });
 
-  // Warehouse alley sodium overhead lamp
-  const streetPole = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.11, 0.14, 6.2, 8)), girderSteelMat);
-  streetPole.position.set(-7.5, FLOOR_Y + 3.1, 46.5);
-  rootGroup.add(streetPole);
-  const streetLampBulb = new THREE.Mesh(
-    trackGeo(new THREE.BoxGeometry(0.45, 0.14, 0.28)),
-    trackMat(new THREE.MeshBasicMaterial({ color: 0xffb347 }))
-  );
-  streetLampBulb.position.set(-6.9, FLOOR_Y + 6.0, 46.5);
-  rootGroup.add(streetLampBulb);
+  // Rooftop Wooden Water Tower & AC Units on South Tenements
+  const waterTowerGroup = new THREE.Group();
+  waterTowerGroup.position.set(11.0, FLOOR_Y + 13.5, 69.0);
+  streetExteriorGroup.add(waterTowerGroup);
+  [[-0.85, -0.85], [0.85, -0.85], [-0.85, 0.85], [0.85, 0.85]].forEach(([lx, lz]) => {
+    const leg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.16, 2.6, 0.16)), girderSteelMat);
+    leg.position.set(lx, 1.3, lz);
+    waterTowerGroup.add(leg);
+  });
+  const tankBody = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(1.45, 1.45, 2.7, 14)), darkWoodMat);
+  tankBody.position.y = 3.85;
+  waterTowerGroup.add(tankBody);
+  const tankRoof = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(1.65, 1.05, 14)), blockMat);
+  tankRoof.position.y = 5.65;
+  waterTowerGroup.add(tankRoof);
 
-  const alleyStreetLight = new THREE.PointLight(0xffa438, 18.0, 32, 1.35);
-  alleyStreetLight.position.set(-5.0, 4.8, 48.0);
+  // Gritty Neon Storefront Signs along South Street (visible exiting club & driving off!)
+  [
+    { x: 6.5, y: FLOOR_Y + 3.9, z: 65.8, main: '24H LIQUOR', sub: 'COLD BEER // LOTTO', col: '#ff2a4d', w: 4.8, h: 1.45 },
+    { x: 31.0, y: FLOOR_Y + 4.1, z: 65.7, main: 'PAWN SHOP', sub: 'GOLD // GUNS // CASH', col: '#f59e0b', w: 5.0, h: 1.45 },
+    { x: 74.0, y: FLOOR_Y + 4.4, z: 65.7, main: 'STAR MOTEL', sub: 'VACANCY // HOURLY', col: '#22d3ee', w: 5.2, h: 1.5 },
+  ].forEach((sn) => {
+    const stex = createClubSignTexture(sn.main, sn.sub, sn.col);
+    disposableTextures.push(stex);
+    const smesh = new THREE.Mesh(
+      trackGeo(new THREE.PlaneGeometry(sn.w, sn.h)),
+      trackMat(new THREE.MeshBasicMaterial({ map: stex }))
+    );
+    smesh.rotation.y = Math.PI;
+    smesh.position.set(sn.x, sn.y, sn.z);
+    streetExteriorGroup.add(smesh);
+  });
+
+  // North Side Extensions West & East of the Club (fenced scrap yard + neighboring brick factories)
+  const westNeighbor = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(24, 11.5, 9)), facadeMat);
+  westNeighbor.position.set(-24.0, FLOOR_Y + 5.75, 39.5);
+  streetExteriorGroup.add(westNeighbor);
+
+  // Chain-link fenced scrap yard immediately east of club (x: 15.2..28.5, z = 44.0)
+  const yardChainTex = createChainLinkTexture();
+  disposableTextures.push(yardChainTex);
+  const yardFenceMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x707884,
+      map: yardChainTex,
+      alphaTest: 0.35,
+      roughness: 0.45,
+      metalness: 0.85,
+      side: THREE.DoubleSide,
+    })
+  );
+  const yardFence = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(13.2, 2.85)), yardFenceMat);
+  yardFence.position.set(21.8, FLOOR_Y + 1.45, 44.0);
+  streetExteriorGroup.add(yardFence);
+  for (let fx = 15.4; fx <= 28.4; fx += 3.25) {
+    const fpost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.055, 0.055, 3.05, 6)), girderSteelMat);
+    fpost.position.set(fx, FLOOR_Y + 1.52, 44.0);
+    streetExteriorGroup.add(fpost);
+  }
+  const yardContainer = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(7.2, 2.9, 2.7)), rustedSteelMat);
+  yardContainer.position.set(22.2, FLOOR_Y + 1.45, 39.6);
+  yardContainer.rotation.y = 0.08;
+  streetExteriorGroup.add(yardContainer);
+
+  // Continuous East North-side urban warehouses (x: 38..112)
+  [
+    { x: 40, z: 39.6, w: 22, h: 12.2, d: 8.6 },
+    { x: 64, z: 39.4, w: 22, h: 14.8, d: 8.8 },
+    { x: 88, z: 39.6, w: 22, h: 11.8, d: 8.6 },
+    { x: 110, z: 39.5, w: 20, h: 15.0, d: 8.8 },
+  ].forEach((nb) => {
+    const nbMesh = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(nb.w, nb.h, nb.d)), facadeMat);
+    nbMesh.position.set(nb.x, FLOOR_Y + nb.h * 0.5, nb.z);
+    streetExteriorGroup.add(nbMesh);
+    const nbShut = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(6.0, 3.6, 0.24)), corrugatedMat);
+    nbShut.position.set(nb.x - 3.5, FLOOR_Y + 1.8, nb.z + nb.d * 0.5 + 0.04);
+    streetExteriorGroup.add(nbShut);
+  });
+
+  // Distant City Night Skyline Silhouette Backdrop (seals deep street horizon during drive-off)
+  const skylineMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x07090e, roughness: 0.96 }));
+  [
+    [-18, 92, 22, 34, 14],
+    [16, 96, 26, 42, 16],
+    [54, 94, 24, 38, 15],
+    [94, 95, 28, 46, 16],
+    [134, 56, 14, 36, 48],
+  ].forEach(([sx, sz, sw, sh, sd]) => {
+    const tower = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(sw, sh, sd)), skylineMat);
+    tower.position.set(sx, FLOOR_Y + sh * 0.5, sz);
+    streetExteriorGroup.add(tower);
+  });
+
+  // 6 Gooseneck Sodium Streetlamps + Subtle Volumetric Lamp Haze Cones along Drive-Off Street
+  const lampConeGeo = trackGeo(new THREE.ConeGeometry(4.2, 6.4, 14, 1, true));
+  const lampConeMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xffa63a,
+      transparent: true,
+      opacity: 0.045,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    })
+  );
+  const lampBulbMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xffbe55 }));
+  [
+    { x: -9.5, z: 46.4, armDir: 1 },
+    { x: 14.0, z: 62.2, armDir: -1 },
+    { x: 32.0, z: 46.4, armDir: 1 },
+    { x: 56.0, z: 62.2, armDir: -1 },
+    { x: 78.0, z: 46.4, armDir: 1 },
+    { x: 102.0, z: 62.2, armDir: -1 },
+  ].forEach((sl) => {
+    const pole = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.09, 0.13, 6.4, 8)), girderSteelMat);
+    pole.position.set(sl.x, FLOOR_Y + 3.2, sl.z);
+    streetExteriorGroup.add(pole);
+
+    const arm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.12, 0.12, 1.85)), girderSteelMat);
+    arm.position.set(sl.x, FLOOR_Y + 6.32, sl.z + sl.armDir * 0.85);
+    arm.rotation.x = sl.armDir * 0.12;
+    streetExteriorGroup.add(arm);
+
+    const head = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.32, 0.14, 0.54)), girderSteelMat);
+    head.position.set(sl.x, FLOOR_Y + 6.38, sl.z + sl.armDir * 1.65);
+    streetExteriorGroup.add(head);
+
+    const bulb = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.08, 0.42)), lampBulbMat);
+    bulb.position.set(sl.x, FLOOR_Y + 6.29, sl.z + sl.armDir * 1.65);
+    streetExteriorGroup.add(bulb);
+
+    const haze = new THREE.Mesh(lampConeGeo, lampConeMat);
+    haze.position.set(sl.x, FLOOR_Y + 3.1, sl.z + sl.armDir * 1.65);
+    streetExteriorGroup.add(haze);
+  });
+
+  // Wooden Utility Poles + Sagging Overhead Catenary Power Cables along South Curb
+  const utilPolePositions = [-22, 2, 26, 50, 74, 98];
+  const cableMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x090a0d }));
+  utilPolePositions.forEach((ux, ui) => {
+    const upole = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.11, 0.15, 7.6, 8)), darkWoodMat);
+    upole.position.set(ux, FLOOR_Y + 3.8, 62.7);
+    streetExteriorGroup.add(upole);
+    const crossarm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.14, 0.14, 2.2)), darkWoodMat);
+    crossarm.position.set(ux, FLOOR_Y + 7.1, 62.7);
+    streetExteriorGroup.add(crossarm);
+    if (ui % 2 === 1) {
+      const xfmr = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.24, 0.24, 0.72, 10)), girderSteelMat);
+      xfmr.position.set(ux, FLOOR_Y + 5.8, 62.38);
+      streetExteriorGroup.add(xfmr);
+    }
+    if (ui < utilPolePositions.length - 1) {
+      const nextX = utilPolePositions[ui + 1];
+      [-0.85, 0.85].forEach((cz) => {
+        const curve = new THREE.QuadraticBezierCurve3(
+          new THREE.Vector3(ux, FLOOR_Y + 7.05, 62.7 + cz),
+          new THREE.Vector3((ux + nextX) * 0.5, FLOOR_Y + 5.85, 62.7 + cz),
+          new THREE.Vector3(nextX, FLOOR_Y + 7.05, 62.7 + cz)
+        );
+        const wireGeo = trackGeo(new THREE.TubeGeometry(curve, 10, 0.022, 4, false));
+        streetExteriorGroup.add(new THREE.Mesh(wireGeo, cableMat));
+      });
+    }
+  });
+
+  // Parked Beat-Up Sedan Curbside Across the Street (x = 18.5, z = 59.8)
+  const beaterGroup = new THREE.Group();
+  beaterGroup.position.set(18.5, FLOOR_Y, 59.8);
+  beaterGroup.rotation.y = Math.PI + 0.03;
+  streetExteriorGroup.add(beaterGroup);
+  const beaterPaintMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x1a222b, roughness: 0.58, metalness: 0.42 }));
+  const beaterGlassMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x080a0f, roughness: 0.14, metalness: 0.6 }));
+  const beaterTireMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x0a0a0d, roughness: 0.9 }));
+  const bHull = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.45, 0.72, 1.85)), beaterPaintMat);
+  bHull.position.y = 0.62;
+  beaterGroup.add(bHull);
+  const bCabin = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.15, 0.58, 1.58)), beaterGlassMat);
+  bCabin.position.set(-0.22, 1.24, 0);
+  beaterGroup.add(bCabin);
+  [[-1.38, -0.88], [-1.38, 0.88], [1.38, -0.88], [1.38, 0.88]].forEach(([wx, wz]) => {
+    const bw = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.35, 0.35, 0.24, 12)), beaterTireMat);
+    bw.rotation.x = Math.PI / 2;
+    bw.position.set(wx, 0.35, wz);
+    beaterGroup.add(bw);
+  });
+
+  // Manhole Covers & Rising Translucent Street Steam Wisps
+  const steamTex = createSteamWispTexture();
+  disposableTextures.push(steamTex);
+  const steamMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: steamTex,
+      transparent: true,
+      opacity: 0.58,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+  );
+  const streetSteamWisps: { mesh: THREE.Mesh; baseY: number; phase: number }[] = [];
+  [
+    [10.2, 51.2, 0.0],
+    [35.8, 55.4, 2.1],
+  ].forEach(([mx, mz, ph]) => {
+    const manhole = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.45, 0.45, 0.03, 14)), girderSteelMat);
+    manhole.position.set(mx, FLOOR_Y - 0.008, mz);
+    streetExteriorGroup.add(manhole);
+
+    [0, Math.PI * 0.5].forEach((rotY, ri) => {
+      const wisp = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.75, 2.9)), steamMat);
+      wisp.position.set(mx, FLOOR_Y + 1.35, mz);
+      wisp.rotation.y = rotY + ri * 0.3;
+      streetExteriorGroup.add(wisp);
+      streetSteamWisps.push({ mesh: wisp, baseY: FLOOR_Y + 1.35, phase: ph + ri * 1.4 });
+    });
+  });
+
+  // Persistent Non-Shadowed Exterior Lights (intensity=0 when seated inside sealed room)
+  const alleyStreetLight = new THREE.PointLight(0xffa438, 18.5, 34, 1.35);
+  alleyStreetLight.position.set(-7.5, 4.9, 48.2);
   alleyStreetLight.castShadow = false;
   alleyStreetLight.userData = { noShadow: true };
   rootGroup.add(alleyStreetLight);
+
+  const alleyEastStreetLight = new THREE.PointLight(0xff9b32, 0, 38, 1.28);
+  alleyEastStreetLight.position.set(28.0, 5.2, 51.5);
+  alleyEastStreetLight.castShadow = false;
+  alleyEastStreetLight.userData = { noShadow: true };
+  rootGroup.add(alleyEastStreetLight);
+
+  const alleyStorefrontLight = new THREE.PointLight(0xff384d, 0, 24, 1.35);
+  alleyStorefrontLight.position.set(7.5, 3.2, 60.5);
+  alleyStorefrontLight.castShadow = false;
+  alleyStorefrontLight.userData = { noShadow: true };
+  rootGroup.add(alleyStorefrontLight);
 
   // Detailed Multi-Part Matte-Black Sport/Muscle Getaway Sedan parked curbside facing +X (East)
   const getawayCarGroup = new THREE.Group();
@@ -2127,25 +2782,54 @@ export function createClubEnvironment(
   rootGroup.add(carHeadlightLight);
 
   // Structural Concrete Warehouse Columns
+  const clubInteriorGroup = new THREE.Group();
+  clubInteriorGroup.name = 'clubInteriorGroup';
+  rootGroup.add(clubInteriorGroup);
+
   const pillarGeo = trackGeo(new THREE.BoxGeometry(1.1, WALL_H, 1.1));
+  const hazardTapeTex = createHazardTapeTexture();
+  disposableTextures.push(hazardTapeTex);
+  const hazardTapeMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: hazardTapeTex,
+      roughness: 0.65,
+      metalness: 0.08,
+    })
+  );
+  const pillarTapeGeo = trackGeo(new THREE.BoxGeometry(1.13, 0.22, 1.13));
   [
     [-3.5, 25.0],
     [5.5, 25.0],
     [-3.5, 34.5],
     [5.5, 34.5],
-  ].forEach(([px, pz]) => {
+  ].forEach(([px, pz], idx) => {
     const col = new THREE.Mesh(pillarGeo, darkConcreteWallMat);
     col.position.set(px, WALL_Y, pz);
     rootGroup.add(col);
     colliders.push({ minX: px - 0.55, maxX: px + 0.55, minZ: pz - 0.55, maxZ: pz + 0.55, blocksBullets: true });
+
+    // Hazard caution band + steel electrical conduit + wheatpaste flyers
+    const tape = new THREE.Mesh(pillarTapeGeo, hazardTapeMat);
+    tape.position.set(px, FLOOR_Y + 1.08, pz);
+    clubInteriorGroup.add(tape);
+
+    const conduit = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.032, 0.032, WALL_H - 0.3, 6)), oxidizedSteelMat);
+    conduit.position.set(px + (idx % 2 === 0 ? 0.56 : -0.56), WALL_Y, pz + 0.22);
+    clubInteriorGroup.add(conduit);
+
+    const flyer = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.86, 1.05)), flyerWallMat);
+    flyer.position.set(px, FLOOR_Y + 1.95, pz + (idx < 2 ? 0.565 : -0.565));
+    if (idx >= 2) flyer.rotation.y = Math.PI;
+    clubInteriorGroup.add(flyer);
   });
 
-  // Overhead Lighting Trusses & Glowing Neon Bars
+  // Overhead Lighting Trusses, Exposed HVAC Ducts, Glowing Neon Bars & Sweeping Spot Cones
   const neonRedMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xff2244 }));
   const neonCyanMat = trackMat(new THREE.MeshBasicMaterial({ color: 0x22d3ee }));
   const trussGeo = trackGeo(new THREE.BoxGeometry(24.0, 0.25, 0.35));
   const neonStripGeo = trackGeo(new THREE.BoxGeometry(8.5, 0.1, 0.14));
   const clubNeonStrips: THREE.Mesh[] = [];
+  const clubSpotCones: THREE.Mesh[] = [];
   [21.5, 29.5, 37.5].forEach((tz, idx) => {
     const truss = new THREE.Mesh(trussGeo, girderSteelMat);
     truss.position.set(2.0, 5.55, tz);
@@ -2160,6 +2844,51 @@ export function createClubEnvironment(
     stripB.position.set(6.8, 5.38, tz);
     rootGroup.add(stripB);
     clubNeonStrips.push(stripB);
+  });
+
+  // Exposed silver galvanized HVAC ducts + sprinkler piping across club ceiling
+  [-7.6, 11.4].forEach((dx) => {
+    const hvac = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.15, 0.62, 26.8)), oxidizedSteelMat);
+    hvac.position.set(dx, 5.65, 30.0);
+    clubInteriorGroup.add(hvac);
+    for (let cz = 19.0; cz <= 41.0; cz += 5.5) {
+      const collar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.24, 0.70, 0.12)), girderSteelMat);
+      collar.position.set(dx, 5.65, cz);
+      clubInteriorGroup.add(collar);
+    }
+  });
+  const overheadSprinklerPipe = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.055, 0.055, 27.0, 8)), rustedSteelMat);
+  overheadSprinklerPipe.rotation.x = Math.PI / 2;
+  overheadSprinklerPipe.position.set(1.9, 5.82, 30.0);
+  clubInteriorGroup.add(overheadSprinklerPipe);
+
+  // Sweeping Translucent Volumetric Club Spotlights hanging from trusses
+  const clubSpotConeGeo = trackGeo(new THREE.ConeGeometry(2.15, 6.2, 16, 1, true));
+  clubSpotConeGeo.translate(0, -3.1, 0);
+  [
+    { x: -1.8, z: 21.5, col: 0xff2255, rz: 0.24 },
+    { x: 2.8, z: 29.5, col: 0x22d3ee, rz: -0.22 },
+    { x: -0.6, z: 37.5, col: 0xff2a48, rz: 0.18 },
+  ].forEach((sp) => {
+    const can = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 0.42, 10)), safeBodyMat);
+    can.position.set(sp.x, 5.32, sp.z);
+    clubInteriorGroup.add(can);
+
+    const coneMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: sp.col,
+        transparent: true,
+        opacity: 0.055,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      })
+    );
+    const cone = new THREE.Mesh(clubSpotConeGeo, coneMat);
+    cone.position.set(sp.x, 5.25, sp.z);
+    cone.rotation.z = sp.rz;
+    clubInteriorGroup.add(cone);
+    clubSpotCones.push(cone);
   });
 
   // --- DJ BOOTH & BEAT-PULSING SUBWOOFERS (North-West Dancefloor) ---
@@ -2181,6 +2910,57 @@ export function createClubEnvironment(
   );
   mixerDeck.position.set(0, 1.86, 0.85);
   djGroup.add(mixerDeck);
+
+  // Twin Direct-Drive Turntables + Vinyl Records + Laptop Sampler Screen + Vinyl Crates
+  const vinylMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x090a0d, roughness: 0.22, metalness: 0.3 }));
+  [-0.86, 0.86].forEach((tx, idx) => {
+    const ttBase = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.56, 0.07, 0.46)), oxidizedSteelMat);
+    ttBase.position.set(tx, 1.94, 0.85);
+    djGroup.add(ttBase);
+    const platter = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.18, 0.18, 0.02, 16)), vinylMat);
+    platter.position.set(tx - 0.04, 1.985, 0.85);
+    djGroup.add(platter);
+    const label = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.055, 0.055, 0.024, 12)),
+      idx === 0 ? neonRedMat : neonCyanMat
+    );
+    label.position.set(tx - 0.04, 1.988, 0.85);
+    djGroup.add(label);
+    const tonearm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.018, 0.02, 0.24)), stainlessMat);
+    tonearm.position.set(tx + 0.17, 2.005, 0.82);
+    tonearm.rotation.y = 0.28;
+    djGroup.add(tonearm);
+  });
+
+  // Angled DJ Laptop displaying live waveform screen
+  const djScreenTex = createDjDeckScreenTexture();
+  disposableTextures.push(djScreenTex);
+  const laptopStand = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.36, 0.22, 0.26)), girderSteelMat);
+  laptopStand.position.set(0, 2.02, 0.56);
+  djGroup.add(laptopStand);
+  const laptopLid = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.46, 0.30, 0.025)), safeBodyMat);
+  laptopLid.position.set(0, 2.24, 0.52);
+  laptopLid.rotation.x = 0.24;
+  djGroup.add(laptopLid);
+  const laptopScreen = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(0.41, 0.25)),
+    trackMat(new THREE.MeshBasicMaterial({ map: djScreenTex }))
+  );
+  laptopScreen.position.set(0, 2.24, 0.506);
+  laptopScreen.rotation.y = Math.PI;
+  laptopScreen.rotation.x = -0.24;
+  djGroup.add(laptopScreen);
+
+  // Milk Crates of Vinyl Records beside DJ Booth
+  [-1.65, 1.65].forEach((mx) => {
+    const crate = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.46, 0.38, 0.42)), safeBodyMat);
+    crate.position.set(mx, 0.74, 0.88);
+    djGroup.add(crate);
+    const records = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.38, 0.32, 0.34)), cardboardMat);
+    records.position.set(mx, 0.86, 0.88);
+    records.rotation.z = 0.08;
+    djGroup.add(records);
+  });
 
   // Glowing EQ LEDs on DJ table front
   const djLedBar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.4, 0.12, 0.05)), neonRedMat);
@@ -2207,7 +2987,7 @@ export function createClubEnvironment(
   });
   colliders.push({ minX: -6.4, maxX: 2.0, minZ: 16.8, maxZ: 20.8 });
 
-  // --- UNDERGROUND BAR ALONG WEST WALL ---
+  // --- EXPANDED UNDERGROUND DIVE BAR ALONG WEST WALL ---
   const barGroup = new THREE.Group();
   barGroup.position.set(-8.3, FLOOR_Y, 30.5);
   rootGroup.add(barGroup);
@@ -2218,10 +2998,28 @@ export function createClubEnvironment(
 
   const barTop = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(1.45, 0.14, 9.0)),
-    trackMat(new THREE.MeshStandardMaterial({ color: 0x1e1816, roughness: 0.32, metalness: 0.2 }))
+    trackMat(new THREE.MeshStandardMaterial({ color: 0x1e1816, roughness: 0.22, metalness: 0.24, envMapIntensity: 1.25 }))
   );
   barTop.position.set(0.65, 1.62, 0);
   barGroup.add(barTop);
+
+  // Grimy Tinted Mirror Backsplash & Glowing "CASH ONLY" Bar Sign
+  const barMirror = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(0.08, 1.65, 6.8)),
+    trackMat(new THREE.MeshStandardMaterial({ color: 0x2a2d34, roughness: 0.14, metalness: 0.92, envMapIntensity: 1.6 }))
+  );
+  barMirror.position.set(-2.38, 2.55, 0);
+  barGroup.add(barMirror);
+
+  const cashSignTex = createClubSignTexture('CASH ONLY', 'NO PHOTOS', '#ef4444');
+  disposableTextures.push(cashSignTex);
+  const cashSignMesh = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(1.85, 0.62)),
+    trackMat(new THREE.MeshBasicMaterial({ map: cashSignTex }))
+  );
+  cashSignMesh.rotation.y = Math.PI / 2;
+  cashSignMesh.position.set(-2.32, 3.68, 0);
+  barGroup.add(cashSignMesh);
 
   // Backlit Bottle Shelf behind bar
   const barShelf = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.65, 2.8, 7.6)), girderSteelMat);
@@ -2229,17 +3027,79 @@ export function createClubEnvironment(
   barGroup.add(barShelf);
 
   const bottleGeo = trackGeo(new THREE.CylinderGeometry(0.06, 0.075, 0.36, 8));
-  const bottleMatA = trackMat(new THREE.MeshStandardMaterial({ color: 0x6b2f10, roughness: 0.2, metalness: 0.1 }));
-  const bottleMatB = trackMat(new THREE.MeshStandardMaterial({ color: 0x164e38, roughness: 0.2, metalness: 0.1 }));
+  const bottleMatA = trackMat(new THREE.MeshStandardMaterial({ color: 0x6b2f10, roughness: 0.16, metalness: 0.15 }));
+  const bottleMatB = trackMat(new THREE.MeshStandardMaterial({ color: 0x164e38, roughness: 0.16, metalness: 0.15 }));
   for (let b = 0; b < 14; b++) {
     const bottle = new THREE.Mesh(bottleGeo, b % 2 === 0 ? bottleMatA : bottleMatB);
     bottle.position.set(-2.02, b < 7 ? 1.85 : 2.55, -2.6 + (b % 7) * 0.85);
     barGroup.add(bottle);
   }
+
+  // Chrome 4-Faucet Draft Beer Tap Tower + Drip Tray + Red Party Cups & Bottles on Bar Top
+  const tapColumn = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.18, 0.46, 0.44)), stainlessMat);
+  tapColumn.position.set(0.38, 1.92, -0.6);
+  barGroup.add(tapColumn);
+  for (let ti = 0; ti < 4; ti++) {
+    const spout = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.018, 0.014, 0.16, 6)), safeBodyMat);
+    spout.position.set(0.49, 2.18, -0.75 + ti * 0.1);
+    spout.rotation.z = -0.35;
+    barGroup.add(spout);
+  }
+  const cupMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.42 }));
+  [-2.6, -1.9, 1.2, 2.5, 3.1].forEach((cz, idx) => {
+    const cup = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.06, 0.042, 0.15, 8)), cupMat);
+    cup.position.set(0.92 - (idx % 2) * 0.18, 1.76, cz);
+    barGroup.add(cup);
+    if (idx % 2 === 0) {
+      const topBtl = new THREE.Mesh(bottleGeo, idx === 0 ? bottleMatA : bottleMatB);
+      topBtl.position.set(0.65, 1.87, cz + 0.25);
+      barGroup.add(topBtl);
+    }
+  });
+
+  // Chrome Footrest Rail + 4 Tucked Battered Barstools along Bar Front
+  const footRail = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.032, 0.032, 8.6, 8)), stainlessMat);
+  footRail.rotation.x = Math.PI / 2;
+  footRail.position.set(1.30, 0.22, 0);
+  barGroup.add(footRail);
+  [-3.1, -1.35, 0.95, 2.85].forEach((sz) => {
+    const sPed = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.045, 0.14, 1.05, 8)), girderSteelMat);
+    sPed.position.set(1.52, 0.525, sz);
+    barGroup.add(sPed);
+    const sCush = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.24, 0.24, 0.11, 12)), wornLeatherMat);
+    sCush.position.set(1.52, 1.08, sz);
+    barGroup.add(sCush);
+  });
+
   const barNeonUnder = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.08, 0.08, 8.2)), neonCyanMat);
   barNeonUnder.position.set(1.36, 1.48, 0);
   barGroup.add(barNeonUnder);
-  colliders.push({ minX: -11.0, maxX: -6.9, minZ: 25.8, maxZ: 35.2 });
+  colliders.push({ minX: -11.0, maxX: -6.75, minZ: 25.8, maxZ: 35.2 });
+
+  // Stacked Aluminum Beer Kegs North of Bar + Empty Bottle Crates South of Bar + Chained "BASEMENT" Steel Door
+  [
+    [-9.8, FLOOR_Y + 0.45, 24.4],
+    [-9.1, FLOOR_Y + 0.45, 24.4],
+    [-9.45, FLOOR_Y + 1.35, 24.4],
+  ].forEach(([kx, ky, kz]) => {
+    const keg = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.32, 0.32, 0.9, 12)), stainlessMat);
+    keg.position.set(kx, ky, kz);
+    clubInteriorGroup.add(keg);
+  });
+  colliders.push({ minX: -10.4, maxX: -8.6, minZ: 23.8, maxZ: 25.0 });
+
+  const basementDoor = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.18, 3.6, 1.95)), heavyDoorSteelMat);
+  basementDoor.position.set(-10.76, FLOOR_Y + 1.8, 20.6);
+  clubInteriorGroup.add(basementDoor);
+  const basementSignTex = createHazardPlacardTexture('BASEMENT', 'CHAINED // KEEP OUT');
+  disposableTextures.push(basementSignTex);
+  const basementSign = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(0.95, 0.46)),
+    trackMat(new THREE.MeshBasicMaterial({ map: basementSignTex }))
+  );
+  basementSign.rotation.y = Math.PI / 2;
+  basementSign.position.set(-10.65, FLOOR_Y + 2.35, 20.6);
+  clubInteriorGroup.add(basementSign);
 
   // Industrial Crates & Kegs flanking hallway entrance
   const crateGeo = trackGeo(new THREE.BoxGeometry(1.35, 1.35, 1.35));
@@ -2254,6 +3114,144 @@ export function createClubEnvironment(
     crate.position.set(cx, FLOOR_Y + 0.675, cz);
     rootGroup.add(crate);
     colliders.push({ minX: cx - 0.72, maxX: cx + 0.72, minZ: cz - 0.72, maxZ: cz + 0.72 });
+  });
+
+  // Bouncer Check-In Podium near Corridor Doorway + Mounted Wall Fire Extinguisher
+  const podium = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.76, 1.38, 0.62)), girderSteelMat);
+  podium.position.set(5.2, FLOOR_Y + 0.69, 17.1);
+  clubInteriorGroup.add(podium);
+  const cashBox = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.32, 0.14, 0.24)), safeBodyMat);
+  cashBox.position.set(5.2, FLOOR_Y + 1.45, 17.1);
+  clubInteriorGroup.add(cashBox);
+  colliders.push({ minX: 4.75, maxX: 5.65, minZ: 16.65, maxZ: 17.55 });
+
+  const fireExt = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.11, 0.11, 0.68, 10)), redCapMat);
+  fireExt.position.set(13.8, FLOOR_Y + 1.45, 16.36);
+  clubInteriorGroup.add(fireExt);
+
+  // --- SKETCHY EAST-WALL CHAIN-LINK VIP / STASH CAGE (x: 11.2..14.8, z: 22.0..28.4) ---
+  const vipChainTex = createChainLinkTexture();
+  disposableTextures.push(vipChainTex);
+  const vipChainMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x7a8290,
+      map: vipChainTex,
+      alphaTest: 0.35,
+      roughness: 0.42,
+      metalness: 0.85,
+      side: THREE.DoubleSide,
+    })
+  );
+  const addChainPanel = (x1: number, z1: number, x2: number, z2: number, collide = true) => {
+    const len = Math.hypot(x2 - x1, z2 - z1);
+    const panel = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(len, 3.15)), vipChainMat);
+    panel.position.set((x1 + x2) * 0.5, FLOOR_Y + 1.58, (z1 + z2) * 0.5);
+    panel.rotation.y = Math.atan2(x2 - x1, z2 - z1) - Math.PI / 2;
+    clubInteriorGroup.add(panel);
+    const rail = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(len, 0.06, 0.06)), girderSteelMat);
+    rail.position.set((x1 + x2) * 0.5, FLOOR_Y + 3.16, (z1 + z2) * 0.5);
+    rail.rotation.y = panel.rotation.y;
+    clubInteriorGroup.add(rail);
+    if (collide) {
+      colliders.push({
+        minX: Math.min(x1, x2) - 0.15,
+        maxX: Math.max(x1, x2) + 0.15,
+        minZ: Math.min(z1, z2) - 0.15,
+        maxZ: Math.max(z1, z2) + 0.15,
+      });
+    }
+  };
+  // Cage perimeter with open entry doorway at z: [24.0..26.5]
+  addChainPanel(11.3, 22.0, 14.8, 22.0, true);
+  addChainPanel(11.3, 28.4, 14.8, 28.4, true);
+  addChainPanel(11.3, 22.0, 11.3, 24.0, true);
+  addChainPanel(11.3, 26.5, 11.3, 28.4, true);
+  // Overhead doorway header bar + "VIP // COVER $50" neon placard
+  const vipHeader = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.08, 0.08, 2.6)), girderSteelMat);
+  vipHeader.position.set(11.3, FLOOR_Y + 3.16, 25.25);
+  clubInteriorGroup.add(vipHeader);
+  const vipSignTex = createClubSignTexture('VIP CAGE', 'COVER $50 // CASH', '#f59e0b');
+  disposableTextures.push(vipSignTex);
+  const vipSign = new THREE.Mesh(
+    trackGeo(new THREE.PlaneGeometry(1.55, 0.52)),
+    trackMat(new THREE.MeshBasicMaterial({ map: vipSignTex }))
+  );
+  vipSign.rotation.y = -Math.PI / 2;
+  vipSign.position.set(11.24, FLOOR_Y + 2.86, 25.25);
+  clubInteriorGroup.add(vipSign);
+
+  // Torn burgundy vinyl booth & stash table inside VIP Cage
+  const burgundyVinylMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x3a1216,
+      roughness: 0.62,
+      metalness: 0.08,
+      normalMap: textures.cloakNormalMap,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+    })
+  );
+  const vipSeat = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.92, 0.52, 5.2)), burgundyVinylMat);
+  vipSeat.position.set(14.3, FLOOR_Y + 0.26, 25.2);
+  clubInteriorGroup.add(vipSeat);
+  const vipBack = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.85, 5.2)), burgundyVinylMat);
+  vipBack.position.set(14.66, FLOOR_Y + 0.78, 25.2);
+  clubInteriorGroup.add(vipBack);
+  const vipTable = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.05, 0.78, 2.25)), darkWoodMat);
+  vipTable.position.set(12.95, FLOOR_Y + 0.39, 25.2);
+  clubInteriorGroup.add(vipTable);
+  const vipBottle = new THREE.Mesh(bottleGeo, bottleMatA);
+  vipBottle.position.set(12.85, FLOOR_Y + 0.96, 24.75);
+  clubInteriorGroup.add(vipBottle);
+  const vipCash = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.26, 0.05, 0.14)), billMat);
+  vipCash.position.set(13.1, FLOOR_Y + 0.81, 25.35);
+  vipCash.rotation.y = 0.45;
+  clubInteriorGroup.add(vipCash);
+  const vipBulb = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.08, 8, 8)), neonRedMat);
+  vipBulb.position.set(13.1, FLOOR_Y + 2.95, 25.2);
+  clubInteriorGroup.add(vipBulb);
+  colliders.push({ minX: 12.35, maxX: 13.55, minZ: 24.0, maxZ: 26.4 });
+
+  // SE & SW Corner Lounge Booths, High-Top Drum Tables, Trash Drum & Floor Drains
+  const seBoothSeat = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.0, 0.52, 6.4)), burgundyVinylMat);
+  seBoothSeat.position.set(14.2, FLOOR_Y + 0.26, 37.8);
+  clubInteriorGroup.add(seBoothSeat);
+  const seBoothBack = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.85, 6.4)), burgundyVinylMat);
+  seBoothBack.position.set(14.62, FLOOR_Y + 0.78, 37.8);
+  clubInteriorGroup.add(seBoothBack);
+
+  [
+    [12.3, 36.2],
+    [12.3, 39.6],
+    [-9.4, 21.8],
+  ].forEach(([tx, tz]) => {
+    const drumBase = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.34, 0.34, 1.05, 12)), oxidizedSteelMat);
+    drumBase.position.set(tx, FLOOR_Y + 0.525, tz);
+    clubInteriorGroup.add(drumBase);
+    const tblTop = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.56, 0.56, 0.06, 14)), darkWoodMat);
+    tblTop.position.set(tx, FLOOR_Y + 1.08, tz);
+    clubInteriorGroup.add(tblTop);
+    const btl = new THREE.Mesh(bottleGeo, bottleMatB);
+    btl.position.set(tx + 0.14, FLOOR_Y + 1.29, tz - 0.1);
+    clubInteriorGroup.add(btl);
+    colliders.push({ minX: tx - 0.58, maxX: tx + 0.58, minZ: tz - 0.58, maxZ: tz + 0.58 });
+  });
+
+  // SW Corner Cracked Vinyl Couch + Overflowing Trash Drum + Floor Drain Grates
+  const swCouch = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.8, 0.52, 0.95)), burgundyVinylMat);
+  swCouch.position.set(-8.6, FLOOR_Y + 0.26, 43.2);
+  clubInteriorGroup.add(swCouch);
+  const swTrash = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.36, 0.30, 0.95, 12)), safeBodyMat);
+  swTrash.position.set(-5.8, FLOOR_Y + 0.475, 43.1);
+  clubInteriorGroup.add(swTrash);
+  colliders.push({ minX: -10.2, maxX: -5.3, minZ: 42.5, maxZ: 43.8 });
+
+  [
+    [-1.4, 29.2],
+    [3.8, 31.4],
+  ].forEach(([dx, dz]) => {
+    const drain = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.95, 0.015, 0.95)), girderSteelMat);
+    drain.position.set(dx, FLOOR_Y + 0.006, dz);
+    clubInteriorGroup.add(drain);
   });
 
   // --- CLUB LIGHTING (All noShadow for rock-solid WebGPU/WebGL FPS) ---
@@ -2335,9 +3333,7 @@ export function createClubEnvironment(
   // --- ATMOSPHERIC FLOATING DUST & SMOKE HAZE MOTES (INTERROGATION ROOM + CLUB + ALLEY) ---
   const dustRand = makeSeededRand(77411);
   const dustCount = 260;
-  const dustPositions = new Float32Array(dustCount * 3);
-  const dustBaseY = new Float32Array(dustCount);
-  const dustPhases = new Float32Array(dustCount);
+  const dustDataArray = new Float32Array(dustCount * 4); // x, baseY, z, phase
   for (let i = 0; i < dustCount; i++) {
     let dx = 0;
     let dy = 0;
@@ -2358,44 +3354,78 @@ export function createClubEnvironment(
       dy = FLOOR_Y + 0.4 + dustRand() * 4.2;
       dz = 44.5 + dustRand() * 12.5;
     }
-    dustPositions[i * 3] = dx;
-    dustPositions[i * 3 + 1] = dy;
-    dustPositions[i * 3 + 2] = dz;
-    dustBaseY[i] = dy;
-    dustPhases[i] = dustRand() * Math.PI * 2;
+    dustDataArray[i * 4 + 0] = dx;
+    dustDataArray[i * 4 + 1] = dy;
+    dustDataArray[i * 4 + 2] = dz;
+    dustDataArray[i * 4 + 3] = dustRand() * Math.PI * 2;
   }
-  const dustGeo = trackGeo(new THREE.BufferGeometry());
-  dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
-  dustGeo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(dustCount * 2), 2));
+  const dustBaseAttr = new THREE.InstancedBufferAttribute(dustDataArray, 4);
+  const uDustTime = uniform(0.0);
+  const dustQuadGeo = trackGeo(new THREE.PlaneGeometry(0.046, 0.046));
+  const dustDataNode: any = instancedBufferAttribute(dustBaseAttr, 'vec4');
+  const dustPhase = dustDataNode.w;
+  const dustDriftX = cos(uDustTime.mul(0.31).add(dustPhase)).mul(0.06);
+  const dustDriftY = sin(uDustTime.mul(0.45).add(dustPhase)).mul(0.22);
+  const dustDriftZ = sin(uDustTime.mul(0.27).add(dustPhase.mul(1.3))).mul(0.06);
+  const dustWorldCenter = vec3(
+    dustDataNode.x.add(dustDriftX),
+    dustDataNode.y.add(dustDriftY),
+    dustDataNode.z.add(dustDriftZ)
+  );
+  const dustBillboardOffset = cameraWorldMatrix.mul(vec4(positionLocal.x, positionLocal.y, 0.0, 0.0)).xyz;
+
+  const dustUvs = uv();
+  const dustDist = length(dustUvs.sub(0.5));
+  const dustGaussian = exp(dustDist.mul(dustDist).mul(-18.0));
+  const dustEdge = float(1.0).sub(smoothstep(0.12, 0.47, dustDist));
+  const dustShimmer = float(0.75).add(sin(uDustTime.mul(0.9).add(dustPhase.mul(2.0))).mul(0.25));
+  const dustAlpha = dustGaussian.mul(dustEdge).mul(dustShimmer).mul(0.16);
+
   const dustMat = trackMat(
-    new THREE.PointsMaterial({
-      color: 0xd8cfc4,
-      size: 0.14,
+    new MeshBasicNodeMaterial({
       transparent: true,
-      opacity: 0.22,
       depthWrite: false,
-      sizeAttenuation: true,
+      alphaTest: 0.001,
+      blending: THREE.NormalBlending,
     })
   );
-  const atmosphericDustPoints = new THREE.Points(dustGeo, dustMat);
+  dustMat.positionNode = dustWorldCenter.add(dustBillboardOffset);
+  dustMat.colorNode = color(0xd8cfc4);
+  dustMat.opacityNode = dustAlpha;
+
+  const atmosphericDustPoints = new InstancedMesh(dustQuadGeo, dustMat, dustCount);
   atmosphericDustPoints.frustumCulled = false;
+  atmosphericDustPoints.castShadow = false;
+  atmosphericDustPoints.receiveShadow = false;
   rootGroup.add(atmosphericDustPoints);
 
-  // --- 4. ARTICULATED NPCS WITH BLACKED-OUT FACES (PURE BLACK CENSOR SQUARES) ---
+  // --- 4. ARTICULATED NPCS WITH BLACKED-OUT FACES (REALISTIC PLAYER-LEVEL SCALE) ---
+  // Player STANDING_EYE_Y = 2.60 above FLOOR_Y = -0.9 => 3.50 world units eye height (~3.76 full human height).
+  // Base unscaled rig stands ~2.45 units tall, so ~1.52 Y / ~1.37 XZ matches real adult human stature.
+  const HUMAN_BASE_SCALE_Y = 1.52;
+  const HUMAN_BASE_SCALE_XZ = 1.37;
+
   const rand = makeSeededRand(90210);
   const npcHeadGeo = trackGeo(new THREE.BoxGeometry(0.42, 0.46, 0.42));
   const npcTorsoGeo = trackGeo(new THREE.BoxGeometry(0.68, 0.92, 0.36));
   const npcShouldersGeo = trackGeo(new THREE.BoxGeometry(0.84, 0.22, 0.38));
-  const npcArmGeo = trackGeo(new THREE.BoxGeometry(0.20, 0.78, 0.20));
-  const npcLegGeo = trackGeo(new THREE.BoxGeometry(0.24, 0.95, 0.26));
   const npcHairGeo = trackGeo(new THREE.BoxGeometry(0.46, 0.16, 0.46));
   const censorPlaneGeo = trackGeo(new THREE.PlaneGeometry(0.56, 0.56));
   const censorBoxGeo = trackGeo(new THREE.BoxGeometry(0.48, 0.48, 0.48));
-  const npcHitGeo = trackGeo(new THREE.CylinderGeometry(0.55, 0.55, 2.75, 8));
+  const npcHitGeo = trackGeo(new THREE.CylinderGeometry(0.56, 0.56, 2.55, 8));
+
+  // Shared articulated limb & footwear geometries used by both club NPCs and ambush hostiles
+  const hostileThighGeo = trackGeo(new THREE.BoxGeometry(0.24, 0.48, 0.26));
+  const hostileShinGeo = trackGeo(new THREE.BoxGeometry(0.21, 0.42, 0.23));
+  const hostileBootGeo = trackGeo(new THREE.BoxGeometry(0.23, 0.14, 0.33));
+  const hostileUpperArmGeo = trackGeo(new THREE.BoxGeometry(0.20, 0.38, 0.20));
+  const hostileForearmGeo = trackGeo(new THREE.BoxGeometry(0.18, 0.36, 0.18));
+  const hostileHandGeo = trackGeo(new THREE.BoxGeometry(0.14, 0.12, 0.14));
 
   const skinMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x3b2c26, roughness: 0.85 }));
   const hairDarkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x09090b, roughness: 0.95 }));
   const pantsDarkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x111216, roughness: 0.9 }));
+  const hostileBootMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x151518, roughness: 0.58, metalness: 0.14 }));
 
   const jacketPalette = [
     0x18181c,
@@ -2431,33 +3461,61 @@ export function createClubEnvironment(
     walkPath?: Array<{ x: number; z: number }>;
     walkSpeed?: number;
   }) => {
+    const heightVar = opts.scaleY ?? 1.0;
+    const scaleY = HUMAN_BASE_SCALE_Y * heightVar;
+    const scaleXZ = HUMAN_BASE_SCALE_XZ * (0.96 + (heightVar - 1.0) * 0.45);
+
     const group = new THREE.Group();
     group.position.set(opts.x, FLOOR_Y, opts.z);
     group.rotation.y = opts.yaw;
-    if (opts.scaleY) group.scale.set(1, opts.scaleY, 1);
+    group.scale.set(scaleXZ, scaleY, scaleXZ);
     rootGroup.add(group);
 
     const jacketMat = jacketPalette[opts.jacketIdx ?? Math.floor(rand() * jacketPalette.length)];
 
-    // Legs pivoted from hip (~1.1m above FLOOR_Y)
+    // Articulated Pelvis Root so knees can bend naturally while boots stay planted on concrete
+    const pelvisGroup = new THREE.Group();
+    pelvisGroup.position.set(0, 1.0, 0);
+    group.add(pelvisGroup);
+
+    // Articulated Left Leg (Hip -> Thigh -> Knee -> Shin + Boot)
     const leftLegPivot = new THREE.Group();
-    leftLegPivot.position.set(-0.17, 1.0, 0);
-    const leftLeg = new THREE.Mesh(npcLegGeo, pantsDarkMat);
-    leftLeg.position.y = -0.475;
-    leftLegPivot.add(leftLeg);
-    group.add(leftLegPivot);
+    leftLegPivot.position.set(-0.17, 0, 0);
+    const leftThigh = new THREE.Mesh(hostileThighGeo, pantsDarkMat);
+    leftThigh.position.y = -0.24;
+    leftLegPivot.add(leftThigh);
+    const leftKneePivot = new THREE.Group();
+    leftKneePivot.position.set(0, -0.48, 0);
+    const leftShin = new THREE.Mesh(hostileShinGeo, pantsDarkMat);
+    leftShin.position.y = -0.21;
+    leftKneePivot.add(leftShin);
+    const leftBoot = new THREE.Mesh(hostileBootGeo, hostileBootMat);
+    leftBoot.position.set(0, -0.45, 0.04);
+    leftKneePivot.add(leftBoot);
+    leftLegPivot.add(leftKneePivot);
+    pelvisGroup.add(leftLegPivot);
 
+    // Articulated Right Leg (Hip -> Thigh -> Knee -> Shin + Boot)
     const rightLegPivot = new THREE.Group();
-    rightLegPivot.position.set(0.17, 1.0, 0);
-    const rightLeg = new THREE.Mesh(npcLegGeo, pantsDarkMat);
-    rightLeg.position.y = -0.475;
-    rightLegPivot.add(rightLeg);
-    group.add(rightLegPivot);
+    rightLegPivot.position.set(0.17, 0, 0);
+    const rightThigh = new THREE.Mesh(hostileThighGeo, pantsDarkMat);
+    rightThigh.position.y = -0.24;
+    rightLegPivot.add(rightThigh);
+    const rightKneePivot = new THREE.Group();
+    rightKneePivot.position.set(0, -0.48, 0);
+    const rightShin = new THREE.Mesh(hostileShinGeo, pantsDarkMat);
+    rightShin.position.y = -0.21;
+    rightKneePivot.add(rightShin);
+    const rightBoot = new THREE.Mesh(hostileBootGeo, hostileBootMat);
+    rightBoot.position.set(0, -0.45, 0.04);
+    rightKneePivot.add(rightBoot);
+    rightLegPivot.add(rightKneePivot);
+    pelvisGroup.add(rightLegPivot);
 
-    // Torso pivoted at waist (y = 1.0)
+    // Torso pivoted at waist (relative to pelvisGroup)
     const torsoGroup = new THREE.Group();
-    torsoGroup.position.set(0, 1.0, 0);
-    group.add(torsoGroup);
+    torsoGroup.position.set(0, 0, 0);
+    pelvisGroup.add(torsoGroup);
 
     const torsoMesh = new THREE.Mesh(npcTorsoGeo, jacketMat);
     torsoMesh.position.y = 0.46;
@@ -2467,19 +3525,38 @@ export function createClubEnvironment(
     shouldersMesh.position.y = 0.84;
     torsoGroup.add(shouldersMesh);
 
-    // Arms
+    // Articulated Left Arm (Shoulder -> Upper Arm -> Elbow -> Forearm + Hand)
     const leftArmPivot = new THREE.Group();
     leftArmPivot.position.set(-0.46, 0.86, 0);
-    const leftArmMesh = new THREE.Mesh(npcArmGeo, jacketMat);
-    leftArmMesh.position.y = -0.36;
-    leftArmPivot.add(leftArmMesh);
+    const leftUpperArm = new THREE.Mesh(hostileUpperArmGeo, jacketMat);
+    leftUpperArm.position.y = -0.19;
+    leftArmPivot.add(leftUpperArm);
+    const leftElbowPivot = new THREE.Group();
+    leftElbowPivot.position.set(0, -0.38, 0);
+    const leftForearm = new THREE.Mesh(hostileForearmGeo, jacketMat);
+    leftForearm.position.y = -0.18;
+    leftElbowPivot.add(leftForearm);
+    const leftHand = new THREE.Mesh(hostileHandGeo, skinMat);
+    leftHand.position.y = -0.38;
+    leftElbowPivot.add(leftHand);
+    leftArmPivot.add(leftElbowPivot);
     torsoGroup.add(leftArmPivot);
 
+    // Articulated Right Arm (Shoulder -> Upper Arm -> Elbow -> Forearm + Hand)
     const rightArmPivot = new THREE.Group();
     rightArmPivot.position.set(0.46, 0.86, 0);
-    const rightArmMesh = new THREE.Mesh(npcArmGeo, jacketMat);
-    rightArmMesh.position.y = -0.36;
-    rightArmPivot.add(rightArmMesh);
+    const rightUpperArm = new THREE.Mesh(hostileUpperArmGeo, jacketMat);
+    rightUpperArm.position.y = -0.19;
+    rightArmPivot.add(rightUpperArm);
+    const rightElbowPivot = new THREE.Group();
+    rightElbowPivot.position.set(0, -0.38, 0);
+    const rightForearm = new THREE.Mesh(hostileForearmGeo, jacketMat);
+    rightForearm.position.y = -0.18;
+    rightElbowPivot.add(rightForearm);
+    const rightHand = new THREE.Mesh(hostileHandGeo, skinMat);
+    rightHand.position.y = -0.38;
+    rightElbowPivot.add(rightHand);
+    rightArmPivot.add(rightElbowPivot);
     torsoGroup.add(rightArmPivot);
 
     // Head + Pure Black Square Face Redaction
@@ -2505,7 +3582,7 @@ export function createClubEnvironment(
 
     // Interaction Hit Cylinder
     const hitMesh = new THREE.Mesh(npcHitGeo, invisibleHitMat);
-    hitMesh.position.set(0, 1.4, 0);
+    hitMesh.position.set(0, 1.28, 0);
     hitMesh.userData = {
       interactType: 'NPC',
       npcId: opts.id,
@@ -2515,25 +3592,36 @@ export function createClubEnvironment(
     group.add(hitMesh);
     npcHitMeshes.push(hitMesh);
 
+    const walkSpd = opts.walkSpeed ?? 1.4;
     npcs.push({
       id: opts.id,
       role: opts.role,
       label: opts.label,
       group,
+      pelvisGroup,
       hitMesh,
       censorSquare,
       headGroup,
       torsoGroup,
       leftArmPivot,
+      leftElbowPivot,
       rightArmPivot,
+      rightElbowPivot,
       leftLegPivot,
+      leftKneePivot,
       rightLegPivot,
+      rightKneePivot,
       basePos: new THREE.Vector3(opts.x, FLOOR_Y, opts.z),
       baseYaw: opts.yaw,
-      radius: 0.56,
+      radius: 0.68,
       isDancer: opts.isDancer,
-      danceStyle: opts.danceStyle ?? Math.floor(rand() * 4),
+      danceStyle: opts.danceStyle ?? Math.floor(rand() * 5),
       phaseOffset: rand() * Math.PI * 2,
+      gaitPhase: rand() * Math.PI * 2,
+      gaitBlend: opts.walkPath && opts.walkPath.length >= 2 ? 1 : 0,
+      smoothSpeed: opts.walkPath && opts.walkPath.length >= 2 ? walkSpd : 0,
+      scaleXZ,
+      scaleY,
       lineCursor: 0,
       walkPath: opts.walkPath,
       walkSpeed: opts.walkSpeed,
@@ -2672,7 +3760,7 @@ export function createClubEnvironment(
     z: 17.5,
     yaw: 0,
     isDancer: true,
-    danceStyle: 3,
+    danceStyle: 4,
     jacketIdx: 4,
     scaleY: 1.02,
   });
@@ -2705,7 +3793,7 @@ export function createClubEnvironment(
       isDancer: true,
       danceStyle: i % 4,
       jacketIdx: i % jacketPalette.length,
-      scaleY: 0.94 + (i % 5) * 0.03,
+      scaleY: 0.95 + (i % 5) * 0.03,
     });
   });
 
@@ -2748,7 +3836,6 @@ export function createClubEnvironment(
       normalScale: new THREE.Vector2(0.55, 0.55),
     })
   );
-  const hostileBootMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x151518, roughness: 0.58, metalness: 0.14 }));
   const muzzleFlashEmissiveMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xfff0b2 }));
   const muzzleFlashOuterMat = trackMat(new THREE.MeshBasicMaterial({ color: 0xff8a24 }));
 
@@ -2781,12 +3868,6 @@ export function createClubEnvironment(
   const hostileHeadHitGeo = trackGeo(new THREE.BoxGeometry(0.76, 0.76, 0.76));
   const hostileBodyHitGeo = trackGeo(new THREE.CylinderGeometry(0.62, 0.56, 1.92, 8));
   const hostileShirtFrontGeo = trackGeo(new THREE.BoxGeometry(0.32, 0.78, 0.39));
-  const hostileThighGeo = trackGeo(new THREE.BoxGeometry(0.24, 0.48, 0.26));
-  const hostileShinGeo = trackGeo(new THREE.BoxGeometry(0.21, 0.42, 0.23));
-  const hostileBootGeo = trackGeo(new THREE.BoxGeometry(0.23, 0.14, 0.33));
-  const hostileUpperArmGeo = trackGeo(new THREE.BoxGeometry(0.20, 0.38, 0.20));
-  const hostileForearmGeo = trackGeo(new THREE.BoxGeometry(0.18, 0.36, 0.18));
-  const hostileHandGeo = trackGeo(new THREE.BoxGeometry(0.14, 0.12, 0.14));
   const woundCraterGeo = trackGeo(new THREE.OctahedronGeometry(0.18, 0));
   const woundShredGeo = trackGeo(new THREE.TetrahedronGeometry(0.12, 0));
   const ribShardGeo = trackGeo(new THREE.BoxGeometry(0.14, 0.032, 0.035));
@@ -2903,10 +3984,12 @@ export function createClubEnvironment(
     hp: number;
     scaleY: number;
   }) => {
+    const scaleY = HUMAN_BASE_SCALE_Y * opts.scaleY;
+    const scaleXZ = HUMAN_BASE_SCALE_XZ * (0.97 + (opts.scaleY - 1.0) * 0.45);
     const group = new THREE.Group();
     group.position.set(opts.x, FLOOR_Y, opts.z);
     group.rotation.y = opts.yaw;
-    group.scale.set(1, opts.scaleY, 1);
+    group.scale.set(scaleXZ, scaleY, scaleXZ);
     hostileRootGroup.add(group);
 
     const coatMat = opts.role === 'RIVAL_DEALER' ? rivalDealerCoatMat : smugglerCoatMat;
@@ -3030,7 +4113,7 @@ export function createClubEnvironment(
     // Pre-allocated World-Space Dropped Revolver (detaches on kill & clatters onto floor)
     const droppedGroup = buildHostileRevolverMesh();
     droppedGroup.visible = false;
-    droppedGroup.scale.setScalar(1.06);
+    droppedGroup.scale.setScalar(1.18);
     droppedRevolversRoot.add(droppedGroup);
 
     const droppedHitMesh = new THREE.Mesh(droppedRevolverHitGeo, invisibleHitMat);
@@ -3183,8 +4266,16 @@ export function createClubEnvironment(
       fallDir: new THREE.Vector3(0, 0, -1),
       headshotKilled: false,
       isMoving: false,
+      moveSpeed: 0,
+      gaitPhase: rand() * Math.PI * 2,
+      gaitBlend: 0,
+      velX: 0,
+      velZ: 0,
+      aimPitch: 0,
+      scaleXZ,
+      scaleY,
       phaseOffset: rand() * Math.PI * 2,
-      radius: 0.56,
+      radius: 0.66,
       stepAccum: rand() * 0.45,
       strafeDir: rand() > 0.5 ? 1 : -1,
       strafeTimer: 1.2 + rand() * 1.8,
@@ -3274,6 +4365,9 @@ export function createClubEnvironment(
     }
     for (let i = 0; i < clubNeonStrips.length; i++) {
       clubNeonStrips[i].visible = !active;
+    }
+    for (let i = 0; i < clubSpotCones.length; i++) {
+      clubSpotCones[i].visible = !active;
     }
     for (let i = 0; i < ambushEmergencyBars.length; i++) {
       ambushEmergencyBars[i].visible = active;
@@ -3543,7 +4637,7 @@ export function createClubEnvironment(
     const rx = nx * cT - nz * sT;
     const rz = nx * sT + nz * cT;
 
-    r.pelvisPos.set(hostile.pos.x, FLOOR_Y + 1.0, hostile.pos.z);
+    r.pelvisPos.set(hostile.pos.x, FLOOR_Y + 1.0 * hostile.scaleY, hostile.pos.z);
     const knockSpeed = hitZone === 'HEAD' ? 1.85 + Math.random() * 0.65 : 2.65 + Math.random() * 0.95;
     r.pelvisVel.set(
       hostile.fallDir.x * knockSpeed,
@@ -3718,7 +4812,7 @@ export function createClubEnvironment(
           h.deathProgress = Math.min(1, r.elapsed / 0.85);
 
           if (!r.settled) {
-            const floorPelvisY = FLOOR_Y + 0.21;
+            const floorPelvisY = FLOOR_Y + 0.21 * h.scaleXZ;
             for (let step = 0; step < subSteps; step++) {
               // Gravity & horizontal ballistic momentum
               r.pelvisVel.y -= 18.2 * dt;
@@ -3865,7 +4959,7 @@ export function createClubEnvironment(
             // Settle once body rests on concrete and angular energy dissipates
             if (
               r.elapsed > 1.85 &&
-              r.pelvisPos.y <= FLOOR_Y + 0.23 &&
+              r.pelvisPos.y <= FLOOR_Y + 0.23 * h.scaleXZ &&
               r.pelvisVel.lengthSq() < 0.015 &&
               Math.abs(r.pelvisPitchVel) < 0.08 &&
               Math.abs(r.pelvisRollVel) < 0.08
@@ -3900,27 +4994,64 @@ export function createClubEnvironment(
         h.muzzleFlashMesh.visible = false;
       }
 
+      // Smooth phase-continuous combat locomotion + tactical shooting stance
+      if (h.isMoving) {
+        h.gaitPhase += Math.max(1.2, h.moveSpeed) * clampedDt * 2.95;
+      }
+      h.gaitBlend = THREE.MathUtils.damp(h.gaitBlend, h.isMoving ? 1 : 0, 8.5, clampedDt);
+      const gb = h.gaitBlend;
+      const gp = h.gaitPhase;
       const flinchKick = h.flinchTimer > 0 ? Math.sin((h.flinchTimer / 0.24) * Math.PI) * 0.42 : 0;
-      const walkSwing = h.isMoving ? Math.sin(timeSec * 9.5 + h.phaseOffset) * 0.55 : 0;
+      const breathe = Math.sin(timeSec * 2.4 + h.phaseOffset);
 
-      h.group.position.set(h.pos.x, FLOOR_Y + (h.isMoving ? Math.abs(walkSwing) * 0.04 : 0), h.pos.z);
+      // Walk stride angles blended against grounded staggered combat stance
+      const stride = Math.sin(gp);
+      const lKneeSwing = Math.max(0, -Math.sin(gp + 0.42)) * 0.78 + Math.max(0, stride) * 0.14;
+      const rKneeSwing = Math.max(0, Math.sin(gp + 0.42)) * 0.78 + Math.max(0, -stride) * 0.14;
+      const idleStanceKnee = 0.18 + breathe * 0.015;
+      const pelvisDrop = (1 - gb) * 0.04 + gb * Math.abs(Math.cos(gp)) * 0.038;
+
+      h.group.position.set(h.pos.x, FLOOR_Y, h.pos.z);
       h.group.rotation.order = 'YXZ';
       h.group.rotation.set(0, h.yaw, 0);
-      h.pelvisGroup.position.set(0, 1.0, 0);
-      h.pelvisGroup.rotation.set(0, 0, 0);
+      h.pelvisGroup.position.set(0, 1.0 - pelvisDrop, 0);
+      h.pelvisGroup.rotation.set(
+        gb * 0.03,
+        (1 - gb) * -0.18 + gb * Math.cos(gp) * 0.08,
+        gb * stride * 0.05
+      );
 
-      h.leftLegPivot.rotation.set(walkSwing, 0, 0);
-      h.leftKneePivot.rotation.set(h.isMoving ? Math.max(0, -walkSwing * 0.65) : 0.04, 0, 0);
-      h.rightLegPivot.rotation.set(-walkSwing, 0, 0);
-      h.rightKneePivot.rotation.set(h.isMoving ? Math.max(0, walkSwing * 0.65) : 0.04, 0, 0);
+      const lHipIdle = -0.14;
+      const rHipIdle = 0.06;
+      h.leftLegPivot.rotation.set(THREE.MathUtils.lerp(lHipIdle, stride * 0.46, gb), 0, -0.04);
+      h.leftKneePivot.rotation.set(THREE.MathUtils.lerp(idleStanceKnee, lKneeSwing, gb), 0, 0);
+      h.rightLegPivot.rotation.set(THREE.MathUtils.lerp(rHipIdle, -stride * 0.46, gb), 0, 0.04);
+      h.rightKneePivot.rotation.set(THREE.MathUtils.lerp(idleStanceKnee * 0.9, rKneeSwing, gb), 0, 0);
 
-      h.torsoGroup.rotation.set(-flinchKick, 0, Math.sin(timeSec * 2.2 + h.phaseOffset) * 0.03);
-      h.leftArmPivot.rotation.set(-0.35, 0, 0.16);
-      h.leftElbowPivot.rotation.set(-0.42, 0, 0);
-      const recoilArm = h.muzzleFlashTimer > 0 ? -0.28 : 0;
-      h.rightArmPivot.rotation.set(-1.38 + recoilArm - flinchKick * 0.6, 0, -0.08);
-      h.rightElbowPivot.rotation.set(-0.12 + recoilArm * 0.35, 0, 0);
-      h.headGroup.rotation.set(0.04 - flinchKick * 0.5, 0, 0);
+      h.torsoGroup.rotation.set(
+        0.06 - flinchKick + breathe * 0.025,
+        (1 - gb) * 0.16 - gb * Math.cos(gp) * 0.09,
+        THREE.MathUtils.lerp(breathe * 0.02, -stride * 0.04, gb)
+      );
+      h.leftArmPivot.rotation.set(
+        -0.44 - gb * stride * 0.24 + breathe * 0.03,
+        0,
+        0.18 + gb * 0.04
+      );
+      h.leftElbowPivot.rotation.set(-0.62 - gb * Math.max(0, -stride) * 0.22, 0, 0);
+
+      const recoilArm = h.muzzleFlashTimer > 0 ? -0.32 * (h.muzzleFlashTimer / 0.12) : 0;
+      h.rightArmPivot.rotation.set(
+        -1.36 + h.aimPitch + recoilArm - flinchKick * 0.6 + breathe * 0.02,
+        0,
+        -0.08
+      );
+      h.rightElbowPivot.rotation.set(-0.18 + recoilArm * 0.35, 0, 0);
+      h.headGroup.rotation.set(
+        0.04 + h.aimPitch * 0.35 - flinchKick * 0.5 + breathe * 0.02,
+        (1 - gb) * -0.06,
+        gb * stride * 0.025
+      );
 
       // Billboard pure black censor square cleanly toward player camera
       if (h.censorSquare.visible) {
@@ -3942,14 +5073,14 @@ export function createClubEnvironment(
     }
   };
 
-  let dustFrameCounter = 0;
   let clubZonesHidden = false;
 
   const setClubZonesVisibility = (visible: boolean) => {
     djGroup.visible = visible;
     barGroup.visible = visible;
+    clubInteriorGroup.visible = visible;
+    streetExteriorGroup.visible = visible;
     getawayCarGroup.visible = visible;
-    alleyGround.visible = visible;
     for (let i = 0; i < npcs.length; i++) {
       npcs[i].group.visible = visible && !isAmbushMode;
     }
@@ -3976,18 +5107,9 @@ export function createClubEnvironment(
 
     const isSealedTableView = !isExploring && doorOpenProgress < 0.02;
 
-    // Subtle organic drift for atmospheric dust / smoke haze motes (throttled in Low mode & scoped to visible room when seated)
-    dustFrameCounter++;
-    if (!lowPerfMode || (dustFrameCounter & 1) === 0) {
-      const dustAttr = dustGeo.attributes.position as THREE.BufferAttribute;
-      const dArr = dustAttr.array as Float32Array;
-      const activeDustLimit = isSealedTableView ? 75 : dustCount;
-      for (let i = 0; i < activeDustLimit; i++) {
-        const ph = dustPhases[i];
-        dArr[i * 3 + 1] = dustBaseY[i] + Math.sin(timeSec * 0.45 + ph) * 0.22;
-      }
-      dustAttr.needsUpdate = true;
-    }
+    // GPU-driven soft dust drift (scoped to visible room when seated; throttled in Low mode via uniform)
+    uDustTime.value = lowPerfMode ? Math.floor(timeSec * 30) / 30 : timeSec;
+    atmosphericDustPoints.count = isSealedTableView ? 75 : dustCount;
 
     // When seated inside the sealed concrete Dealer's room, cull off-room nightclub/alley geometry & skip 20+ NPC updates (zero shader recompile)
     if (isSealedTableView) {
@@ -3999,9 +5121,23 @@ export function createClubEnvironment(
       clubBarLight.intensity = 0;
       clubEntryLight.intensity = 0;
       corridorRedLight.intensity = 0;
+      alleyStreetLight.intensity = 0;
+      alleyEastStreetLight.intensity = 0;
+      alleyStorefrontLight.intensity = 0;
       return;
     } else if (clubZonesHidden) {
       setClubZonesVisibility(true);
+    }
+
+    // Restore night street lighting & gently drift manhole steam wisps
+    alleyStreetLight.intensity = 18.5;
+    alleyEastStreetLight.intensity = 16.0;
+    alleyStorefrontLight.intensity = 10.5;
+    for (let si = 0; si < streetSteamWisps.length; si++) {
+      const sw = streetSteamWisps[si];
+      sw.mesh.position.y = sw.baseY + Math.sin(timeSec * 1.15 + sw.phase) * 0.16;
+      const pulse = 0.94 + Math.sin(timeSec * 0.85 + sw.phase) * 0.10;
+      sw.mesh.scale.set(pulse, 1.0 + Math.cos(timeSec * 0.9 + sw.phase) * 0.08, 1);
     }
 
     if (isAmbushMode) {
@@ -4034,10 +5170,14 @@ export function createClubEnvironment(
     const beatRad = beat.isPlaying ? beat.beatPhase * Math.PI * 2 : timeSec * 4.2;
     const barRad = beat.isPlaying ? beat.barPhase * Math.PI * 2 : timeSec * 1.05;
 
-    // Pulsing Subwoofer Cones & Club Lighting
+    // Pulsing Subwoofer Cones, Sweeping Volumetric Spots & Club Lighting
     const conePump = 1.0 + kick * 0.24;
     for (let i = 0; i < wooferCones.length; i++) {
       wooferCones[i].scale.set(conePump, 1, conePump);
+    }
+    for (let i = 0; i < clubSpotCones.length; i++) {
+      clubSpotCones[i].rotation.x = Math.sin(barRad + i * 2.1) * 0.26;
+      clubSpotCones[i].rotation.z = Math.cos(barRad * 0.5 + i * 1.7) * 0.28;
     }
 
     if (isExploring) {
@@ -4055,136 +5195,284 @@ export function createClubEnvironment(
       corridorRedLight.intensity = 4.5;
     }
 
-    // Animate NPCs + Billboard Black Face Censor Squares toward camera
+    // Animate NPCs with fluid articulated joints + Billboard Black Face Censor Squares toward camera
+    const dtAnim = Math.min(rawDt, 0.05);
     for (let i = 0; i < npcs.length; i++) {
       const npc = npcs[i];
 
       if (npc.isDancer) {
         const ph = npc.phaseOffset;
         const groove = Math.sin(beatRad + ph * 0.35);
+        const grooveLag = Math.sin(beatRad + ph * 0.35 - 0.55);
         const halfBeat = Math.sin(beatRad * 0.5 + ph);
         const step = Math.sin(barRad + ph);
 
-        // Weight shift & grounded knee/torso bounce on the kick
-        const bounceY = Math.pow(kick, 1.35) * 0.11 + Math.abs(groove) * 0.035;
-        npc.group.position.x = npc.basePos.x + step * (npc.danceStyle === 2 ? 0.16 : 0.06);
-        npc.group.position.y = npc.basePos.y - bounceY;
-        npc.group.rotation.y = npc.baseYaw + halfBeat * 0.24;
+        // Grounded knee flexion + hip bounce on the kick (feet stay planted on concrete, zero floor sinking)
+        const bounceSquat =
+          0.16 +
+          Math.pow(kick, 1.25) * 0.24 +
+          (0.5 + 0.5 * Math.cos(beatRad * 2.0 + ph * 0.7)) * 0.07;
+        const weightShift = halfBeat;
+        const lKneeFlex = bounceSquat + Math.max(0, weightShift) * 0.22;
+        const rKneeFlex = bounceSquat + Math.max(0, -weightShift) * 0.22;
 
-        npc.torsoGroup.rotation.x = 0.06 + kick * 0.12;
-        npc.torsoGroup.rotation.z = halfBeat * 0.11;
-        npc.torsoGroup.rotation.y = Math.cos(beatRad * 0.5 + ph) * 0.16;
+        npc.group.position.x = npc.basePos.x + step * (npc.danceStyle === 2 ? 0.24 : 0.11);
+        npc.group.position.y = npc.basePos.y;
+        npc.group.rotation.y = npc.baseYaw + halfBeat * 0.26;
 
-        // Style-varied arms (shoulders groove + elbows pumping)
+        npc.pelvisGroup.position.set(
+          weightShift * 0.045,
+          1.0 - bounceSquat * 0.28,
+          0
+        );
+        npc.pelvisGroup.rotation.set(
+          0.03 + kick * 0.04,
+          Math.sin(beatRad * 0.5 + ph) * 0.16,
+          weightShift * 0.08
+        );
+
+        npc.leftLegPivot.rotation.set(-lKneeFlex * 0.52, 0, -0.05 + weightShift * 0.04);
+        npc.leftKneePivot.rotation.set(lKneeFlex * 1.05, 0, 0);
+        npc.rightLegPivot.rotation.set(-rKneeFlex * 0.52, 0, 0.05 + weightShift * 0.04);
+        npc.rightKneePivot.rotation.set(rKneeFlex * 1.05, 0, 0);
+
+        npc.torsoGroup.rotation.set(
+          0.06 + kick * 0.11,
+          Math.cos(beatRad * 0.5 + ph) * 0.18,
+          -weightShift * 0.07
+        );
+
+        // Style-varied articulated arms (shoulders + delayed elbow follow-through)
         if (npc.danceStyle === 0) {
-          npc.leftArmPivot.rotation.x = -0.75 + groove * 0.45;
-          npc.leftArmPivot.rotation.z = 0.25 + kick * 0.22;
-          npc.rightArmPivot.rotation.x = -0.85 - groove * 0.45;
-          npc.rightArmPivot.rotation.z = -0.25 - kick * 0.22;
+          // Loose rhythmic groove with bent elbows
+          npc.leftArmPivot.rotation.set(-0.62 + groove * 0.34, 0.12, 0.22 + kick * 0.14);
+          npc.leftElbowPivot.rotation.set(-0.95 - grooveLag * 0.38, 0, 0);
+          npc.rightArmPivot.rotation.set(-0.68 - groove * 0.34, -0.12, -0.22 - kick * 0.14);
+          npc.rightElbowPivot.rotation.set(-0.95 + grooveLag * 0.38, 0, 0);
         } else if (npc.danceStyle === 1) {
-          // One arm raised on beat, other steady
-          npc.leftArmPivot.rotation.x = -0.45 + groove * 0.2;
-          npc.leftArmPivot.rotation.z = 0.18;
-          npc.rightArmPivot.rotation.x = -2.25 + Math.sin(beatRad + ph) * 0.38;
-          npc.rightArmPivot.rotation.z = -0.35;
+          // One arm raised swaying in the haze, other elbow grooving near waist
+          npc.leftArmPivot.rotation.set(-0.38 + groove * 0.18, 0.1, 0.18);
+          npc.leftElbowPivot.rotation.set(-0.82 - grooveLag * 0.28, 0, 0);
+          npc.rightArmPivot.rotation.set(-1.95 + Math.sin(beatRad + ph) * 0.28, -0.15, -0.34 + halfBeat * 0.12);
+          npc.rightElbowPivot.rotation.set(-0.68 + grooveLag * 0.32, 0, 0);
         } else if (npc.danceStyle === 2) {
-          // Two-step sway groove
-          npc.leftArmPivot.rotation.x = -0.65 + halfBeat * 0.35;
-          npc.leftArmPivot.rotation.z = 0.35;
-          npc.rightArmPivot.rotation.x = -0.65 - halfBeat * 0.35;
-          npc.rightArmPivot.rotation.z = -0.35;
+          // Two-step side sway with fluid elbow pendulum
+          npc.leftArmPivot.rotation.set(-0.52 + halfBeat * 0.28, 0.14, 0.32);
+          npc.leftElbowPivot.rotation.set(-0.88 - grooveLag * 0.24, 0, 0);
+          npc.rightArmPivot.rotation.set(-0.52 - halfBeat * 0.28, -0.14, -0.32);
+          npc.rightElbowPivot.rotation.set(-0.88 + grooveLag * 0.24, 0, 0);
+        } else if (npc.danceStyle === 4) {
+          // Resident DJ cueing headphones & working crossfader/knobs
+          const fader = Math.sin(timeSec * 3.8 + ph);
+          npc.leftArmPivot.rotation.set(-0.98 + fader * 0.14, 0.25, 0.22);
+          npc.leftElbowPivot.rotation.set(-1.28 + Math.sin(timeSec * 7.2) * 0.18, 0, 0);
+          npc.rightArmPivot.rotation.set(-0.92 - fader * 0.12, -0.28, -0.18);
+          npc.rightElbowPivot.rotation.set(-1.12 + Math.cos(timeSec * 5.6) * 0.24, 0, 0);
         } else {
-          // DJ / heavy head-nod bounce
-          npc.leftArmPivot.rotation.x = -0.95 + Math.sin(timeSec * 6.0 + ph) * 0.25;
-          npc.rightArmPivot.rotation.x = -0.95 + Math.cos(timeSec * 5.2 + ph) * 0.25;
+          // Heavy pocket nod & chest pump
+          npc.leftArmPivot.rotation.set(-0.74 + groove * 0.24, 0.16, 0.20);
+          npc.leftElbowPivot.rotation.set(-1.08 + grooveLag * 0.25, 0, 0);
+          npc.rightArmPivot.rotation.set(-0.74 - groove * 0.24, -0.16, -0.20);
+          npc.rightElbowPivot.rotation.set(-1.08 - grooveLag * 0.25, 0, 0);
         }
 
-        npc.leftLegPivot.rotation.x = Math.max(0, groove) * 0.22;
-        npc.rightLegPivot.rotation.x = Math.max(0, -groove) * 0.22;
-        npc.headGroup.rotation.x = 0.08 + kick * 0.22;
-        npc.headGroup.rotation.y = Math.sin(barRad * 0.5 + ph) * 0.18;
+        npc.headGroup.rotation.set(
+          0.08 + kick * 0.20 + Math.sin(beatRad + ph) * 0.05,
+          Math.sin(barRad * 0.5 + ph) * 0.20,
+          halfBeat * 0.07
+        );
       } else if (npc.walkPath && npc.walkPath.length >= 2) {
-        // Walking / patrolling club NPCs with realistic stride cycle & spatialized footsteps
+        // Walking / patrolling club NPCs with corner-blended steering, phase-continuous gait & zero snapping
         const distToPlayer = Math.hypot(playerPos.x - npc.currentPos.x, playerPos.z - npc.currentPos.z);
-        const yieldForPlayer = isExploring && distToPlayer < 1.85;
-        let isWalkingNow = false;
+        const yieldForPlayer = isExploring && distToPlayer < 1.95;
 
-        if (!yieldForPlayer) {
-          const wp = npc.walkPath[npc.waypointIdx % npc.walkPath.length];
-          const wdx = wp.x - npc.currentPos.x;
-          const wdz = wp.z - npc.currentPos.z;
-          const wDist = Math.hypot(wdx, wdz);
-          if (wDist < 0.32) {
-            npc.waypointIdx = (npc.waypointIdx + 1) % npc.walkPath.length;
-          } else {
-            const spd = (npc.walkSpeed ?? 1.4) * Math.min(rawDt, 0.05);
-            const step = Math.min(spd, wDist);
-            const prevX = npc.currentPos.x;
-            const prevZ = npc.currentPos.z;
-            npc.currentPos.x += (wdx / wDist) * step;
-            npc.currentPos.z += (wdz / wDist) * step;
-            const moved = Math.hypot(npc.currentPos.x - prevX, npc.currentPos.z - prevZ);
-            if (moved > 0.001) {
-              isWalkingNow = true;
-              const targetYaw = Math.atan2(wdx, wdz);
-              let yDiff = targetYaw - npc.currentYaw;
-              while (yDiff > Math.PI) yDiff -= Math.PI * 2;
-              while (yDiff < -Math.PI) yDiff += Math.PI * 2;
-              npc.currentYaw += yDiff * Math.min(1, rawDt * 6.5);
+        const wp = npc.walkPath[npc.waypointIdx % npc.walkPath.length];
+        const nextWp = npc.walkPath[(npc.waypointIdx + 1) % npc.walkPath.length];
+        let wdx = wp.x - npc.currentPos.x;
+        let wdz = wp.z - npc.currentPos.z;
+        let wDist = Math.hypot(wdx, wdz);
+        if (wDist < 0.55) {
+          npc.waypointIdx = (npc.waypointIdx + 1) % npc.walkPath.length;
+          const nextTarget = npc.walkPath[npc.waypointIdx];
+          wdx = nextTarget.x - npc.currentPos.x;
+          wdz = nextTarget.z - npc.currentPos.z;
+          wDist = Math.hypot(wdx, wdz);
+        }
 
-              npc.stepAccum += moved;
-              if (npc.stepAccum >= 0.78) {
-                npc.stepAccum -= 0.78;
-                if (isExploring && onNpcFootstep) {
-                  onNpcFootstep(npc.currentPos.x, npc.currentPos.z, npc.role === 'ENFORCER');
-                }
-              }
+        // Smooth corner lookahead blend as NPC approaches waypoint
+        let steerX = wdx / (wDist || 1);
+        let steerZ = wdz / (wDist || 1);
+        if (wDist < 1.25) {
+          const nDx = nextWp.x - wp.x;
+          const nDz = nextWp.z - wp.z;
+          const nLen = Math.hypot(nDx, nDz) || 1;
+          const cornerBlend = Math.max(0, (1.25 - wDist) / 0.7) * 0.45;
+          steerX = THREE.MathUtils.lerp(steerX, nDx / nLen, cornerBlend);
+          steerZ = THREE.MathUtils.lerp(steerZ, nDz / nLen, cornerBlend);
+          const sLen = Math.hypot(steerX, steerZ) || 1;
+          steerX /= sLen;
+          steerZ /= sLen;
+        }
+
+        const baseWalkSpeed = npc.walkSpeed ?? 1.4;
+        const targetSpeed = yieldForPlayer ? 0 : baseWalkSpeed;
+        npc.smoothSpeed = THREE.MathUtils.damp(npc.smoothSpeed, targetSpeed, 5.8, dtAnim);
+
+        if (npc.smoothSpeed > 0.04 && wDist > 0.01) {
+          const step = Math.min(npc.smoothSpeed * dtAnim, wDist + 0.2);
+          npc.currentPos.x += steerX * step;
+          npc.currentPos.z += steerZ * step;
+
+          const targetYaw = Math.atan2(steerX, steerZ);
+          let yDiff = targetYaw - npc.currentYaw;
+          while (yDiff > Math.PI) yDiff -= Math.PI * 2;
+          while (yDiff < -Math.PI) yDiff += Math.PI * 2;
+          npc.currentYaw += yDiff * (1 - Math.exp(-5.5 * dtAnim));
+
+          npc.gaitPhase += npc.smoothSpeed * dtAnim * 3.15;
+          npc.stepAccum += step;
+          if (npc.stepAccum >= 0.92 && npc.smoothSpeed > 0.45) {
+            npc.stepAccum -= 0.92;
+            if (isExploring && onNpcFootstep) {
+              onNpcFootstep(npc.currentPos.x, npc.currentPos.z, npc.role === 'ENFORCER');
             }
           }
         }
 
-        const strideCycle = isWalkingNow ? Math.sin(timeSec * 6.4 + npc.phaseOffset) : 0;
-        npc.group.position.set(
-          npc.currentPos.x,
-          FLOOR_Y + (isWalkingNow ? Math.abs(strideCycle) * 0.032 : 0),
-          npc.currentPos.z
+        npc.gaitBlend = THREE.MathUtils.damp(
+          npc.gaitBlend,
+          THREE.MathUtils.clamp(npc.smoothSpeed / Math.max(0.6, baseWalkSpeed * 0.7), 0, 1),
+          7.0,
+          dtAnim
         );
-        npc.group.rotation.y = npc.currentYaw;
-        npc.leftLegPivot.rotation.x = strideCycle * 0.44;
-        npc.rightLegPivot.rotation.x = -strideCycle * 0.44;
-        npc.leftArmPivot.rotation.x = -0.14 - strideCycle * 0.34;
-        npc.rightArmPivot.rotation.x = -0.14 + strideCycle * 0.34;
-        npc.torsoGroup.rotation.x = isWalkingNow ? 0.04 : Math.sin(timeSec * 1.9 + npc.phaseOffset) * 0.025;
-        npc.torsoGroup.rotation.z = strideCycle * 0.035;
 
-        let desiredHeadYaw = 0;
+        const gb = npc.gaitBlend;
+        const gp = npc.gaitPhase;
+        const stride = Math.sin(gp);
+        const breathe = Math.sin(timeSec * 1.8 + npc.phaseOffset);
+        const idleShift = Math.sin(timeSec * 0.75 + npc.phaseOffset);
+
+        // Articulated stride + relaxed standing idle blend (zero snapping on stop)
+        const lKnee = Math.max(0, -Math.sin(gp + 0.48)) * 0.82 + Math.max(0, stride) * 0.12;
+        const rKnee = Math.max(0, Math.sin(gp + 0.48)) * 0.82 + Math.max(0, -stride) * 0.12;
+        const idleLKnee = 0.08 + Math.max(0, idleShift) * 0.09;
+        const idleRKnee = 0.08 + Math.max(0, -idleShift) * 0.09;
+
+        const pelvisBob = gb * (Math.abs(Math.cos(gp)) * 0.042);
+        npc.group.position.set(npc.currentPos.x, FLOOR_Y, npc.currentPos.z);
+        npc.group.rotation.y = npc.currentYaw;
+        npc.pelvisGroup.position.set(
+          (1 - gb) * idleShift * 0.03,
+          1.0 - pelvisBob - (1 - gb) * 0.025,
+          0
+        );
+        npc.pelvisGroup.rotation.set(
+          0,
+          gb * Math.cos(gp) * 0.075,
+          gb * stride * 0.048 + (1 - gb) * idleShift * 0.03
+        );
+
+        npc.leftLegPivot.rotation.set(THREE.MathUtils.lerp(-0.04, stride * 0.48, gb), 0, -0.03);
+        npc.leftKneePivot.rotation.set(THREE.MathUtils.lerp(idleLKnee, lKnee, gb), 0, 0);
+        npc.rightLegPivot.rotation.set(THREE.MathUtils.lerp(-0.04, -stride * 0.48, gb), 0, 0.03);
+        npc.rightKneePivot.rotation.set(THREE.MathUtils.lerp(idleRKnee, rKnee, gb), 0, 0);
+
+        npc.torsoGroup.rotation.set(
+          THREE.MathUtils.lerp(breathe * 0.025, 0.055, gb),
+          -gb * Math.cos(gp) * 0.09,
+          THREE.MathUtils.lerp(-idleShift * 0.025, -stride * 0.038, gb)
+        );
+
+        const lArmFwd = -0.10 - gb * stride * 0.36 + (1 - gb) * breathe * 0.03;
+        const rArmFwd = -0.10 + gb * stride * 0.36 - (1 - gb) * breathe * 0.03;
+        npc.leftArmPivot.rotation.set(lArmFwd, 0, 0.08 + gb * 0.03);
+        npc.leftElbowPivot.rotation.set(
+          THREE.MathUtils.lerp(-0.34, -0.26 - Math.max(0, -stride) * 0.42, gb),
+          0,
+          0
+        );
+        npc.rightArmPivot.rotation.set(rArmFwd, 0, -0.08 - gb * 0.03);
+        npc.rightElbowPivot.rotation.set(
+          THREE.MathUtils.lerp(-0.34, -0.26 - Math.max(0, stride) * 0.42, gb),
+          0,
+          0
+        );
+
+        let desiredHeadYaw = Math.sin(timeSec * 0.55 + npc.phaseOffset) * 0.14;
         if (isExploring && distToPlayer < 7.5) {
           const worldAngle = Math.atan2(playerPos.x - npc.currentPos.x, playerPos.z - npc.currentPos.z);
           let rel = worldAngle - npc.currentYaw;
           while (rel > Math.PI) rel -= Math.PI * 2;
           while (rel < -Math.PI) rel += Math.PI * 2;
-          desiredHeadYaw = Math.max(-0.8, Math.min(0.8, rel));
+          desiredHeadYaw = Math.max(-0.82, Math.min(0.82, rel));
         }
-        npc.headGroup.rotation.y += (desiredHeadYaw - npc.headGroup.rotation.y) * 0.09;
-        npc.headGroup.rotation.x = 0.02 + kick * 0.03;
+        npc.headGroup.rotation.y = THREE.MathUtils.damp(npc.headGroup.rotation.y, desiredHeadYaw, 5.2, dtAnim);
+        npc.headGroup.rotation.x = THREE.MathUtils.damp(
+          npc.headGroup.rotation.x,
+          0.02 + kick * 0.03 + breathe * 0.02,
+          6.0,
+          dtAnim
+        );
+        npc.headGroup.rotation.z = gb * stride * 0.02;
       } else {
-        // Non-dancer grounded idle: breathing, subtle head tracking when player is near
-        const breathe = Math.sin(timeSec * 1.9 + npc.phaseOffset);
-        npc.torsoGroup.rotation.x = breathe * 0.03 + kick * 0.025;
-        npc.leftArmPivot.rotation.x = -0.14 + breathe * 0.04;
-        npc.rightArmPivot.rotation.x = -0.14 - breathe * 0.04;
+        // Non-dancer grounded living idle: organic weight shift, bent elbows, role-specific motion & smooth gaze tracking
+        const ph = npc.phaseOffset;
+        const breathe = Math.sin(timeSec * 1.85 + ph);
+        const shift = Math.sin(timeSec * 0.72 + ph);
+        const lRelaxKnee = 0.06 + Math.max(0, shift) * 0.14;
+        const rRelaxKnee = 0.06 + Math.max(0, -shift) * 0.14;
+
+        npc.pelvisGroup.position.set(shift * 0.04, 1.0 - 0.03 - Math.abs(shift) * 0.015, 0);
+        npc.pelvisGroup.rotation.set(0, shift * 0.04, shift * 0.042);
+
+        npc.leftLegPivot.rotation.set(-lRelaxKnee * 0.45, 0, -0.05);
+        npc.leftKneePivot.rotation.set(lRelaxKnee, 0, 0);
+        npc.rightLegPivot.rotation.set(-rRelaxKnee * 0.45, 0, 0.05);
+        npc.rightKneePivot.rotation.set(rRelaxKnee, 0, 0);
+
+        npc.torsoGroup.rotation.set(
+          breathe * 0.025 + kick * 0.025,
+          -shift * 0.05,
+          -shift * 0.03
+        );
+
+        if (npc.role === 'BARTENDER') {
+          // Bartender wipes counter / tends glasses behind the bar
+          const wipe = Math.sin(timeSec * 2.8 + ph);
+          npc.leftArmPivot.rotation.set(-0.42 + breathe * 0.04, 0.14, 0.12);
+          npc.leftElbowPivot.rotation.set(-0.85, 0, 0);
+          npc.rightArmPivot.rotation.set(-0.66 + wipe * 0.12, -0.22 + Math.cos(timeSec * 2.8 + ph) * 0.16, -0.12);
+          npc.rightElbowPivot.rotation.set(-0.98 + wipe * 0.14, 0, 0);
+        } else if (npc.role === 'LOOKOUT') {
+          // Door lookout stands with arms casually crossed / ready
+          npc.leftArmPivot.rotation.set(-0.46 + breathe * 0.02, 0.34, 0.10);
+          npc.leftElbowPivot.rotation.set(-1.22, 0, 0);
+          npc.rightArmPivot.rotation.set(-0.44 - breathe * 0.02, -0.32, -0.10);
+          npc.rightElbowPivot.rotation.set(-1.18, 0, 0);
+        } else {
+          npc.leftArmPivot.rotation.set(-0.14 + breathe * 0.04, 0.06, 0.09);
+          npc.leftElbowPivot.rotation.set(-0.42 + breathe * 0.05, 0, 0);
+          npc.rightArmPivot.rotation.set(-0.14 - breathe * 0.04, -0.06, -0.09);
+          npc.rightElbowPivot.rotation.set(-0.44 - breathe * 0.05, 0, 0);
+        }
 
         const distSq = npc.basePos.distanceToSquared(playerPos);
-        let desiredHeadYaw = 0;
+        let desiredHeadYaw = Math.sin(timeSec * 0.48 + ph) * (npc.role === 'LOOKOUT' ? 0.36 : 0.18);
         if (isExploring && distSq < 64) {
           const worldAngle = Math.atan2(playerPos.x - npc.basePos.x, playerPos.z - npc.basePos.z);
           let rel = worldAngle - npc.baseYaw;
           while (rel > Math.PI) rel -= Math.PI * 2;
           while (rel < -Math.PI) rel += Math.PI * 2;
-          desiredHeadYaw = Math.max(-0.85, Math.min(0.85, rel));
+          desiredHeadYaw = Math.max(-0.88, Math.min(0.88, rel));
         }
-        npc.headGroup.rotation.y += (desiredHeadYaw - npc.headGroup.rotation.y) * 0.08;
-        npc.headGroup.rotation.x = 0.03 + kick * 0.04;
+        npc.headGroup.rotation.y = THREE.MathUtils.damp(npc.headGroup.rotation.y, desiredHeadYaw, 4.8, dtAnim);
+        npc.headGroup.rotation.x = THREE.MathUtils.damp(
+          npc.headGroup.rotation.x,
+          (npc.role === 'BARTENDER' ? 0.09 : 0.02) + kick * 0.035 + breathe * 0.02,
+          5.5,
+          dtAnim
+        );
+        npc.headGroup.rotation.z = shift * 0.03;
       }
 
       // Keep the pure black face censor square facing the player's camera cleanly (skip far NPCs in Low perf mode)
@@ -4252,6 +5540,11 @@ export function createClubEnvironment(
       h.deathProgress = 0;
       h.headshotKilled = false;
       h.isMoving = false;
+      h.moveSpeed = 0;
+      h.gaitBlend = 0;
+      h.velX = 0;
+      h.velZ = 0;
+      h.aimPitch = 0;
       h.stepAccum = 0;
       h.strafeDir = i % 2 === 0 ? 1 : -1;
       h.strafeTimer = 1.0 + (i % 3) * 0.6;

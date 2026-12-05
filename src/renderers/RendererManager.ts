@@ -2,39 +2,6 @@ import { WebGPURenderer } from 'three/webgpu';
 
 let cachedWebGpuSupport: Promise<{ supported: boolean; reason?: string }> | null = null;
 
-export interface WebGpuFallbackState {
-  active: boolean;
-  reason: string | null;
-}
-
-let emergencyFallbackState: WebGpuFallbackState = {
-  active: false,
-  reason: null,
-};
-const fallbackListeners = new Set<(state: WebGpuFallbackState) => void>();
-
-export const getWebGpuEmergencyFallbackState = (): WebGpuFallbackState => emergencyFallbackState;
-
-export const activateWebGpuEmergencyFallback = (reason: string) => {
-  if (emergencyFallbackState.active) return;
-  emergencyFallbackState = { active: true, reason };
-  fallbackListeners.forEach((l) => l(emergencyFallbackState));
-};
-
-export const resetWebGpuEmergencyFallback = () => {
-  emergencyFallbackState = { active: false, reason: null };
-  fallbackListeners.forEach((l) => l(emergencyFallbackState));
-};
-
-export const subscribeWebGpuFallbackState = (
-  listener: (state: WebGpuFallbackState) => void
-) => {
-  fallbackListeners.add(listener);
-  return () => {
-    fallbackListeners.delete(listener);
-  };
-};
-
 export const isWebGPUSupported = async (forceRecheck: boolean = false): Promise<{ supported: boolean; reason?: string }> => {
   if (!forceRecheck && cachedWebGpuSupport) {
     return cachedWebGpuSupport;
@@ -140,19 +107,10 @@ export const createWebGPURenderer = async (
   options?: { forceWebGL?: boolean }
 ) => {
   const check = await isWebGPUSupported();
-  const shouldUseWebGL =
-    !check.supported ||
-    emergencyFallbackState.active ||
-    options?.forceWebGL === true;
+  const shouldUseWebGL = !check.supported || options?.forceWebGL === true;
 
-  if (shouldUseWebGL) {
-    if (emergencyFallbackState.active || options?.forceWebGL) {
-      console.warn(
-        `Emergency WebGL 2.0 backend activated (${emergencyFallbackState.reason || 'runtime fallback'}).`
-      );
-    } else {
-      console.warn(`WebGPU is unsupported (${check.reason || 'no compatible adapter'}). Forcing WebGL 2.0 backend.`);
-    }
+  if (shouldUseWebGL && !check.supported) {
+    console.info(`WebGPU is unsupported (${check.reason || 'no compatible adapter'}). Initializing WebGL 2.0 backend.`);
   }
 
   // Install benign teardown filters once (device lost logs & dropped popErrorScope rejections on device destruction)
@@ -198,6 +156,13 @@ export const createWebGPURenderer = async (
   }
 
   const renderer = new WebGPURenderer(rendererOptions);
+
+  // Disable Three.js silent internal WebGL fallback when WebGPU is selected
+  if (!shouldUseWebGL && typeof (renderer as any)._getFallback === 'function') {
+    (renderer as any)._getFallback = (err: any) => {
+      throw err instanceof Error ? err : new Error('WebGPU backend failed to initialize.');
+    };
+  }
 
   let isDisposed = false;
 

@@ -7,7 +7,7 @@ import { Arena3D, ShaderCompileProgress } from "./components/Arena3D";
 import { SubtitleDisplay } from "./components/SubtitleDisplay";
 import { CustomCursor } from "./components/CustomCursor";
 import { useGameState } from "./hooks/useGameState";
-import { playHeartbeat, setHeartbeatStatus, playTapSound, playUIHover, playUISliderTick, playUIClick, stopAmbientDrone } from "./audio";
+import { playHeartbeat, setHeartbeatStatus, playTapSound, playUIHover, playUISliderTick, playUIClick, stopAmbientDrone, setGameAudioPaused } from "./audio";
 import { CustomSelect, SelectOption } from "./components/CustomSelect";
 import { ControllerGlyph } from "./components/ControllerGlyph";
 import { Lock } from "lucide-react";
@@ -22,11 +22,7 @@ import {
   readSemanticGamepad,
   vibrateGamepad,
 } from "./controller";
-import {
-  isWebGPUSupported,
-  getWebGpuEmergencyFallbackState,
-  subscribeWebGpuFallbackState,
-} from "./renderers/RendererManager";
+import { isWebGPUSupported } from "./renderers/RendererManager";
 
 export const getDifficultyConfig = (diff: Difficulty, branch: GameBranch = 'REVAMPED') => {
   const isClassic = branch === 'CLASSIC';
@@ -111,6 +107,8 @@ export const getLowHealthThreshold = (diff: Difficulty, branch: GameBranch = 'RE
 };
 
 export default function App() {
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+
   const {
     gameState,
     difficulty: gameDifficulty,
@@ -141,10 +139,9 @@ export default function App() {
     returnToMenu,
     fireGun,
     useItem,
-  } = useGameState();
+  } = useGameState(isSettingsOpen);
 
   const [showDeathScreen, setShowDeathScreen] = useState(false);
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [selectedItemIndex, setSelectedItemIndex] = useState(0);
   const [isHigh, setIsHigh] = useState(false);
   const [revampedCompleted, setRevampedCompleted] = useState<boolean>(() => isRevampedCompleted());
@@ -173,6 +170,7 @@ export default function App() {
   const [inputType, setInputType] = useState<InputType>(() => getControllerSettings().inputType || "kbm");
   const [controllerLayout, setControllerLayout] = useState<ControllerLayout>(() => getControllerSettings().controllerLayout || "xbox");
   const [bloodEffectsEnabled, setBloodEffectsEnabled] = useState(() => getControllerSettings().bloodEffectsEnabled !== false);
+  const [graphicsBackend, setGraphicsBackend] = useState<'webgpu' | 'webgl'>(() => getControllerSettings().graphicsBackend || "webgpu");
   const [webGpuSupported, setWebGpuSupported] = useState<boolean>(true);
   const [arenaMounted, setArenaMounted] = useState(false);
   const [shadersCompiled, setShadersCompiled] = useState(false);
@@ -234,42 +232,33 @@ export default function App() {
     nightmareBlankCount = Math.max(0, unspentTotal - nightmareLiveCount);
   }
 
-  // Detect whether the browser supports WebGPU or if session emergency fallback is active
+  // Detect whether the browser supports WebGPU
   useEffect(() => {
-    const updateSupport = () => {
-      const fb = getWebGpuEmergencyFallbackState();
-      if (fb.active) {
-        setWebGpuSupported(false);
-        return;
-      }
-      isWebGPUSupported().then((res) => {
-        setWebGpuSupported(res.supported && !getWebGpuEmergencyFallbackState().active);
-      });
-    };
-    updateSupport();
-    return subscribeWebGpuFallbackState(updateSupport);
+    isWebGPUSupported().then((res) => {
+      setWebGpuSupported(res.supported);
+    });
   }, []);
+
+  useEffect(() => {
+    setGameAudioPaused(isSettingsOpen);
+  }, [isSettingsOpen]);
 
   useEffect(() => {
     const s = getControllerSettings();
     setInputType(s.inputType || "kbm");
     setControllerLayout(s.controllerLayout || "xbox");
     setBloodEffectsEnabled(s.bloodEffectsEnabled !== false);
+    setGraphicsBackend(s.graphicsBackend || "webgpu");
     return subscribeControllerSettings((updated) => {
       setInputType(updated.inputType);
       setControllerLayout(updated.controllerLayout || "xbox");
       setBloodEffectsEnabled(updated.bloodEffectsEnabled !== false);
+      setGraphicsBackend(updated.graphicsBackend || "webgpu");
     });
   }, []);
 
   const isPlayerTurn = gameState === "PLAYER_TURN";
   const showControls = isPlayerTurn;
-  const isActionInProgress =
-    gameState === "SHOOTING" ||
-    gameState === "ITEM_USE" ||
-    gameState === "LOADING" ||
-    gameState === "DEALER_TURN" ||
-    gameState === "ESCAPING";
 
   useEffect(() => {
     if (selectedItemIndex >= player.items.length) {
@@ -356,13 +345,14 @@ export default function App() {
   }, [player.health, gameState, activeDifficulty, activeBranch]);
 
   useEffect(() => {
+    if (isSettingsOpen) return;
     const interval = setInterval(() => {
       setIsHigh(
         !!playerDamageReductionEnd && Date.now() < playerDamageReductionEnd,
       );
     }, 200);
     return () => clearInterval(interval);
-  }, [playerDamageReductionEnd]);
+  }, [playerDamageReductionEnd, isSettingsOpen]);
 
   useEffect(() => {
     if (gameState === "GAME_OVER" && player.health <= 0) {
@@ -377,11 +367,11 @@ export default function App() {
 
   useEffect(() => {
     if (isSettingsOpen) {
-      if ((player.health <= 0 && gameState !== "MENU") || isActionInProgress) {
+      if ((player.health <= 0 && gameState !== "MENU") || gameState === "GAME_OVER" || gameState === "VICTORY") {
         setIsSettingsOpen(false);
       }
     }
-  }, [player.health, gameState, isSettingsOpen, isActionInProgress]);
+  }, [player.health, gameState, isSettingsOpen]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -399,16 +389,12 @@ export default function App() {
 
       if (e.key === "Tab" || e.key === "Escape") {
         e.preventDefault();
-        if (player.health <= 0 && gameState !== "MENU") return;
-        if (isActionInProgress) return;
+        if ((player.health <= 0 && gameState !== "MENU") || gameState === "GAME_OVER" || gameState === "VICTORY") return;
         setIsSettingsOpen((p) => !p);
         return;
       }
 
       if (isSettingsOpen) {
-        if (e.key === "Escape") {
-          setIsSettingsOpen(false);
-        }
         return;
       }
 
@@ -450,7 +436,7 @@ export default function App() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [gameState, isSettingsOpen, branch, difficulty, isActionInProgress, player.health]);
+  }, [gameState, isSettingsOpen, branch, difficulty, player.health]);
 
   useEffect(() => {
     let frameId = 0;
@@ -482,7 +468,7 @@ export default function App() {
       const sem = readSemanticGamepad(gp, s.controllerLayout);
 
       if (sem.start && !wasStartPressed) {
-        if ((player.health > 0 || gameState === "MENU") && !isActionInProgress) {
+        if ((player.health > 0 && gameState !== "GAME_OVER" && gameState !== "VICTORY") || gameState === "MENU") {
           setIsSettingsOpen((p) => !p);
           vibrateGamepad("click");
         }
@@ -565,7 +551,7 @@ export default function App() {
 
     frameId = requestAnimationFrame(uiGamepadLoop);
     return () => cancelAnimationFrame(frameId);
-  }, [gameState, isSettingsOpen, isActionInProgress, player.health]);
+  }, [gameState, isSettingsOpen, player.health]);
 
   return (
     <div className={`min-h-screen w-full relative flex flex-col crt ${bloodLevel > 150 ? 'shake-intense' : ''}`}>
@@ -626,6 +612,7 @@ export default function App() {
             selectedItemIndex={selectedItemIndex}
             bloodCurrency={bloodCurrency}
             showControls={showControls}
+            isPaused={isSettingsOpen}
             useItem={useItem}
             fireGun={fireGun}
             buyItem={buyItem}
@@ -805,7 +792,7 @@ export default function App() {
                 startGame(difficulty, false, branch);
                 return;
               }
-              const initialBackend = webGpuSupported ? "WEBGPU · WGSL" : "WEBGL 2.0 · GLSL";
+              const initialBackend = (webGpuSupported && graphicsBackend !== "webgl") ? "WEBGPU · WGSL" : "WEBGL 2.0 · GLSL";
               pendingStartRef.current = { difficulty, branch };
               setArenaMounted(true);
               setShaderCompileState({
@@ -832,10 +819,10 @@ export default function App() {
           {/* Immersive high-contrast floating overlay HUD */}
           {!showShaderScreen && (
             <div className="fixed inset-0 flex flex-col justify-between p-4 sm:p-8 z-10 pointer-events-none select-none">
-                  {((player.health > 0 && gameState !== "GAME_OVER" && gameState !== "ESCAPING" && gameState !== "VICTORY") || gameState === "MENU") && !isActionInProgress && (
+                  {((player.health > 0 && gameState !== "GAME_OVER" && gameState !== "VICTORY") || gameState === "MENU") && (
               <button
                  onClick={() => {
-                   if (((player.health > 0 && gameState !== "GAME_OVER" && gameState !== "ESCAPING" && gameState !== "VICTORY") || gameState === "MENU") && !isActionInProgress) {
+                   if ((player.health > 0 && gameState !== "GAME_OVER" && gameState !== "VICTORY") || gameState === "MENU") {
                      setIsSettingsOpen(true);
                    }
                  }}

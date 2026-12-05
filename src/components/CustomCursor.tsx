@@ -22,11 +22,31 @@ export const CustomCursor: React.FC = () => {
   const [isVisible, setIsVisible] = useState(false);
   const [inputMode, setInputMode] = useState(() => getControllerSettings().inputType);
   const [bursts, setBursts] = useState<Burst[]>([]);
-  
+  const [isFpHidden, setIsFpHidden] = useState(false);
+
   const posRef = useRef({ x: -100, y: -100 });
   const trailRef = useRef({ x: -100, y: -100 });
   const animFrameRef = useRef<number | null>(null);
   const burstIdRef = useRef(0);
+
+  const isHoveringHudControl = (target: EventTarget | null) => {
+    if (!(target instanceof Element)) return false;
+    return Boolean(
+      target.closest(
+        'button, a, select, input, textarea, [role="button"], [role="switch"], [role="tab"], [role="option"], [role="combobox"], [data-interactive], .settings-panel'
+      )
+    );
+  };
+
+  const shouldSuppressForFirstPerson = (target?: EventTarget | null) => {
+    if (document.pointerLockElement) return true;
+    if (document.body.dataset.fpNav === '1') {
+      if (document.querySelector('.settings-panel')) return false;
+      if (target && isHoveringHudControl(target)) return false;
+      return true;
+    }
+    return false;
+  };
 
   useEffect(() => {
     return subscribeControllerSettings((s) => {
@@ -38,6 +58,17 @@ export const CustomCursor: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    const syncFirstPersonSuppression = () => {
+      const suppressed = shouldSuppressForFirstPerson();
+      setIsFpHidden(suppressed);
+      if (suppressed) {
+        setIsVisible(false);
+        setIsHovered(false);
+        setIsClicked(false);
+        setBursts([]);
+      }
+    };
+
     const handleTouchStart = () => {
       markTouchActivity();
       setIsVisible(false);
@@ -50,6 +81,15 @@ export const CustomCursor: React.FC = () => {
         setIsVisible(false);
         return;
       }
+
+      if (shouldSuppressForFirstPerson(e.target)) {
+        setIsFpHidden(true);
+        setIsVisible(false);
+        setIsHovered(false);
+        return;
+      }
+
+      setIsFpHidden(false);
       posRef.current = { x: e.clientX, y: e.clientY };
       setPos({ x: e.clientX, y: e.clientY });
       setIsVisible(true);
@@ -68,6 +108,11 @@ export const CustomCursor: React.FC = () => {
     const handleMouseDown = (e: MouseEvent) => {
       if (isSyntheticMouseFromTouch()) return;
       if (getControllerSettings().inputType !== 'kbm') return;
+      if (shouldSuppressForFirstPerson(e.target)) {
+        setIsFpHidden(true);
+        setIsVisible(false);
+        return;
+      }
       setIsClicked(true);
       const id = burstIdRef.current++;
       setBursts(prev => [...prev, { id, x: e.clientX, y: e.clientY }]);
@@ -78,12 +123,25 @@ export const CustomCursor: React.FC = () => {
     
     const handleMouseUp = () => setIsClicked(false);
     const handleMouseLeave = () => setIsVisible(false);
-    const handleMouseEnter = () => {
+    const handleMouseEnter = (e: MouseEvent) => {
+      if (shouldSuppressForFirstPerson(e.target)) {
+        setIsFpHidden(true);
+        setIsVisible(false);
+        return;
+      }
       if (!isSyntheticMouseFromTouch() && getControllerSettings().inputType === 'kbm') {
         setIsVisible(true);
       }
     };
 
+    syncFirstPersonSuppression();
+
+    const bodyObserver = new MutationObserver(() => {
+      syncFirstPersonSuppression();
+    });
+    bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['data-fp-nav'] });
+
+    document.addEventListener('pointerlockchange', syncFirstPersonSuppression);
     window.addEventListener('touchstart', handleTouchStart, { capture: true, passive: true });
     window.addEventListener('mousemove', handleMouseMove, { capture: true });
     window.addEventListener('mousedown', handleMouseDown, { capture: true });
@@ -106,6 +164,8 @@ export const CustomCursor: React.FC = () => {
     animFrameRef.current = requestAnimationFrame(updateTrail);
 
     return () => {
+      bodyObserver.disconnect();
+      document.removeEventListener('pointerlockchange', syncFirstPersonSuppression);
       window.removeEventListener('touchstart', handleTouchStart, { capture: true });
       window.removeEventListener('mousemove', handleMouseMove, { capture: true });
       window.removeEventListener('mousedown', handleMouseDown, { capture: true });
@@ -116,7 +176,7 @@ export const CustomCursor: React.FC = () => {
     };
   }, []);
 
-  if (!isVisible || inputMode !== 'kbm') return null;
+  if (!isVisible || inputMode !== 'kbm' || isFpHidden || Boolean(document.pointerLockElement)) return null;
 
   return (
     <div className="pointer-events-none fixed inset-0 z-[99999] overflow-hidden select-none">

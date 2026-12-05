@@ -42,9 +42,11 @@ export interface ControllerSettings {
   webGpuUpscalingPreset: WebGpuUpscalingPreset;
   webGpuSharpening: number;
   showKeyboardHud?: boolean;
+  graphicsBackend?: 'webgpu' | 'webgl';
 }
 
-const STORAGE_KEY = 'dealer_controller_settings_v10';
+const STORAGE_KEY = 'dealer_controller_settings_v11';
+const LEGACY_STORAGE_KEY_V10 = 'dealer_controller_settings_v10';
 const LEGACY_STORAGE_KEY_V9 = 'dealer_controller_settings_v9';
 
 const isLikelyTouchDevice = (): boolean => {
@@ -58,43 +60,46 @@ const isLikelyTouchDevice = (): boolean => {
   }
 };
 
+const touchBoot = isLikelyTouchDevice();
+
 const defaultSettings: ControllerSettings = {
-  inputType: isLikelyTouchDevice() ? 'touch' : 'kbm',
+  inputType: touchBoot ? 'touch' : 'kbm',
   controllerLayout: 'xbox',
   autoDetectInput: true,
   rightStickSensitivity: 1.0,
   touchLookSensitivity: 1.0,
   swapWestNorth: false,
   customButtonMap: {},
-  graphicsPreset: 'Low',
+  graphicsPreset: touchBoot ? 'Low' : 'Medium',
   antiAliasing: 'fxaa',
-  postProcessing: 'low',
-  shadowQuality: 'low',
-  reflectionQuality: 'low',
-  textureFiltering: 2,
+  postProcessing: touchBoot ? 'low' : 'high',
+  shadowQuality: touchBoot ? 'low' : 'medium',
+  reflectionQuality: touchBoot ? 'low' : 'medium',
+  textureFiltering: touchBoot ? 2 : 4,
   materialEnhancements: true,
-  materialQuality: 'low',
-  bloomIntensity: 0.0,
-  gtaoEnabled: false,
-  gtaoQuality: 'low',
-  ssrEnabled: false,
-  ssrQuality: 'low',
-  volumetricSmokeEnabled: false,
-  volumetricSmokeQuality: 'low',
-  gpuComputePhysics: false,
-  computePhysicsQuality: 'low',
-  motionBlurEnabled: false,
-  motionBlurQuality: 'low',
-  motionBlurIntensity: 0.0,
+  materialQuality: touchBoot ? 'low' : 'medium',
+  bloomIntensity: touchBoot ? 0.14 : 0.28,
+  gtaoEnabled: !touchBoot,
+  gtaoQuality: touchBoot ? 'low' : 'medium',
+  ssrEnabled: !touchBoot,
+  ssrQuality: touchBoot ? 'low' : 'medium',
+  volumetricSmokeEnabled: !touchBoot,
+  volumetricSmokeQuality: touchBoot ? 'low' : 'medium',
+  gpuComputePhysics: !touchBoot,
+  computePhysicsQuality: touchBoot ? 'low' : 'medium',
+  motionBlurEnabled: true,
+  motionBlurQuality: touchBoot ? 'low' : 'medium',
+  motionBlurIntensity: touchBoot ? 0.28 : 0.45,
   bloodEffectsEnabled: true,
-  particleQuality: 'low',
+  particleQuality: touchBoot ? 'low' : 'medium',
   brightness: 1.0,
   rumbleEnabled: true,
   rumbleIntensity: 1.0,
-  polygonCount: 'low',
+  polygonCount: touchBoot ? 'low' : 'medium',
   webGpuUpscalingPreset: 'balanced',
-  webGpuSharpening: 0.65,
+  webGpuSharpening: 0.6,
   showKeyboardHud: true,
+  graphicsBackend: 'webgpu',
 };
 
 let currentSettings: ControllerSettings = { ...defaultSettings };
@@ -102,14 +107,15 @@ let lastTouchTimestamp = 0;
 
 const listeners = new Set<(s: ControllerSettings) => void>();
 
-// Initialization to load saved settings (with smooth v9 -> v10 migration for Low preset optimization)
+// Initialization to load saved settings (migrating v9/v10 user customizations cleanly)
 (() => {
   try {
-    const savedV10 = localStorage.getItem(STORAGE_KEY);
-    const savedRaw = savedV10 || localStorage.getItem(LEGACY_STORAGE_KEY_V9);
+    const savedV11 = localStorage.getItem(STORAGE_KEY);
+    const savedV10 = localStorage.getItem(LEGACY_STORAGE_KEY_V10);
+    const savedRaw = savedV11 || savedV10 || localStorage.getItem(LEGACY_STORAGE_KEY_V9);
     if (savedRaw) {
       const parsed = JSON.parse(savedRaw);
-      const isLegacyV9 = !savedV10;
+      const isLegacy = !savedV11;
       delete parsed.aiProvider;
       delete parsed.aiApiKey;
       delete parsed.aiCustomModel;
@@ -133,22 +139,17 @@ const listeners = new Set<(s: ControllerSettings) => void>();
       parsed.brightness = 1.0;
       delete parsed.useWebGPU;
       delete parsed.webglForcedByUser;
+      if (parsed.graphicsBackend !== 'webgpu' && parsed.graphicsBackend !== 'webgl') {
+        parsed.graphicsBackend = defaultSettings.graphicsBackend;
+      }
 
-      // Upgrade legacy v9 'Low' users onto the faster, lighter Low preset automatically
-      if (isLegacyV9 && parsed.graphicsPreset === 'Low') {
-        parsed.bloomIntensity = 0.0;
-        parsed.gtaoEnabled = false;
-        parsed.ssrEnabled = false;
-        parsed.volumetricSmokeEnabled = false;
-        parsed.gpuComputePhysics = false;
-        parsed.motionBlurEnabled = false;
-        parsed.motionBlurIntensity = 0.0;
-        parsed.webGpuUpscalingPreset = 'balanced';
-        parsed.webGpuSharpening = 0.65;
+      // Upgrade legacy default 'Low' users on desktop onto the enhanced Medium preset automatically; keep explicit Custom/High/Ultra intact
+      if (isLegacy && parsed.graphicsPreset === 'Low' && !touchBoot) {
+        Object.assign(parsed, defaultSettings);
       }
 
       currentSettings = { ...defaultSettings, ...parsed };
-      if (isLegacyV9) {
+      if (isLegacy) {
         try { localStorage.setItem(STORAGE_KEY, JSON.stringify(currentSettings)); } catch {}
       }
       listeners.forEach(l => l(currentSettings));

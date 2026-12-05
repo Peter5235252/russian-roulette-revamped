@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { WebGPURenderer, RenderPipeline, PMREMGenerator, MeshBasicNodeMaterial } from 'three/webgpu';
-import { pass, reflector } from 'three/tsl';
+import { pass, reflector, uv, length, exp, smoothstep, float, materialOpacity } from 'three/tsl';
 import { fsr1 } from 'three/examples/jsm/tsl/display/FSR1Node.js';
 import { fxaa } from 'three/examples/jsm/tsl/display/FXAANode.js';
 import { smaa } from 'three/examples/jsm/tsl/display/SMAANode.js';
@@ -89,19 +89,12 @@ import { ControllerGlyph, getControllerGlyphHtml } from './ControllerGlyph';
 import {
   createWebGPURenderer,
   isWebGPUSupported,
-  activateWebGpuEmergencyFallback,
-  resetWebGpuEmergencyFallback,
-  canAcquireWebGL2Context,
 } from '../renderers/RendererManager';
 import {
   estimateRoughHardwareProfile,
   RoughHardwareProfile,
 } from '../graphics/RoughHardwareProfile';
-import {
-  WebGPUWatchdog,
-  WebGPUFailureReport,
-} from '../graphics/WebGPUWatchdog';
-import { AlertCircle, Terminal, Cpu, RefreshCw, ShieldCheck, AlertTriangle } from 'lucide-react';
+import { AlertCircle, Terminal, RefreshCw } from 'lucide-react';
 
 export interface ShaderCompileProgress {
   backend: string;
@@ -126,6 +119,7 @@ interface Arena3DProps {
   selectedItemIndex: number;
   bloodCurrency: number;
   showControls: boolean;
+  isPaused?: boolean;
   useItem: (index: number, target: 'player' | 'dealer') => void;
   fireGun: (target: 'player' | 'dealer', sender: 'player' | 'dealer') => void;
   buyItem: (type: ItemType, cost: number) => void;
@@ -181,6 +175,7 @@ export function Arena3D({
   selectedItemIndex,
   bloodCurrency,
   showControls,
+  isPaused = false,
   useItem,
   fireGun,
   buyItem,
@@ -206,6 +201,9 @@ export function Arena3D({
   const onEscapeCompleteRef = useRef(onEscapeComplete);
   const onEscapeFailedRef = useRef(onEscapeFailed);
   const escapeFadeRef = useRef<HTMLDivElement>(null);
+  const isPausedRef = useRef(isPaused);
+  isPausedRef.current = isPaused;
+  const pauseTransitionCallbackRef = useRef<((paused: boolean) => void) | null>(null);
   onCompileProgressRef.current = onShaderCompileProgress;
   onCompileCompleteRef.current = onShaderCompileComplete;
   onCompileErrorRef.current = onShaderCompileError;
@@ -359,18 +357,15 @@ export function Arena3D({
   const triggerEscapeReloadRef = useRef<(() => void) | null>(null);
   const [webGpuError, setWebGpuError] = useState<string | null>(null);
   const [isRecheckingWebGpu, setIsRecheckingWebGpu] = useState(false);
-  const [fallbackOverlay, setFallbackOverlay] = useState<{
-    phase: 'switching' | 'complete';
-    reason: string;
-    progress: number;
-    stage: string;
-  } | null>(null);
   const webGpuErrorRef = useRef<string | null>(null);
-  const fallbackOverlayTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     webGpuErrorRef.current = webGpuError;
   }, [webGpuError]);
+
+  useEffect(() => {
+    pauseTransitionCallbackRef.current?.(isPaused);
+  }, [isPaused]);
 
   const handleRetryWebGpu = async () => {
     setIsRecheckingWebGpu(true);
@@ -1799,10 +1794,12 @@ export function Arena3D({
     };
 
     // --- SETUP THREE.JS ---
+    const interiorFogColor = new THREE.Color(0x110808);
+    const streetFogColor = new THREE.Color(0x080c15);
     const scene = new THREE.Scene();
     scene.fog = new THREE.FogExp2(0x110808, 0.035);
 
-    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 160);
+    const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 210);
     camera.position.set(0, 3.4, 5.5);
     camera.lookAt(0, 0.5, -1);
 
@@ -2862,53 +2859,82 @@ export function Arena3D({
     const unitShellCylinderGeo = new THREE.CylinderGeometry(0.5, 0.5, 1, 8);
     const unitBulletGeo = new THREE.CylinderGeometry(0.35, 0.35, 1, 8);
     const unitPixelSplatGeo = new THREE.BoxGeometry(1, 1, 0.05);
-    const unitQuadSplatGeo = new THREE.CylinderGeometry(0.5, 0.5, 0.002, 4);
-    const unitHexSplatGeo = new THREE.CylinderGeometry(0.5, 0.5, 0.002, 6);
-    const unitOctagonSplatGeo = new THREE.CylinderGeometry(0.5, 0.5, 0.002, 8);
+    const unitFloorSplatGeo = new THREE.PlaneGeometry(1, 1);
+    unitFloorSplatGeo.rotateX(-Math.PI / 2);
+    const unitWallSplatGeo = new THREE.PlaneGeometry(1, 1);
 
-    const sharedBloodMat = new THREE.MeshStandardMaterial({ 
-      color: 0xffffff, 
-      roughness: 0.14, 
-      metalness: 0.08,
-      flatShading: true,
-      transparent: true,
-      opacity: 1.0,
-      depthWrite: true
-    });
-    const sharedDarkBloodMat = new THREE.MeshStandardMaterial({ 
-      color: 0xffffff, 
-      roughness: 0.22, 
-      metalness: 0.05,
-      flatShading: true,
-      transparent: true,
-      opacity: 1.0,
-      depthWrite: true
-    });
-    const sharedBrightBloodMat = new THREE.MeshStandardMaterial({ 
-      color: 0xffffff, 
-      roughness: 0.12, 
-      metalness: 0.10,
-      flatShading: true,
-      transparent: true,
-      opacity: 1.0,
-      depthWrite: true
-    });
-    const sharedAirborneBloodMat = new THREE.MeshStandardMaterial({ 
-      color: 0x330202, 
-      roughness: 0.12, 
+    const sharedBloodMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: proceduralTextures.bloodSplatMap,
+      roughnessMap: proceduralTextures.bloodSplatRoughnessMap,
+      normalMap: proceduralTextures.bloodSplatNormalMap,
+      normalScale: new THREE.Vector2(1.45, 1.45),
+      roughness: 0.14,
       metalness: 0.12,
+      envMapIntensity: 1.45,
+      alphaTest: 0.22,
+      transparent: false,
+      depthWrite: true,
+      side: THREE.DoubleSide,
+    });
+    const sharedDarkBloodMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: proceduralTextures.bloodSplatMap,
+      roughnessMap: proceduralTextures.bloodSplatRoughnessMap,
+      normalMap: proceduralTextures.bloodSplatNormalMap,
+      normalScale: new THREE.Vector2(1.25, 1.25),
+      roughness: 0.20,
+      metalness: 0.08,
+      envMapIntensity: 1.25,
+      alphaTest: 0.26,
+      transparent: false,
+      depthWrite: true,
+      side: THREE.DoubleSide,
+    });
+    const sharedBrightBloodMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: proceduralTextures.bloodSplatMap,
+      roughnessMap: proceduralTextures.bloodSplatRoughnessMap,
+      normalMap: proceduralTextures.bloodSplatNormalMap,
+      normalScale: new THREE.Vector2(1.6, 1.6),
+      roughness: 0.07,
+      metalness: 0.16,
+      envMapIntensity: 1.65,
+      alphaTest: 0.28,
+      transparent: false,
+      depthWrite: true,
+      side: THREE.DoubleSide,
+    });
+    const sharedWallBloodMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: proceduralTextures.bloodStreakMap,
+      normalMap: proceduralTextures.bloodStreakNormalMap,
+      normalScale: new THREE.Vector2(1.5, 1.5),
+      roughness: 0.15,
+      metalness: 0.12,
+      envMapIntensity: 1.4,
+      alphaTest: 0.18,
+      transparent: false,
+      depthWrite: true,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -2,
+    });
+    const sharedAirborneBloodMat = new THREE.MeshStandardMaterial({
+      color: 0x3b0202,
+      roughness: 0.08,
+      metalness: 0.15,
       flatShading: true,
-      transparent: true,
-      opacity: 1.0,
-      depthWrite: true
+      transparent: false,
+      depthWrite: true,
     });
     const sharedGoreChunkMat = new THREE.MeshStandardMaterial({
       color: 0x450505,
       roughness: 0.20,
       metalness: 0.08,
       flatShading: true,
-      transparent: true,
-      opacity: 1.0,
+      transparent: false,
       depthWrite: true,
     });
     const sharedGoreClotMat = new THREE.MeshStandardMaterial({
@@ -2916,32 +2942,38 @@ export function Arena3D({
       roughness: 0.14,
       metalness: 0.10,
       flatShading: true,
-      transparent: true,
-      opacity: 1.0,
+      transparent: false,
       depthWrite: true,
     });
     const sharedSparkMat = new THREE.MeshBasicMaterial({ 
       color: 0xffcc00 
     });
-    const sharedSmokeMat = new THREE.MeshBasicMaterial({ 
-      color: 0xb8bec6, 
-      map: proceduralTextures.smokeSpriteMap,
-      transparent: true, 
+    const smokeDist = length(uv().sub(0.5));
+    const smokeGaussian = exp(smokeDist.mul(smokeDist).mul(-16.0));
+    const smokeEdgeMask = float(1.0).sub(smoothstep(0.12, 0.47, smokeDist));
+    const smokePuffMask = smokeGaussian.mul(smokeEdgeMask);
+
+    const sharedSmokeMat = new MeshBasicNodeMaterial({
+      color: 0xb8bec6,
+      transparent: true,
       opacity: 0.24,
+      alphaTest: 0.001,
       depthWrite: false,
       side: THREE.DoubleSide,
+      blending: THREE.NormalBlending,
     });
-    const sharedHighSmokeMat = new THREE.MeshStandardMaterial({ 
-      color: 0xc8d0d8, 
-      map: proceduralTextures.smokeSpriteMap,
-      transparent: true, 
-      opacity: 0.22, 
-      roughness: 0.96,
-      metalness: 0.0,
+    sharedSmokeMat.opacityNode = (materialOpacity as any).mul(smokePuffMask);
+
+    const sharedHighSmokeMat = new MeshBasicNodeMaterial({
+      color: 0xc8d0d8,
+      transparent: true,
+      opacity: 0.22,
+      alphaTest: 0.001,
       depthWrite: false,
       side: THREE.DoubleSide,
-      blending: THREE.NormalBlending
+      blending: THREE.NormalBlending,
     });
+    sharedHighSmokeMat.opacityNode = (materialOpacity as any).mul(smokePuffMask);
     const sharedLiquidMat = new THREE.MeshBasicMaterial({ 
       color: 0xbf7713, 
       transparent: true, 
@@ -2982,11 +3014,11 @@ export function Arena3D({
     });
 
     // Pre-allocated, pre-warmed smoke material pools (eliminates runtime Material.clone() & dispose stalls on WebGPU)
-    const SMOKE_POOL_SIZE = 28;
-    const lowSmokeMatPool: THREE.MeshBasicMaterial[] = [];
-    const highSmokeMatPool: THREE.MeshStandardMaterial[] = [];
-    const lowSmokeFree: THREE.MeshBasicMaterial[] = [];
-    const highSmokeFree: THREE.MeshStandardMaterial[] = [];
+    const SMOKE_POOL_SIZE = 48;
+    const lowSmokeMatPool: MeshBasicNodeMaterial[] = [];
+    const highSmokeMatPool: MeshBasicNodeMaterial[] = [];
+    const lowSmokeFree: MeshBasicNodeMaterial[] = [];
+    const highSmokeFree: MeshBasicNodeMaterial[] = [];
     for (let sp = 0; sp < SMOKE_POOL_SIZE; sp++) {
       const lm = sharedSmokeMat.clone();
       lm.userData = { smokePoolTier: 'low' };
@@ -2997,7 +3029,7 @@ export function Arena3D({
       highSmokeMatPool.push(hm);
       highSmokeFree.push(hm);
     }
-    const acquireSmokeMat = (isHigh: boolean): THREE.MeshBasicMaterial | THREE.MeshStandardMaterial => {
+    const acquireSmokeMat = (isHigh: boolean): MeshBasicNodeMaterial => {
       if (isHigh) {
         return highSmokeFree.pop() || sharedHighSmokeMat;
       }
@@ -3007,12 +3039,12 @@ export function Arena3D({
       if (!mat || Array.isArray(mat)) return;
       const tier = mat.userData?.smokePoolTier;
       if (tier === 'low') {
-        const bm = mat as THREE.MeshBasicMaterial;
+        const bm = mat as MeshBasicNodeMaterial;
         bm.color.setHex(0xb8bec6);
         bm.opacity = 0;
         if (!lowSmokeFree.includes(bm)) lowSmokeFree.push(bm);
       } else if (tier === 'high') {
-        const sm = mat as THREE.MeshStandardMaterial;
+        const sm = mat as MeshBasicNodeMaterial;
         sm.color.setHex(0xc8d0d8);
         sm.opacity = 0;
         if (!highSmokeFree.includes(sm)) highSmokeFree.push(sm);
@@ -3035,7 +3067,7 @@ export function Arena3D({
       ...dealerWounds.ownedMaterials,
       ...wristWound.ownedMaterials,
       ...medkitArm.ownedMaterials,
-      sharedBloodMat, sharedDarkBloodMat, sharedBrightBloodMat, sharedAirborneBloodMat,
+      sharedBloodMat, sharedDarkBloodMat, sharedBrightBloodMat, sharedWallBloodMat, sharedAirborneBloodMat,
       sharedGoreChunkMat, sharedGoreClotMat,
       sharedSparkMat, sharedSmokeMat, sharedHighSmokeMat, sharedLiquidMat, sharedDebrisMat, sharedSplatMat,
       sharedBrassShellMat, sharedBlankShellMat, sharedBulletMat, sharedGlassShardMat,
@@ -3056,7 +3088,7 @@ export function Arena3D({
       ...medkitArm.ownedGeometries,
       goreGeos.goreShardGeo, goreGeos.goreRibbonGeo, goreGeos.bloodDropGeo, goreGeos.irregularSplatGeo, goreGeos.lensStreakGeo,
       unitBoxGeo, unitCircleGeo, unitSmokeSphereGeo, unitSmokeQuadGeo,
-      unitShellCylinderGeo, unitBulletGeo, unitPixelSplatGeo, unitQuadSplatGeo, unitHexSplatGeo, unitOctagonSplatGeo,
+      unitShellCylinderGeo, unitBulletGeo, unitPixelSplatGeo, unitFloorSplatGeo, unitWallSplatGeo,
       revolverPickupGeo,
       ...(mirrorReflectorGeo ? [mirrorReflectorGeo] : [])
     ]);
@@ -3187,35 +3219,43 @@ export function Arena3D({
     };
 
 
-    // --- INSTANCED LANDED BLOOD SYSTEM & PARTICLE POOLING ---
+    // --- INSTANCED LANDED BLOOD SYSTEM & WALL/PILLAR SPATTER DECALS ---
     const MAX_LANDED_BLOOD = 4000;
-    const landedCoreBloodIM = new THREE.InstancedMesh(goreGeos.irregularSplatGeo, sharedBloodMat, MAX_LANDED_BLOOD);
-    const landedDarkBloodIM = new THREE.InstancedMesh(goreGeos.irregularSplatGeo, sharedDarkBloodMat, MAX_LANDED_BLOOD);
-    const landedBrightBloodIM = new THREE.InstancedMesh(unitHexSplatGeo, sharedBrightBloodMat, MAX_LANDED_BLOOD);
+    const MAX_WALL_BLOOD = 1000;
+    const landedCoreBloodIM = new THREE.InstancedMesh(unitFloorSplatGeo, sharedBloodMat, MAX_LANDED_BLOOD);
+    const landedDarkBloodIM = new THREE.InstancedMesh(unitFloorSplatGeo, sharedDarkBloodMat, MAX_LANDED_BLOOD);
+    const landedBrightBloodIM = new THREE.InstancedMesh(unitFloorSplatGeo, sharedBrightBloodMat, MAX_LANDED_BLOOD);
+    const landedWallBloodIM = new THREE.InstancedMesh(unitWallSplatGeo, sharedWallBloodMat, MAX_WALL_BLOOD);
 
     landedCoreBloodIM.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAX_LANDED_BLOOD * 3), 3);
     landedDarkBloodIM.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAX_LANDED_BLOOD * 3), 3);
     landedBrightBloodIM.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAX_LANDED_BLOOD * 3), 3);
+    landedWallBloodIM.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAX_WALL_BLOOD * 3), 3);
 
     landedCoreBloodIM.count = 0;
     landedDarkBloodIM.count = 0;
     landedBrightBloodIM.count = 0;
+    landedWallBloodIM.count = 0;
 
     landedCoreBloodIM.receiveShadow = true;
     landedDarkBloodIM.receiveShadow = true;
     landedBrightBloodIM.receiveShadow = true;
+    landedWallBloodIM.receiveShadow = false;
 
     landedCoreBloodIM.renderOrder = 5;
     landedDarkBloodIM.renderOrder = 4;
     landedBrightBloodIM.renderOrder = 6;
+    landedWallBloodIM.renderOrder = 5;
 
     scene.add(landedCoreBloodIM);
     scene.add(landedDarkBloodIM);
     scene.add(landedBrightBloodIM);
+    scene.add(landedWallBloodIM);
 
     let landedCoreCount = 0;
     let landedDarkCount = 0;
     let landedBrightCount = 0;
+    let landedWallCount = 0;
 
     interface LandedSplatData {
       birthTime: number;
@@ -3233,10 +3273,13 @@ export function Arena3D({
     const landedCoreSplats: LandedSplatData[] = [];
     const landedDarkSplats: LandedSplatData[] = [];
     const landedBrightSplats: LandedSplatData[] = [];
+    const landedWallSplats: LandedSplatData[] = [];
 
     const dummyMatrix = new THREE.Matrix4();
     const dummyQuat = new THREE.Quaternion();
+    const dummyRollQuat = new THREE.Quaternion();
     const dummyEuler = new THREE.Euler();
+    const UNIT_Z = new THREE.Vector3(0, 0, 1);
 
     const addLandedSplat = (
       type: 'CORE' | 'DARK' | 'BRIGHT',
@@ -3247,7 +3290,9 @@ export function Arena3D({
     ): number => {
       dummyEuler.set(0, rotY, 0);
       dummyQuat.setFromEuler(dummyEuler);
-      dummyMatrix.compose(pos, dummyQuat, scale);
+      // Scale organic starburst plane across XZ without exaggerating degenerate polygon bounds
+      const scaledXZ = new THREE.Vector3(scale.x * 1.35, 1.0, scale.z * 1.35);
+      dummyMatrix.compose(pos, dummyQuat, scaledXZ);
 
       // Realistic, gritty, dark visceral blood or authentic amber whiskey stain
       const freshCol = new THREE.Color(colorHex);
@@ -3258,33 +3303,31 @@ export function Arena3D({
 
       if (isWhiskeyColor) {
         if (colorHex === 0x6e2806) {
-          freshCol.setRGB(0.19 + Math.random() * 0.04, 0.042 + Math.random() * 0.015, 0.004);
+          freshCol.setRGB(0.22 + Math.random() * 0.05, 0.05 + Math.random() * 0.015, 0.005);
         } else if (colorHex === 0xb85214) {
-          freshCol.setRGB(0.38 + Math.random() * 0.08, 0.115 + Math.random() * 0.03, 0.012);
+          freshCol.setRGB(0.40 + Math.random() * 0.08, 0.125 + Math.random() * 0.03, 0.014);
         } else {
-          freshCol.setRGB(0.26 + Math.random() * 0.07, 0.068 + Math.random() * 0.022, 0.007 + Math.random() * 0.004);
+          freshCol.setRGB(0.28 + Math.random() * 0.07, 0.075 + Math.random() * 0.022, 0.008 + Math.random() * 0.004);
         }
-        // Whiskey gently soaks & darkens into wood/concrete over time while keeping its amber-brown hue
-        targetR = Math.max(0.06, freshCol.r * 0.48);
-        targetG = Math.max(0.016, freshCol.g * 0.42);
-        targetB = Math.max(0.003, freshCol.b * 0.35);
+        targetR = Math.max(0.07, freshCol.r * 0.5);
+        targetG = Math.max(0.018, freshCol.g * 0.44);
+        targetB = Math.max(0.003, freshCol.b * 0.36);
       } else {
-        if (colorHex === 0x2a0000 || colorHex === 0x8b0000 || colorHex === 0x3a0000) {
-          // Deep gritty dark venous/arterial red (approx #320303 - #3f0404)
-          const darkRed = 0.20 + Math.random() * 0.08;
-          const darkGreen = 0.008 + Math.random() * 0.006;
-          const darkBlue = 0.008 + Math.random() * 0.006;
+        if (colorHex === 0x2a0000 || colorHex === 0x8b0000 || colorHex === 0x3a0000 || colorHex === 0x240000 || colorHex === 0x2c0101) {
+          // Deep gritty arterial/venous crimson
+          const darkRed = 0.24 + Math.random() * 0.11;
+          const darkGreen = 0.007 + Math.random() * 0.006;
+          const darkBlue = 0.007 + Math.random() * 0.005;
           freshCol.setRGB(darkRed, darkGreen, darkBlue);
         } else {
-          // Normalize any explicit hex to stay within gritty dark realistic bounds
-          freshCol.r = Math.min(0.28, freshCol.r * 0.45);
-          freshCol.g = Math.min(0.015, freshCol.g * 0.3);
-          freshCol.b = Math.min(0.015, freshCol.b * 0.3);
+          freshCol.r = Math.min(0.34, Math.max(0.14, freshCol.r * 0.55));
+          freshCol.g = Math.min(0.018, freshCol.g * 0.35);
+          freshCol.b = Math.min(0.016, freshCol.b * 0.35);
         }
-        // Calculate realistic aged oxidized target color (congealed, dried dark brownish-black scab/crust)
-        targetR = Math.max(0.038, freshCol.r * 0.22 + (Math.random() * 0.01));
-        targetG = Math.max(0.008, freshCol.g * 0.4 + 0.003); // natural rust/brownish oxidation
-        targetB = Math.max(0.005, freshCol.b * 0.3);
+        // Aged oxidized target color (congealed dried brownish-black crust)
+        targetR = Math.max(0.042, freshCol.r * 0.24 + (Math.random() * 0.012));
+        targetG = Math.max(0.009, freshCol.g * 0.42 + 0.003);
+        targetB = Math.max(0.006, freshCol.b * 0.32);
       }
 
       const splatData: LandedSplatData = {
@@ -3297,7 +3340,7 @@ export function Arena3D({
         targetB,
         pos: pos.clone(),
         rotY,
-        baseScale: scale.clone()
+        baseScale: scaledXZ.clone()
       };
 
       if (type === 'CORE' && landedCoreCount < MAX_LANDED_BLOOD) {
@@ -3332,6 +3375,146 @@ export function Arena3D({
         return idx;
       }
       return -1;
+    };
+
+    const addWallBloodSplat = (
+      surfacePos: THREE.Vector3,
+      wallNormal: THREE.Vector3,
+      width: number,
+      height: number,
+      rollAngle = 0
+    ): number => {
+      if (landedWallCount >= MAX_WALL_BLOOD) return -1;
+      const n = wallNormal.clone().normalize();
+      dummyQuat.setFromUnitVectors(UNIT_Z, n);
+      if (Math.abs(rollAngle) > 0.001) {
+        dummyRollQuat.setFromAxisAngle(UNIT_Z, rollAngle);
+        dummyQuat.multiply(dummyRollQuat);
+      }
+      const placedPos = surfacePos.clone().addScaledVector(n, 0.012 + (landedWallCount % 5) * 0.002);
+      const scaleVec = new THREE.Vector3(width, height, 1.0);
+      dummyMatrix.compose(placedPos, dummyQuat, scaleVec);
+
+      const freshCol = new THREE.Color().setRGB(
+        0.26 + Math.random() * 0.12,
+        0.008 + Math.random() * 0.006,
+        0.007 + Math.random() * 0.005
+      );
+      const idx = landedWallCount;
+      landedWallBloodIM.setMatrixAt(idx, dummyMatrix);
+      landedWallBloodIM.setColorAt(idx, freshCol);
+      landedWallSplats[idx] = {
+        birthTime: animRef.current.time,
+        initialR: freshCol.r,
+        initialG: freshCol.g,
+        initialB: freshCol.b,
+        targetR: Math.max(0.045, freshCol.r * 0.25),
+        targetG: Math.max(0.010, freshCol.g * 0.45 + 0.003),
+        targetB: Math.max(0.006, freshCol.b * 0.35),
+        pos: placedPos,
+        rotY: 0,
+        baseScale: scaleVec,
+      };
+      landedWallCount++;
+      landedWallBloodIM.count = landedWallCount;
+      landedWallBloodIM.instanceMatrix.needsUpdate = true;
+      if (landedWallBloodIM.instanceColor) landedWallBloodIM.instanceColor.needsUpdate = true;
+      return idx;
+    };
+
+    const projectWallBloodSpatter = (
+      origin: THREE.Vector3,
+      exitDir: THREE.Vector3,
+      isHeadshot: boolean,
+      maxDist = 5.2
+    ) => {
+      const d = exitDir.clone().normalize();
+      const verticalPlanes: { x?: number; z?: number; minOther: number; maxOther: number; normal: THREE.Vector3 }[] = [
+        // Interrogation room rear & side concrete/brick walls
+        { z: -6.78, minOther: -7.2, maxOther: 7.2, normal: new THREE.Vector3(0, 0, 1) },
+        // Club outer walls
+        { x: -10.78, minOther: 16.0, maxOther: 43.8, normal: new THREE.Vector3(1, 0, 0) },
+        { x: 14.78, minOther: 16.0, maxOther: 43.8, normal: new THREE.Vector3(-1, 0, 0) },
+        { z: 16.22, minOther: -10.8, maxOther: 8.8, normal: new THREE.Vector3(0, 0, 1) },
+        { z: 43.78, minOther: -10.8, maxOther: -1.95, normal: new THREE.Vector3(0, 0, -1) },
+        { z: 43.78, minOther: 1.95, maxOther: 14.8, normal: new THREE.Vector3(0, 0, -1) },
+        // Corridor walls
+        { x: 9.02, minOther: 5.2, maxOther: 16.0, normal: new THREE.Vector3(1, 0, 0) },
+        { x: 11.98, minOther: 2.2, maxOther: 16.0, normal: new THREE.Vector3(-1, 0, 0) },
+        // Concrete structural pillars
+        { x: -4.06, minOther: 24.45, maxOther: 25.55, normal: new THREE.Vector3(-1, 0, 0) },
+        { x: -2.94, minOther: 24.45, maxOther: 25.55, normal: new THREE.Vector3(1, 0, 0) },
+        { z: 24.44, minOther: -4.05, maxOther: -2.95, normal: new THREE.Vector3(0, 0, -1) },
+        { z: 25.56, minOther: -4.05, maxOther: -2.95, normal: new THREE.Vector3(0, 0, 1) },
+        { x: 4.94, minOther: 24.45, maxOther: 25.55, normal: new THREE.Vector3(-1, 0, 0) },
+        { x: 6.06, minOther: 24.45, maxOther: 25.55, normal: new THREE.Vector3(1, 0, 0) },
+        { z: 24.44, minOther: 4.95, maxOther: 6.05, normal: new THREE.Vector3(0, 0, -1) },
+        { z: 25.56, minOther: 4.95, maxOther: 6.05, normal: new THREE.Vector3(0, 0, 1) },
+        { x: -4.06, minOther: 33.95, maxOther: 35.05, normal: new THREE.Vector3(-1, 0, 0) },
+        { x: -2.94, minOther: 33.95, maxOther: 35.05, normal: new THREE.Vector3(1, 0, 0) },
+        { z: 33.94, minOther: -4.05, maxOther: -2.95, normal: new THREE.Vector3(0, 0, -1) },
+        { z: 35.06, minOther: -4.05, maxOther: -2.95, normal: new THREE.Vector3(0, 0, 1) },
+        { x: 4.94, minOther: 33.95, maxOther: 35.05, normal: new THREE.Vector3(-1, 0, 0) },
+        { x: 6.06, minOther: 33.95, maxOther: 35.05, normal: new THREE.Vector3(1, 0, 0) },
+        { z: 33.94, minOther: 4.95, maxOther: 6.05, normal: new THREE.Vector3(0, 0, -1) },
+        { z: 35.06, minOther: 4.95, maxOther: 6.05, normal: new THREE.Vector3(0, 0, 1) },
+      ];
+
+      let bestT = maxDist;
+      let bestPos: THREE.Vector3 | null = null;
+      let bestNorm: THREE.Vector3 | null = null;
+
+      for (let i = 0; i < verticalPlanes.length; i++) {
+        const pl = verticalPlanes[i];
+        if (d.dot(pl.normal) >= -0.05) continue; // Facing away from ray
+        if (pl.z !== undefined && Math.abs(d.z) > 1e-4) {
+          const t = (pl.z - origin.z) / d.z;
+          if (t > 0.1 && t < bestT) {
+            const hx = origin.x + d.x * t;
+            const hy = origin.y + d.y * t;
+            if (hx >= pl.minOther && hx <= pl.maxOther && hy > -0.6 && hy < 4.8) {
+              bestT = t;
+              bestPos = new THREE.Vector3(hx, hy, pl.z);
+              bestNorm = pl.normal;
+            }
+          }
+        } else if (pl.x !== undefined && Math.abs(d.x) > 1e-4) {
+          const t = (pl.x - origin.x) / d.x;
+          if (t > 0.1 && t < bestT) {
+            const hz = origin.z + d.z * t;
+            const hy = origin.y + d.y * t;
+            if (hz >= pl.minOther && hz <= pl.maxOther && hy > -0.6 && hy < 4.8) {
+              bestT = t;
+              bestPos = new THREE.Vector3(pl.x, hy, hz);
+              bestNorm = pl.normal;
+            }
+          }
+        }
+      }
+
+      if (bestPos && bestNorm) {
+        const spreadScale = 0.65 + bestT * 0.22;
+        const mainW = (isHeadshot ? 1.15 : 0.82) * spreadScale;
+        const mainH = (isHeadshot ? 1.55 : 1.15) * spreadScale;
+        addWallBloodSplat(bestPos, bestNorm, mainW, mainH, (Math.random() - 0.5) * 0.35);
+
+        const satelliteStreaks = isHeadshot ? 3 : 2;
+        for (let s = 0; s < satelliteStreaks; s++) {
+          const tangent = Math.abs(bestNorm.z) > 0.5 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 0, 1);
+          const offsetPos = bestPos
+            .clone()
+            .addScaledVector(tangent, (Math.random() - 0.5) * 0.9 * spreadScale)
+            .add(new THREE.Vector3(0, (Math.random() - 0.5) * 0.65 * spreadScale, 0));
+          offsetPos.y = Math.max(-0.35, Math.min(4.2, offsetPos.y));
+          addWallBloodSplat(
+            offsetPos,
+            bestNorm,
+            0.38 + Math.random() * 0.45,
+            0.75 + Math.random() * 0.95,
+            (Math.random() - 0.5) * 0.55
+          );
+        }
+      }
     };
 
     // Active blood puddles that ooze / creep slightly outward before coagulating
@@ -3488,27 +3671,51 @@ export function Arena3D({
       if (brightUpdated && landedBrightBloodIM.instanceColor) {
         landedBrightBloodIM.instanceColor.needsUpdate = true;
       }
+
+      let wallUpdated = false;
+      for (let i = 0; i < landedWallCount; i++) {
+        const s = landedWallSplats[i];
+        if (!s) continue;
+        const age = Math.max(0, currentTime - s.birthTime);
+        const t = Math.min(1.0, 1.0 - Math.exp(-age / (BLOOD_OXIDATION_TIME * 0.55)));
+        if (t > 0.002) {
+          const r = s.initialR + (s.targetR - s.initialR) * t;
+          const g = s.initialG + (s.targetG - s.initialG) * t;
+          const b = s.initialB + (s.targetB - s.initialB) * t;
+          tempAgeCol.setRGB(r, g, b);
+          landedWallBloodIM.setColorAt(i, tempAgeCol);
+          wallUpdated = true;
+        }
+      }
+      if (wallUpdated && landedWallBloodIM.instanceColor) {
+        landedWallBloodIM.instanceColor.needsUpdate = true;
+      }
     };
 
     const clearBloodSplatters = () => {
       sharedBloodMat.opacity = 1.0;
       sharedDarkBloodMat.opacity = 1.0;
       sharedBrightBloodMat.opacity = 1.0;
+      sharedWallBloodMat.opacity = 1.0;
       sharedAirborneBloodMat.opacity = 1.0;
-      
+
       // 1. Reset instanced landed blood counts and splat metadata
       landedCoreCount = 0;
       landedDarkCount = 0;
       landedBrightCount = 0;
+      landedWallCount = 0;
       landedCoreSplats.length = 0;
       landedDarkSplats.length = 0;
       landedBrightSplats.length = 0;
+      landedWallSplats.length = 0;
       landedCoreBloodIM.count = 0;
       landedDarkBloodIM.count = 0;
       landedBrightBloodIM.count = 0;
+      landedWallBloodIM.count = 0;
       landedCoreBloodIM.instanceMatrix.needsUpdate = true;
       landedDarkBloodIM.instanceMatrix.needsUpdate = true;
       landedBrightBloodIM.instanceMatrix.needsUpdate = true;
+      landedWallBloodIM.instanceMatrix.needsUpdate = true;
 
       // 2. Remove all active airborne blood particles and return to pool
       for (let i = activeParticles.length - 1; i >= 0; i--) {
@@ -3545,6 +3752,8 @@ export function Arena3D({
       wristWound.reset();
       medkitArm.reset();
       if (computeBloodSystem) computeBloodSystem.clear();
+      if (computeSparksSystem) computeSparksSystem.clear();
+      if (volumetricSmokeSystem) volumetricSmokeSystem.clear();
 
       // 3. Clean up camera lens attached splats
       if (camera.children.length > 0) {
@@ -3662,6 +3871,7 @@ export function Arena3D({
           speed * 3.0,
           4.5
         );
+        return;
       }
 
       // 1. Psychological horror camera lens low-poly crimson droplet splash on heavy hits
@@ -4224,9 +4434,14 @@ export function Arena3D({
 
     // Subscribe to settings changes synchronously so cleanup can unsubscribe without leaks
     const unsubscribeSettings = subscribeControllerSettings((updatedSettings) => {
+      const nextTargetWebGL = !checkWebGpuSupported || updatedSettings.graphicsBackend === 'webgl';
+      if (hasCompletedInitialInit && nextTargetWebGL !== desiredWebGL) {
+        desiredWebGL = nextTargetWebGL;
+        void switchRenderingBackend(nextTargetWebGL);
+      }
+
       const nextGKey = computeGraphicsSettingsKey(updatedSettings);
       if (nextGKey !== lastAppliedGraphicsKey) {
-        watchdog.updateSettings(updatedSettings);
         if (handleResize) handleResize();
         if (!activeIsWebGLSession && renderer) {
           if (updatedSettings.gpuComputePhysics !== false) {
@@ -4244,6 +4459,7 @@ export function Arena3D({
             void volumetricSmokeSystem.precompile(renderer).catch(() => {});
           }
         }
+        needsPausedRedraw = true;
         setDebugToggle(p => p + 1);
       }
     });
@@ -4361,33 +4577,67 @@ export function Arena3D({
     let lastExplorePromptKey = '';
     let lastExploreGamepadConfirm = false;
 
+    let subtitleSchedule: Array<{ atMs: number; run: () => void }> = [];
+    let subtitleElapsedMs = 0;
+    let subtitleIntervalId: ReturnType<typeof setInterval> | null = null;
+    let subtitleLastTick = 0;
+
     const clearSubtitles = () => {
+      if (subtitleIntervalId) {
+        clearInterval(subtitleIntervalId);
+        subtitleIntervalId = null;
+      }
       if (subtitleTimerRef.current) {
         clearTimeout(subtitleTimerRef.current);
         subtitleTimerRef.current = null;
       }
       subtitleQueueTimersRef.current.forEach((t) => clearTimeout(t));
       subtitleQueueTimersRef.current = [];
+      subtitleSchedule = [];
+      subtitleElapsedMs = 0;
       setActiveSubtitle(null);
+    };
+
+    const stepSubtitles = () => {
+      const now = performance.now();
+      if (!isPausedRef.current) {
+        subtitleElapsedMs += now - subtitleLastTick;
+      }
+      subtitleLastTick = now;
+      while (subtitleSchedule.length > 0 && subtitleElapsedMs >= subtitleSchedule[0].atMs) {
+        const nextItem = subtitleSchedule.shift()!;
+        nextItem.run();
+      }
+      if (subtitleSchedule.length === 0 && subtitleIntervalId) {
+        clearInterval(subtitleIntervalId);
+        subtitleIntervalId = null;
+      }
     };
 
     const queueSubtitleSequence = (cues: SubtitleCue[]) => {
       clearSubtitles();
       if (!cues || cues.length === 0) return;
-      let elapsed = 0;
+      let offset = 0;
       cues.forEach((cue, idx) => {
         const dur = cue.durationMs ?? 4200;
-        const showTimer = setTimeout(() => {
-          setActiveSubtitle(cue);
-        }, elapsed);
-        subtitleQueueTimersRef.current.push(showTimer);
-        elapsed += dur + 250;
+        subtitleSchedule.push({
+          atMs: offset,
+          run: () => setActiveSubtitle(cue),
+        });
+        offset += dur + 250;
         if (idx === cues.length - 1) {
-          subtitleTimerRef.current = setTimeout(() => {
-            setActiveSubtitle(null);
-          }, elapsed);
+          subtitleSchedule.push({
+            atMs: offset,
+            run: () => setActiveSubtitle(null),
+          });
         }
       });
+      subtitleElapsedMs = 0;
+      subtitleLastTick = performance.now();
+      stepSubtitles();
+      if (subtitleSchedule.length > 0) {
+        subtitleIntervalId = setInterval(stepSubtitles, 40);
+      }
     };
 
     // --- POST-WIN TACTILE ESCAPE STATE ---
@@ -4853,7 +5103,8 @@ export function Arena3D({
         }
       }
 
-      // Directional arterial splatter trail sprayed onto concrete behind target
+      // Directional arterial splatter trail sprayed onto concrete & projected onto nearby club walls/pillars
+      projectWallBloodSpatter(exitOrigin, impactDir, isHeadshot, 5.8);
       const splashPos = new THREE.Vector3(
         hostile.pos.x + impactDir.x * 0.92,
         -0.891,
@@ -4862,28 +5113,28 @@ export function Arena3D({
       const coreIdx = addLandedSplat(
         'CORE',
         splashPos,
-        Math.atan2(impactDir.x, impactDir.z),
-        new THREE.Vector3(0.42 + Math.random() * 0.25, 0.0012, 0.64 + Math.random() * 0.36),
+        Math.atan2(impactDir.x, impactDir.z) + (Math.random() - 0.5) * 0.4,
+        new THREE.Vector3(0.46 + Math.random() * 0.28, 0.0012, 0.78 + Math.random() * 0.42),
         0x2a0000
       );
       if (coreIdx >= 0 && activeBloodPools.length < 48) {
         activeBloodPools.push({ idx: coreIdx, age: 0, maxAge: 2.8 });
       }
-      const dropletCount = isHeadshot ? 6 : 4;
+      const dropletCount = isHeadshot ? 8 : 5;
       for (let d = 0; d < dropletCount; d++) {
-        const distBack = 0.55 + d * 0.42 + Math.random() * 0.3;
-        const spreadSide = (Math.random() - 0.5) * (0.35 + d * 0.16);
+        const distBack = 0.48 + d * 0.42 + Math.random() * 0.34;
+        const spreadSide = (Math.random() - 0.5) * (0.40 + d * 0.18);
         const dropPos = new THREE.Vector3(
           hostile.pos.x + impactDir.x * distBack - impactDir.z * spreadSide,
           -0.8906 + d * 0.00012,
           hostile.pos.z + impactDir.z * distBack + impactDir.x * spreadSide
         );
         addLandedSplat(
-          d % 2 === 0 ? 'DARK' : 'CORE',
+          d % 3 === 0 ? 'DARK' : d % 3 === 1 ? 'CORE' : 'BRIGHT',
           dropPos,
-          Math.atan2(impactDir.x, impactDir.z) + (Math.random() - 0.5) * 0.45,
-          new THREE.Vector3(0.14 + Math.random() * 0.16, 0.0013, 0.24 + Math.random() * 0.26),
-          d % 2 === 0 ? 0x1a0000 : 0x2c0101
+          Math.atan2(impactDir.x, impactDir.z) + (Math.random() - 0.5) * 0.65,
+          new THREE.Vector3(0.16 + Math.random() * 0.20, 0.0013, 0.28 + Math.random() * 0.34),
+          d % 2 === 0 ? 0x1a0000 : 0x350202
         );
       }
 
@@ -5142,7 +5393,7 @@ export function Arena3D({
     triggerExploreActionRef.current = executeExploreInteraction;
 
     const handleMouseDown = (e: MouseEvent) => {
-      if (stateRef.current.gameState === 'MENU') return;
+      if (isPausedRef.current || stateRef.current.gameState === 'MENU') return;
       if (isSyntheticMouseFromTouch()) return;
       if (!isFpControlsActive()) return;
       if (document.querySelector('.settings-panel')) return;
@@ -5186,7 +5437,7 @@ export function Arena3D({
     };
 
     const handleMouseMove = (e: MouseEvent) => {
-      if (stateRef.current.gameState === 'MENU') return;
+      if (isPausedRef.current || stateRef.current.gameState === 'MENU') return;
       if (isSyntheticMouseFromTouch()) return;
       markMouseOrKeyActivity();
 
@@ -5256,7 +5507,7 @@ export function Arena3D({
       if (e.button === 2) {
         escIsAdsMouse = false;
       }
-      if (stateRef.current.gameState === 'MENU') return;
+      if (isPausedRef.current || stateRef.current.gameState === 'MENU') return;
       if (isSyntheticMouseFromTouch()) return;
       if (stateRef.current.gameState === 'EXPLORING' || stateRef.current.gameState === 'ESCAPING') return;
       const targetEl = e.target as HTMLElement | null;
@@ -5303,7 +5554,7 @@ export function Arena3D({
     };
 
     const handleTouchStart = (e: TouchEvent) => {
-      if (stateRef.current.gameState === 'MENU') return;
+      if (isPausedRef.current || stateRef.current.gameState === 'MENU') return;
       markTouchActivity();
       if (document.querySelector('.settings-panel')) return;
       const targetEl = e.target as HTMLElement | null;
@@ -5322,7 +5573,7 @@ export function Arena3D({
     };
 
     const handleTouchMove = (e: TouchEvent) => {
-      if (stateRef.current.gameState === 'MENU') return;
+      if (isPausedRef.current || stateRef.current.gameState === 'MENU') return;
       if (touchActiveId === null) return;
       let touch: Touch | undefined;
       for (let i = 0; i < e.changedTouches.length; i++) {
@@ -5360,7 +5611,7 @@ export function Arena3D({
     };
 
     const handleTouchEnd = (e: TouchEvent) => {
-      if (stateRef.current.gameState === 'MENU') {
+      if (isPausedRef.current || stateRef.current.gameState === 'MENU') {
         touchActiveId = null;
         return;
       }
@@ -5451,7 +5702,7 @@ export function Arena3D({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (stateRef.current.gameState === 'MENU') return;
+      if (isPausedRef.current || stateRef.current.gameState === 'MENU') return;
       pressedKeys.add(e.code);
 
       // Pressing any key shows the keyboard shortcuts HUD immediately
@@ -5697,18 +5948,112 @@ export function Arena3D({
 
     let lastFrameTime = performance.now();
     let lastRawFrameTime = performance.now();
-    const watchdog = new WebGPUWatchdog();
     let roughHardwareProfile: RoughHardwareProfile | null = null;
+    let checkWebGpuSupported = true;
+    let desiredWebGL = false;
     let activeIsWebGLSession = false;
-    let isFallbackTransitioning = false;
+    let hasCompletedInitialInit = false;
+    let isBackendSwitching = false;
+    let pendingSwitchTargetWebGL: boolean | null = null;
+    let needsPausedRedraw = false;
+    let pausePerfAt: number | null = isPausedRef.current ? performance.now() : null;
+    let pauseDateAt: number | null = isPausedRef.current ? Date.now() : null;
+
+    pauseTransitionCallbackRef.current = (paused: boolean) => {
+      if (paused) {
+        if (pausePerfAt === null) {
+          pausePerfAt = performance.now();
+          pauseDateAt = Date.now();
+        }
+        if (document.pointerLockElement === activeCanvas) {
+          try { document.exitPointerLock?.(); } catch {}
+        }
+        pressedKeys.clear();
+        isMouseDragLooking = false;
+        escIsAdsMouse = false;
+        touchAdsActiveRef.current = false;
+        document.body.dataset.fpNav = '0';
+        document.body.style.cursor = '';
+        const pausedCursor = document.getElementById('virtual-cursor');
+        if (pausedCursor) pausedCursor.style.display = 'none';
+        if (advancedPipeline) {
+          advancedPipeline.snapMotionHistory();
+          advancedPipeline.uVelocity.value.set(0, 0);
+          advancedPipeline.uFrameHasMotion.value = 0.0;
+        }
+        needsPausedRedraw = true;
+      } else {
+        if (pausePerfAt !== null) {
+          const pausedPerfDelta = Math.max(0, performance.now() - pausePerfAt);
+          const pausedDateDelta = Math.max(0, Date.now() - (pauseDateAt ?? Date.now()));
+          pausePerfAt = null;
+          pauseDateAt = null;
+
+          if (escapeStageStartMs > 0) escapeStageStartMs += pausedPerfDelta;
+          if (escReloadStartMs > 0) escReloadStartMs += pausedPerfDelta;
+          if (escEmptyWarnMs > 0) escEmptyWarnMs += pausedPerfDelta;
+          if (escLastShotMs > 0) escLastShotMs += pausedPerfDelta;
+          if (escDeathStartMs > 0) escDeathStartMs += pausedPerfDelta;
+          if (escUnarmedWarnedMs > 0) escUnarmedWarnedMs += pausedPerfDelta;
+          if (sitAnimStart > 0) sitAnimStart += pausedPerfDelta;
+
+          if (animRef.current.dealerDeathStartTime > 0) animRef.current.dealerDeathStartTime += pausedDateDelta;
+          if (animRef.current.activeShootStartTime > 0) animRef.current.activeShootStartTime += pausedDateDelta;
+          if (animRef.current.gunFallStartTime > 0) animRef.current.gunFallStartTime += pausedDateDelta;
+          if (animRef.current.activeItemAnimStartTime > 0) animRef.current.activeItemAnimStartTime += pausedDateDelta;
+          if (animRef.current.deathAnimStartTime > 0) animRef.current.deathAnimStartTime += pausedDateDelta;
+          if (animRef.current.loadingAnimStartTime > 0) animRef.current.loadingAnimStartTime += pausedDateDelta;
+          if (animRef.current.gunBloodyUntil > 0) animRef.current.gunBloodyUntil += pausedDateDelta;
+          if (animRef.current.lastFireTime > 0) animRef.current.lastFireTime += pausedDateDelta;
+          if (stateRef.current.dealerFlinchTime > 0) stateRef.current.dealerFlinchTime += pausedDateDelta;
+          if (lastPentagramRumbleTime > 0) lastPentagramRumbleTime += pausedDateDelta;
+        }
+        lastFrameTime = performance.now();
+        lastRawFrameTime = performance.now();
+        subtitleLastTick = performance.now();
+        if (advancedPipeline) {
+          advancedPipeline.snapMotionHistory();
+        }
+      }
+    };
 
     const animate = () => {
       frameId = requestAnimationFrame(animate);
       if (webGpuErrorRef.current) {
-        return; // Halt render engine if critical error occurs (WebGL fallback failed)
+        return;
       }
       const now = performance.now();
       const latest = stateRef.current;
+
+      // Genuine Pause: halt simulation, physics, input, NPC/dealer movement, and clocks while keeping Setting slider previews updating
+      if (isPausedRef.current) {
+        lastFrameTime = now;
+        lastRawFrameTime = now;
+        if (isBackendSwitching || !renderer || latest.gameState === 'MENU') {
+          return;
+        }
+        if (needsPausedRedraw) {
+          needsPausedRedraw = false;
+          if (advancedPipeline) {
+            advancedPipeline.uVelocity.value.set(0, 0);
+            advancedPipeline.uFrameHasMotion.value = 0.0;
+            try {
+              advancedPipeline.render();
+            } catch {
+              try { renderer.render(scene, camera); } catch {}
+            }
+          } else if (renderPipeline) {
+            try {
+              renderPipeline.render();
+            } catch {
+              try { renderer.render(scene, camera); } catch {}
+            }
+          } else {
+            try { renderer.render(scene, camera); } catch {}
+          }
+        }
+        return;
+      }
 
       // Keep renderer, scene, and compiled WGSL/GLSL pipelines warm while parked on Main Menu with zero GPU/CPU draw overhead
       if (latest.gameState === 'MENU') {
@@ -5757,14 +6102,12 @@ export function Arena3D({
           ar.gunFallTableBounced = false;
           ar.gunFallSettleFrames = 0;
           ar.previousGameState = 'MENU';
-          watchdog.grantGracePeriod(2500);
         }
         lastFrameTime = now;
         lastRawFrameTime = now;
         return;
       }
 
-      const rawIntervalMs = now - lastRawFrameTime;
       lastRawFrameTime = now;
       let frameDiffMs = now - lastFrameTime;
       if (frameDiffMs > 250) {
@@ -5827,6 +6170,14 @@ export function Arena3D({
       const gp = pollGamepadAutoSwitch();
       const cursorEl = document.getElementById('virtual-cursor');
       const settingsOpenNow = Boolean(document.querySelector('.settings-panel'));
+      const nextFpNav =
+        !settingsOpenNow &&
+        (latest.gameState === 'EXPLORING' || (latest.gameState === 'ESCAPING' && !escCombatDead))
+          ? '1'
+          : '0';
+      if (document.body.dataset.fpNav !== nextFpNav) {
+        document.body.dataset.fpNav = nextFpNav;
+      }
 
       if (gp && !settingsOpenNow && latest.gameState !== 'EXPLORING' && latest.gameState !== 'ESCAPING') {
         const gpSettings = getControllerSettings();
@@ -6062,7 +6413,6 @@ export function Arena3D({
       // 3. Starting a new round (after defeating the dealer: wasDealerDead is true and now LOADING next round, or roundsSurvived increases)
       if (latest.gameState !== ar.previousGameState) {
         if (ar.previousGameState === 'MENU') {
-          watchdog.grantGracePeriod(2500);
           isLookingAtShopRef.current = false;
           hoveredMesh = null;
           setHoveredInfo(null);
@@ -6199,17 +6549,20 @@ export function Arena3D({
           setClubMusicMuffle(openLeak, volLeak);
         }
         if (scene.fog instanceof THREE.FogExp2) {
-          const desiredFog = fpPos.z > 14.0 ? 0.020 : 0.035;
+          const desiredFog = fpPos.z >= 44.0 ? 0.012 : fpPos.z > 14.0 ? 0.019 : 0.035;
           scene.fog.density += (desiredFog - scene.fog.density) * Math.min(1, rawDt * 3.5);
+          scene.fog.color.lerp(fpPos.z >= 44.0 ? streetFogColor : interiorFogColor, Math.min(1, rawDt * 3.5));
         }
       } else if (latest.gameState === 'ESCAPING') {
         const pZ = camera.position.z;
         const pX = camera.position.x;
+        const isOutside = pZ >= 44.0;
         if (escAmbushTriggered) {
           // Music & party cut off: keep club readable under emergency lights while staying atmospheric
           if (scene.fog instanceof THREE.FogExp2) {
-            const desiredFog = pZ >= 44.2 ? 0.014 : 0.012;
+            const desiredFog = isOutside ? 0.011 : 0.012;
             scene.fog.density += (desiredFog - scene.fog.density) * Math.min(1, rawDt * 3.0);
+            scene.fog.color.lerp(isOutside ? streetFogColor : interiorFogColor, Math.min(1, rawDt * 3.0));
           }
         } else if (pZ >= 44.2) {
           const driveFade =
@@ -6218,12 +6571,15 @@ export function Arena3D({
               : 1;
           setClubMusicMuffle(0.05, 0.16 * driveFade);
           if (scene.fog instanceof THREE.FogExp2) {
-            scene.fog.density += (0.015 - scene.fog.density) * Math.min(1, rawDt * 3.0);
+            const desiredStreetFog = escapeStage === 'DRIVING_OFF' ? 0.010 : 0.012;
+            scene.fog.density += (desiredStreetFog - scene.fog.density) * Math.min(1, rawDt * 3.0);
+            scene.fog.color.lerp(streetFogColor, Math.min(1, rawDt * 3.0));
           }
         } else if (pZ >= 16.0) {
           setClubMusicMuffle(0.96, 0.86);
           if (scene.fog instanceof THREE.FogExp2) {
-            scene.fog.density += (0.020 - scene.fog.density) * Math.min(1, rawDt * 3.0);
+            scene.fog.density += (0.019 - scene.fog.density) * Math.min(1, rawDt * 3.0);
+            scene.fog.color.lerp(interiorFogColor, Math.min(1, rawDt * 3.0));
           }
         } else if (pX >= 7.4) {
           const tCor = THREE.MathUtils.clamp((pZ - 2.0) / 14.0, 0, 1);
@@ -6237,6 +6593,7 @@ export function Arena3D({
         setClubMusicMuffle(0.16, 0.28);
         if (scene.fog instanceof THREE.FogExp2) {
           scene.fog.density += (0.035 - scene.fog.density) * Math.min(1, rawDt * 4.0);
+          scene.fog.color.lerp(interiorFogColor, Math.min(1, rawDt * 4.0));
         }
       }
 
@@ -7816,7 +8173,13 @@ export function Arena3D({
               spawnParticles(targetImpactPos, 0x2a0000, 340, 0.45, 0.004, 'BLOOD');
 
               if (isTargetDealer) {
-                // Directional exit-wound arterial spray backward + forward table blowback
+                // Directional exit-wound arterial spray backward + wall spatter + forward table blowback
+                projectWallBloodSpatter(
+                  targetImpactPos.clone().add(new THREE.Vector3(0, 0.1, -0.2)),
+                  new THREE.Vector3((Math.random() - 0.5) * 0.28, 0.08 + Math.random() * 0.12, -1).normalize(),
+                  isSawed,
+                  6.2
+                );
                 spawnParticles(
                   targetImpactPos.clone().add(new THREE.Vector3(0, 0.05, -0.35)),
                   0x2a0000,
@@ -11526,22 +11889,37 @@ export function Arena3D({
               exitDoorOpenProgress
             );
 
-            // Advance toward player or tactically sidestep in combat so enemies stay visible & produce footsteps
+            // Smoothly accelerate toward/strafe around player so hostiles move fluidly & emit natural footsteps
             const prevHx = h.pos.x;
             const prevHz = h.pos.z;
             h.isMoving = false;
+            h.moveSpeed = 0;
             h.strafeTimer -= rawDt;
             if (h.strafeTimer <= 0) {
               h.strafeTimer = 1.4 + Math.random() * 1.8;
               h.strafeDir = -h.strafeDir;
             }
 
+            let targetVx = 0;
+            let targetVz = 0;
             if (!hasLos || dist > 9.5) {
               const stepSpeed = h.role === 'RIVAL_DEALER' ? 2.65 : 2.35;
-              const moveX = (dx / dist) * stepSpeed * rawDt;
-              const moveZ = (dz / dist) * stepSpeed * rawDt;
-              h.pos.x += moveX;
-              h.pos.z += moveZ;
+              targetVx = (dx / dist) * stepSpeed;
+              targetVz = (dz / dist) * stepSpeed;
+            } else if (dist > 4.2 && dist < 18.0) {
+              const strafeSpeed = h.role === 'RIVAL_DEALER' ? 1.45 : 1.25;
+              const perpX = -(dz / dist) * h.strafeDir;
+              const perpZ = (dx / dist) * h.strafeDir;
+              targetVx = perpX * strafeSpeed;
+              targetVz = perpZ * strafeSpeed;
+            }
+
+            h.velX = THREE.MathUtils.damp(h.velX, targetVx, 7.5, rawDt);
+            h.velZ = THREE.MathUtils.damp(h.velZ, targetVz, 7.5, rawDt);
+
+            if (Math.hypot(h.velX, h.velZ) > 0.05) {
+              h.pos.x += h.velX * rawDt;
+              h.pos.z += h.velZ * rawDt;
               clubEnv.resolvePlayerCollision(
                 h.pos,
                 h.radius,
@@ -11554,32 +11932,23 @@ export function Arena3D({
               if (h.pos.x < 8.1 && h.pos.z < 15.8) {
                 h.pos.x = 8.1;
               }
-            } else if (dist > 4.2 && dist < 18.0) {
-              // Subtle combat strafe so hostiles shift angles and emit audible footsteps on the club floor
-              const strafeSpeed = h.role === 'RIVAL_DEALER' ? 1.35 : 1.15;
-              const perpX = -(dz / dist) * h.strafeDir;
-              const perpZ = (dx / dist) * h.strafeDir;
-              h.pos.x += perpX * strafeSpeed * rawDt;
-              h.pos.z += perpZ * strafeSpeed * rawDt;
-              clubEnv.resolvePlayerCollision(
-                h.pos,
-                h.radius,
-                doorOpenProgress,
-                exitDoorOpenProgress,
-                false,
-                true
-              );
-              if (h.pos.x < 8.1 && h.pos.z < 15.8) {
-                h.pos.x = 8.1;
-              }
             }
 
+            const shoulderWorldY = -0.9 + 1.84 * h.scaleY;
+            const desiredAimPitch = THREE.MathUtils.clamp(
+              -Math.atan2(fpPos.y - 0.14 - shoulderWorldY, dist),
+              -0.45,
+              0.45
+            );
+            h.aimPitch = THREE.MathUtils.damp(h.aimPitch, desiredAimPitch, 8.0, rawDt);
+
             const movedDist = Math.hypot(h.pos.x - prevHx, h.pos.z - prevHz);
-            if (movedDist > 0.002) {
-              h.isMoving = true;
+            if (movedDist > 0.0015 && rawDt > 0.0001) {
+              h.moveSpeed = movedDist / rawDt;
+              h.isMoving = h.moveSpeed > 0.18;
               h.stepAccum += movedDist;
-              if (h.stepAccum >= 0.82) {
-                h.stepAccum -= 0.82;
+              if (h.stepAccum >= 0.92 && h.isMoving) {
+                h.stepAccum -= 0.92;
                 const toEnemyX = (h.pos.x - fpPos.x) / dist;
                 const toEnemyZ = (h.pos.z - fpPos.z) / dist;
                 const pan = THREE.MathUtils.clamp(toEnemyX * camRightX + toEnemyZ * camRightZ, -0.95, 0.95);
@@ -11598,8 +11967,8 @@ export function Arena3D({
                 const pan = THREE.MathUtils.clamp(toEnemyX * camRightX + toEnemyZ * camRightZ, -0.95, 0.95);
                 playEnemyGunshotSound(dist, pan);
 
-                const muzzleOrigin = new THREE.Vector3(h.pos.x, 1.02, h.pos.z).add(
-                  new THREE.Vector3((dx / dist) * 0.58, 0, (dz / dist) * 0.58)
+                const muzzleOrigin = new THREE.Vector3(h.pos.x, shoulderWorldY, h.pos.z).add(
+                  new THREE.Vector3((dx / dist) * 0.58 * h.scaleXZ, 0, (dz / dist) * 0.58 * h.scaleXZ)
                 );
                 clubEnv.triggerEnemyMuzzleFlash(muzzleOrigin);
                 const shotVec = new THREE.Vector3(
@@ -12200,8 +12569,8 @@ export function Arena3D({
         }
       }
 
-      // Skip rendering during mid-gameplay WebGPU -> WebGL emergency swap while keeping gameplay/animations synchronized
-      if (isFallbackTransitioning || !renderer) {
+      // Skip rendering during live backend switching while preserving state
+      if (isBackendSwitching || !renderer) {
         return;
       }
 
@@ -12210,29 +12579,20 @@ export function Arena3D({
       if (computeEnabledNow && computeBloodSystem && renderer) {
         try {
           computeBloodSystem.update(renderer, rawDt, time);
-        } catch (e) {
-          if (!activeIsWebGLSession) watchdog.recordRenderError(e);
-        }
+        } catch {}
       }
       if (computeEnabledNow && computeSparksSystem && renderer) {
         try {
           computeSparksSystem.update(renderer, rawDt);
-        } catch (e) {
-          if (!activeIsWebGLSession) watchdog.recordRenderError(e);
-        }
+        } catch {}
       }
       if (liveGraphicsCtrl.volumetricSmokeEnabled !== false && volumetricSmokeSystem && renderer) {
         try {
           volumetricSmokeSystem.update(renderer, rawDt, time, camera);
-        } catch (e) {
-          if (!activeIsWebGLSession) watchdog.recordRenderError(e);
-        }
+        } catch {}
       }
 
       // Render with Advanced Pipeline (GTAO + SSR + Motion Blur + Spatial Upscaling)
-      const renderStartMs = performance.now();
-      let frameFailedCompletely = false;
-
       if (advancedPipeline) {
         const recoilKick = Math.abs(ar.cameraKickPitch || 0) + Math.abs(ar.cameraKickRoll || 0);
         advancedPipeline.updateFrame(
@@ -12244,40 +12604,24 @@ export function Arena3D({
         );
         try {
           advancedPipeline.render();
-        } catch (err) {
-          if (!activeIsWebGLSession) watchdog.recordRenderError(err);
+        } catch {
           try {
             if (renderer) renderer.render(scene, camera);
-          } catch (e) {
-            frameFailedCompletely = true;
-            if (!activeIsWebGLSession) watchdog.recordRenderError(e);
-          }
+          } catch {}
         }
       } else if (renderPipeline) {
         try {
           renderPipeline.render();
         } catch (err) {
           console.warn('RenderPipeline frame error during settings transition:', err);
-          if (!activeIsWebGLSession) watchdog.recordRenderError(err);
           try {
             renderer.render(scene, camera);
-          } catch (e) {
-            frameFailedCompletely = true;
-            if (!activeIsWebGLSession) watchdog.recordRenderError(e);
-          }
+          } catch {}
         }
       } else if (renderer) {
         try {
           renderer.render(scene, camera);
-        } catch (e) {
-          frameFailedCompletely = true;
-          if (!activeIsWebGLSession) watchdog.recordRenderError(e);
-        }
-      }
-
-      if (!activeIsWebGLSession) {
-        const renderCpuMs = performance.now() - renderStartMs;
-        watchdog.recordFrame(now, rawIntervalMs, renderCpuMs, frameFailedCompletely);
+        } catch {}
       }
     };
 
@@ -12327,7 +12671,7 @@ export function Arena3D({
     const configureRendererAndCompileShaders = async (
       r: any,
       isWebGLMode: boolean,
-      isEmergencyRecompile: boolean,
+      isBackendRecompile: boolean,
       reportProgress: (stage: string, progress: number, compiled?: number, total?: number) => void
     ) => {
       const ctrlSettings = getControllerSettings();
@@ -12346,8 +12690,8 @@ export function Arena3D({
         r.shadowMap.type = initIsLow ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
       }
 
-      // Clear any previous backend shadow map RenderTargets and refresh material cache flags on emergency recompile
-      if (isEmergencyRecompile) {
+      // Clear previous backend shadow map RenderTargets and refresh material cache flags on backend switch
+      if (isBackendRecompile) {
         lastMaterialConfigKey = '';
         scene.traverse((obj) => {
           if ((obj as any).isLight && (obj as any).shadow) {
@@ -12369,25 +12713,43 @@ export function Arena3D({
         });
       }
 
-      // Swap planar reflector TSL node for a safe metallic silver surface on WebGL 2.0 (prevents recursive FBO/MRT conflicts)
-      if (isWebGLMode && mirrorReflectorMesh && mirrorReflectorNode) {
-        if (typeof mirrorReflectorNode.dispose === 'function') {
-          try { mirrorReflectorNode.dispose(); } catch (e) {}
+      // Keep mirror reflector compatible with the selected backend (metallic plate on WebGL, planar TSL reflector on WebGPU)
+      if (mirrorReflectorMesh) {
+        if (isWebGLMode) {
+          if (mirrorReflectorNode) {
+            if (typeof mirrorReflectorNode.dispose === 'function') {
+              try { mirrorReflectorNode.dispose(); } catch (e) {}
+            }
+            if (mirrorReflectorNode?.target && mirrorReflectorMesh.children.includes(mirrorReflectorNode.target)) {
+              mirrorReflectorMesh.remove(mirrorReflectorNode.target);
+            }
+            mirrorReflectorNode = null;
+            if (mirrorReflectorMat) {
+              try { mirrorReflectorMat.dispose(); } catch (e) {}
+            }
+            mirrorReflectorMat = new THREE.MeshStandardMaterial({
+              color: 0xcfd6de,
+              metalness: 0.96,
+              roughness: 0.08,
+              envMapIntensity: 1.35,
+            });
+            mirrorReflectorMesh.material = mirrorReflectorMat;
+          }
+        } else if (!mirrorReflectorNode) {
+          try {
+            mirrorReflectorNode = reflector({ resolutionScale: 0.5, bounces: false });
+            const reflMat = new MeshBasicNodeMaterial();
+            reflMat.colorNode = mirrorReflectorNode.mul(0.92);
+            if (mirrorReflectorMat) {
+              try { mirrorReflectorMat.dispose(); } catch (e) {}
+            }
+            mirrorReflectorMat = reflMat;
+            mirrorReflectorMesh.add(mirrorReflectorNode.target);
+            mirrorReflectorMesh.material = mirrorReflectorMat;
+          } catch (reflErr) {
+            console.warn('Planar mirror reflector re-init warning:', reflErr);
+          }
         }
-        if (mirrorReflectorNode?.target && mirrorReflectorMesh.children.includes(mirrorReflectorNode.target)) {
-          mirrorReflectorMesh.remove(mirrorReflectorNode.target);
-        }
-        mirrorReflectorNode = null;
-        if (mirrorReflectorMat) {
-          try { mirrorReflectorMat.dispose(); } catch (e) {}
-        }
-        mirrorReflectorMat = new THREE.MeshStandardMaterial({
-          color: 0xcfd6de,
-          metalness: 0.96,
-          roughness: 0.08,
-          envMapIntensity: 1.35,
-        });
-        mirrorReflectorMesh.material = mirrorReflectorMat;
       }
 
       reportProgress('BAKING ENVIRONMENT PROBES', 12, 0, 0);
@@ -12507,6 +12869,7 @@ export function Arena3D({
       const prevCoreCount = landedCoreBloodIM.count;
       const prevDarkCount = landedDarkBloodIM.count;
       const prevBrightCount = landedBrightBloodIM.count;
+      const prevWallCount = landedWallBloodIM.count;
       const prevComputeBloodVis = computeBloodSystem?.mesh ? computeBloodSystem.mesh.visible : false;
       const prevComputeSparksVis = computeSparksSystem?.mesh ? computeSparksSystem.mesh.visible : false;
       const prevVolSmokeVis = volumetricSmokeSystem?.cigaretteSmokeMesh ? volumetricSmokeSystem.cigaretteSmokeMesh.visible : false;
@@ -12529,6 +12892,7 @@ export function Arena3D({
       shaderWarmupGroup.add(new THREE.Mesh(unitBoxGeo, sharedDebrisMat));
       shaderWarmupGroup.add(new THREE.Mesh(unitBoxGeo, sharedGlassShardMat));
       shaderWarmupGroup.add(new THREE.Mesh(unitPixelSplatGeo, sharedSplatMat));
+      shaderWarmupGroup.add(new THREE.Mesh(unitWallSplatGeo, sharedWallBloodMat));
       shaderWarmupGroup.add(new THREE.Mesh(unitShellCylinderGeo, sharedBrassShellMat));
       shaderWarmupGroup.add(new THREE.Mesh(unitShellCylinderGeo, sharedBlankShellMat));
       shaderWarmupGroup.add(new THREE.Mesh(unitBulletGeo, sharedBulletMat));
@@ -12565,6 +12929,7 @@ export function Arena3D({
       landedCoreBloodIM.count = Math.max(1, prevCoreCount);
       landedDarkBloodIM.count = Math.max(1, prevDarkCount);
       landedBrightBloodIM.count = Math.max(1, prevBrightCount);
+      landedWallBloodIM.count = Math.max(1, prevWallCount);
 
       // Reset lazy compute precompile tracking for this renderer instance
       computeBloodPrecompiled = false;
@@ -12630,6 +12995,7 @@ export function Arena3D({
         landedCoreBloodIM.count = prevCoreCount;
         landedDarkBloodIM.count = prevDarkCount;
         landedBrightBloodIM.count = prevBrightCount;
+        landedWallBloodIM.count = prevWallCount;
         savedFrustumCulled.forEach((orig, obj) => { obj.frustumCulled = orig; });
       };
 
@@ -12740,174 +13106,118 @@ export function Arena3D({
       restoreStagedScene();
     };
 
-    const triggerEmergencyWebGLFallback = async (report: WebGPUFailureReport) => {
-      if (isCancelled || isFallbackTransitioning || activeIsWebGLSession) return;
-
-      // For non-fatal stalls (fps_collapse / queue_hang), verify WebGL 2.0 actually works BEFORE disposing WebGPU
-      if (
-        (report.category === 'fps_collapse' || report.category === 'queue_hang') &&
-        !canAcquireWebGL2Context()
-      ) {
-        console.warn(
-          `[WebGPUWatchdog] Keeping WebGPU active (${report.reason}) because WebGL 2.0 context is unavailable on this browser.`
-        );
+    const switchRenderingBackend = async (targetWebGL: boolean) => {
+      if (isCancelled || !hasCompletedInitialInit) return;
+      if (isBackendSwitching) {
+        pendingSwitchTargetWebGL = targetWebGL;
         return;
       }
+      if (targetWebGL === activeIsWebGLSession) return;
 
-      isFallbackTransitioning = true;
-      watchdog.detach();
-      console.warn(`[WebGPUWatchdog] Emergency WebGL fallback triggered: ${report.reason} — ${report.details}`);
-      activateWebGpuEmergencyFallback(report.reason);
-
-      const updateFallbackHud = (stage: string, progress: number) => {
+      isBackendSwitching = true;
+      const switchStart = performance.now();
+      const targetLabel = targetWebGL ? 'WEBGL 2.0 · GLSL' : 'WEBGPU · WGSL';
+      const reportSwitchProgress = (stage: string, progress: number, compiled = 0, total = 0) => {
         if (isCancelled) return;
-        setFallbackOverlay({
-          phase: 'switching',
-          reason: report.reason,
-          progress: Math.max(0, Math.min(100, Math.round(progress))),
+        onCompileProgressRef.current?.({
+          backend: targetLabel,
           stage,
+          progress: Math.max(0, Math.min(100, Math.round(progress))),
+          compiled,
+          total,
+          elapsedMs: Math.round(performance.now() - switchStart),
         });
       };
 
-      updateFallbackHud('FREEING FAULTED WEBGPU PIPELINE', 6);
-      await yieldToMain();
-      if (isCancelled) return;
-
-      // Briefly let any pending WebGPU validation error scopes settle before destroying device
       try {
-        const pendingDevice = (renderer as any)?.backend?.device;
-        if (pendingDevice?.queue && typeof pendingDevice.queue.onSubmittedWorkDone === 'function') {
-          await Promise.race([
-            pendingDevice.queue.onSubmittedWorkDone().catch(() => {}),
-            new Promise((resolve) => setTimeout(resolve, 160)),
-          ]);
-        }
-      } catch (e) {}
-
-      // 1. Dispose WebGPU backend stack first so GPU memory/swapchains release cleanly before allocating WebGL 2.0
-      disposeActiveRendererStack();
-      await yieldToMain();
-      if (isCancelled) return;
-
-      // 2. Create fresh off-screen WebGL canvas with explicit non-zero backing dimensions (browsers lock a canvas to its first context type)
-      const nextCanvas = document.createElement('canvas');
-      nextCanvas.width = Math.max(1, container.clientWidth || window.innerWidth || 1280);
-      nextCanvas.height = Math.max(1, container.clientHeight || window.innerHeight || 720);
-      nextCanvas.className = activeCanvas.className;
-      nextCanvas.style.cssText = activeCanvas.style.cssText;
-      nextCanvas.style.position = 'absolute';
-      nextCanvas.style.inset = '0';
-      nextCanvas.style.opacity = '0';
-      nextCanvas.style.pointerEvents = 'none';
-      container.appendChild(nextCanvas);
-
-      try {
-        updateFallbackHud('INITIALIZING WEBGL 2.0 BACKEND', 10);
+        reportSwitchProgress('SWITCHING RENDER BACKEND', 4, 0, 0);
         await yieldToMain();
-        if (isCancelled) {
-          nextCanvas.remove();
-          return;
-        }
-
-        const r = await createWebGPURenderer(nextCanvas, { forceWebGL: true });
-        if (isCancelled) {
-          try { r.dispose(); } catch (e) {}
-          nextCanvas.remove();
-          return;
-        }
-
-        await configureRendererAndCompileShaders(r, true, true, (stage, progress) => {
-          updateFallbackHud(stage, progress);
-        });
-        if (isCancelled) {
-          disposeActiveRendererStack();
-          nextCanvas.remove();
-          return;
-        }
-
-        // Swap compiled WebGL canvas seamlessly into active display slot
-        nextCanvas.style.position = '';
-        nextCanvas.style.inset = '';
-        nextCanvas.style.opacity = '1';
-        nextCanvas.style.pointerEvents = '';
-        if (activeCanvas.parentNode === container) {
-          activeCanvas.replaceWith(nextCanvas);
-        }
-        activeCanvas = nextCanvas;
-        (canvasRef as React.MutableRefObject<HTMLCanvasElement | null>).current = nextCanvas;
-
-        activeIsWebGLSession = true;
-        isFallbackTransitioning = false;
-        lastFrameTime = performance.now();
-        lastRawFrameTime = performance.now();
-
-        setFallbackOverlay({
-          phase: 'complete',
-          reason: report.reason,
-          progress: 100,
-          stage: 'WEBGL 2.0 ACTIVE',
-        });
-        if (fallbackOverlayTimeoutRef.current) clearTimeout(fallbackOverlayTimeoutRef.current);
-        fallbackOverlayTimeoutRef.current = setTimeout(() => {
-          setFallbackOverlay(null);
-        }, 3800);
-      } catch (fallbackErr: any) {
         if (isCancelled) return;
-        nextCanvas.remove();
-
-        // If WebGL 2.0 is unavailable in this browser, recover cleanly onto a fresh WebGPU context instead of fatal-crashing
-        console.warn('WebGL 2.0 fallback unavailable; attempting clean WebGPU recovery:', fallbackErr?.message || fallbackErr);
-        const recoveryCanvas = document.createElement('canvas');
-        recoveryCanvas.width = Math.max(1, container.clientWidth || window.innerWidth || 1280);
-        recoveryCanvas.height = Math.max(1, container.clientHeight || window.innerHeight || 720);
-        recoveryCanvas.className = activeCanvas.className;
-        recoveryCanvas.style.cssText = activeCanvas.style.cssText;
-        recoveryCanvas.style.position = 'absolute';
-        recoveryCanvas.style.inset = '0';
-        recoveryCanvas.style.opacity = '0';
-        recoveryCanvas.style.pointerEvents = 'none';
-        container.appendChild(recoveryCanvas);
 
         try {
-          resetWebGpuEmergencyFallback();
-          updateFallbackHud('RECOVERING WEBGPU PIPELINE', 16);
-          const rRecovered = await createWebGPURenderer(recoveryCanvas, { forceWebGL: false });
+          const pendingDevice = (renderer as any)?.backend?.device;
+          if (pendingDevice?.queue && typeof pendingDevice.queue.onSubmittedWorkDone === 'function') {
+            await Promise.race([
+              pendingDevice.queue.onSubmittedWorkDone().catch(() => {}),
+              new Promise((resolve) => setTimeout(resolve, 160)),
+            ]);
+          }
+        } catch {}
+
+        disposeActiveRendererStack();
+        await yieldToMain();
+        if (isCancelled) return;
+
+        const nextCanvas = document.createElement('canvas');
+        nextCanvas.width = Math.max(1, container.clientWidth || window.innerWidth || 1280);
+        nextCanvas.height = Math.max(1, container.clientHeight || window.innerHeight || 720);
+        nextCanvas.className = activeCanvas.className;
+        nextCanvas.style.cssText = activeCanvas.style.cssText;
+        nextCanvas.style.position = 'absolute';
+        nextCanvas.style.inset = '0';
+        nextCanvas.style.opacity = '0';
+        nextCanvas.style.pointerEvents = 'none';
+        container.appendChild(nextCanvas);
+
+        try {
+          const r = await createWebGPURenderer(nextCanvas, { forceWebGL: targetWebGL });
           if (isCancelled) {
-            try { rRecovered.dispose(); } catch (e) {}
-            recoveryCanvas.remove();
+            try { r.dispose(); } catch {}
+            nextCanvas.remove();
             return;
           }
-          await configureRendererAndCompileShaders(rRecovered, false, true, (stage, progress) => {
-            updateFallbackHud(stage, progress);
-          });
+
+          const resolvedWebGL = (r as any).backend?.isWebGLBackend === true;
+          roughHardwareProfile = await estimateRoughHardwareProfile((r as any).backend?.adapter);
+          if (isCancelled) {
+            try { r.dispose(); } catch {}
+            nextCanvas.remove();
+            return;
+          }
+
+          await configureRendererAndCompileShaders(r, resolvedWebGL, true, reportSwitchProgress);
           if (isCancelled) {
             disposeActiveRendererStack();
-            recoveryCanvas.remove();
+            nextCanvas.remove();
             return;
           }
-          recoveryCanvas.style.position = '';
-          recoveryCanvas.style.inset = '';
-          recoveryCanvas.style.opacity = '1';
-          recoveryCanvas.style.pointerEvents = '';
+
+          nextCanvas.style.position = '';
+          nextCanvas.style.inset = '';
+          nextCanvas.style.opacity = '1';
+          nextCanvas.style.pointerEvents = '';
           if (activeCanvas.parentNode === container) {
-            activeCanvas.replaceWith(recoveryCanvas);
+            activeCanvas.replaceWith(nextCanvas);
           }
-          activeCanvas = recoveryCanvas;
-          (canvasRef as React.MutableRefObject<HTMLCanvasElement | null>).current = recoveryCanvas;
-          activeIsWebGLSession = false;
-          isFallbackTransitioning = false;
+          activeCanvas = nextCanvas;
+          (canvasRef as React.MutableRefObject<HTMLCanvasElement | null>).current = nextCanvas;
+
+          activeIsWebGLSession = resolvedWebGL;
+          desiredWebGL = resolvedWebGL;
           lastFrameTime = performance.now();
           lastRawFrameTime = performance.now();
-          setFallbackOverlay(null);
-        } catch (recoveryErr: any) {
-          recoveryCanvas.remove();
-          isFallbackTransitioning = false;
-          console.error('Emergency fallback & WebGPU recovery both failed:', fallbackErr, recoveryErr);
-          const errMessage = fallbackErr?.message || 'Graphics pipeline failed to recover.';
-          setFallbackOverlay(null);
+          needsPausedRedraw = true;
+          reportSwitchProgress('PIPELINE READY', 100, 1, 1);
+          onCompileCompleteRef.current?.();
+        } catch (err: any) {
+          nextCanvas.remove();
+          if (isCancelled) return;
+          console.error('Backend switch failed:', err);
+          const errMessage = err?.message || 'Failed to switch rendering backend.';
           setWebGpuError(errMessage);
           webGpuErrorRef.current = errMessage;
           onCompileErrorRef.current?.(errMessage);
+        }
+      } finally {
+        isBackendSwitching = false;
+        if (pendingSwitchTargetWebGL !== null && !isCancelled && !webGpuErrorRef.current) {
+          const queuedTarget = pendingSwitchTargetWebGL;
+          pendingSwitchTargetWebGL = null;
+          if (queuedTarget !== activeIsWebGLSession) {
+            void switchRenderingBackend(queuedTarget);
+          }
+        } else {
+          pendingSwitchTargetWebGL = null;
         }
       }
     };
@@ -12942,14 +13252,12 @@ export function Arena3D({
         const check = await isWebGPUSupported();
         if (isCancelled) return;
 
-        if (!check.supported) {
-          console.warn(`WebGPU is unsupported (${check.reason || 'no compatible adapter'}). Forcing WebGL 2.0.`);
-          backendLabel = 'WEBGL 2.0 · GLSL';
-        } else {
-          backendLabel = 'WEBGPU · WGSL';
-        }
+        checkWebGpuSupported = check.supported;
+        const targetWebGL = !check.supported || ctrlSettings.graphicsBackend === 'webgl';
+        desiredWebGL = targetWebGL;
+        backendLabel = targetWebGL ? 'WEBGL 2.0 · GLSL' : 'WEBGPU · WGSL';
 
-        const r = await createWebGPURenderer(activeCanvas);
+        const r = await createWebGPURenderer(activeCanvas, { forceWebGL: targetWebGL });
         if (isCancelled) {
           try { r.dispose(); } catch (e) {}
           return;
@@ -12957,6 +13265,7 @@ export function Arena3D({
 
         const activeIsWebGL = (r as any).backend?.isWebGLBackend === true;
         activeIsWebGLSession = activeIsWebGL;
+        desiredWebGL = activeIsWebGL;
         backendLabel = activeIsWebGL ? 'WEBGL 2.0 · GLSL' : 'WEBGPU · WGSL';
 
         // Estimate rough hardware profile for real-time choke calibration (non-blocking)
@@ -12969,12 +13278,7 @@ export function Arena3D({
         await configureRendererAndCompileShaders(r, activeIsWebGL, false, reportProgress);
         if (isCancelled) return;
 
-        if (!activeIsWebGL && roughHardwareProfile) {
-          watchdog.attach(r, roughHardwareProfile, ctrlSettings, (report) => {
-            void triggerEmergencyWebGLFallback(report);
-          });
-        }
-
+        hasCompletedInitialInit = true;
         reportProgress('PIPELINE READY', 100, 1, 1);
         const totalMs = endWarmupSpan({ backend: backendLabel });
         if (PERF_LOG) {
@@ -12993,10 +13297,14 @@ export function Arena3D({
         onCompileCompleteRef.current?.();
         lastFrameTime = performance.now();
         lastRawFrameTime = performance.now();
+        needsPausedRedraw = isPausedRef.current;
         animate();
+        if (desiredWebGL !== activeIsWebGLSession && !isCancelled) {
+          void switchRenderingBackend(desiredWebGL);
+        }
       } catch (err: any) {
         if (isCancelled) return;
-        console.error('WebGPU Renderer initialization failed:', err);
+        console.error('Renderer initialization failed:', err);
         const errMessage = err?.message || 'Hardware renderer failed to start.';
         setWebGpuError(errMessage);
         webGpuErrorRef.current = errMessage;
@@ -13007,12 +13315,11 @@ export function Arena3D({
     runInitAndCompileShaders();
     return () => {
       isCancelled = true;
-      watchdog.detach();
+      pauseTransitionCallbackRef.current = null;
       stopAmbientDrone();
       stopClubMusic();
       stopCarEngineIdleSound();
       clearSubtitles();
-      if (fallbackOverlayTimeoutRef.current) clearTimeout(fallbackOverlayTimeoutRef.current);
       if (mouseInactivityTimerRef.current) clearTimeout(mouseInactivityTimerRef.current);
       cancelAnimationFrame(frameId);
       unsubscribeSettings();
@@ -13029,6 +13336,7 @@ export function Arena3D({
       container.removeEventListener('touchend', handleTouchEnd);
       container.removeEventListener('touchcancel', handleTouchCancel);
       document.body.style.cursor = '';
+      delete document.body.dataset.fpNav;
       clearBloodSplatters();
       if (animRef.current.activeZippoGroup) {
         if (animRef.current.activeZippoGroup.parent) animRef.current.activeZippoGroup.parent.remove(animRef.current.activeZippoGroup);
@@ -13086,31 +13394,26 @@ export function Arena3D({
         }}
       />
 
-      {/* DYNAMIC SCREEN LOW-POLY JAGGED BLOOD SPLATTER OVERLAY WITH GRAVITY DRIPS */}
+      {/* DYNAMIC ORGANIC SCREEN BLOOD SPLATTER OVERLAY WITH GRAVITY DRIPS */}
       <div className="absolute inset-0 pointer-events-none overflow-hidden z-[120]">
         {screenSplats.map(splat => {
-          const corePolygons = [
-            '50,8 68,26 96,18 82,48 112,62 84,82 94,108 62,92 46,118 28,90 8,74 28,50 18,22 42,30',
-            '46,12 72,18 92,8 88,42 114,56 90,78 78,108 54,94 34,114 26,82 6,62 32,42 24,18',
-            '54,6 76,28 106,32 88,58 104,84 74,92 58,116 38,94 12,92 22,60 6,36 36,28'
+          const corePaths = [
+            'M60,34 C72,30 82,42 84,54 C92,58 98,70 86,78 C78,84 74,98 62,92 C50,98 38,88 34,76 C22,72 24,54 36,48 C38,34 48,28 60,34 Z M26,22 C31,18 35,24 31,29 Z M96,30 C102,26 105,34 99,38 Z M94,92 C100,88 103,96 96,100 Z M20,86 C26,82 29,90 22,93 Z',
+            'M54,28 C68,26 78,36 86,44 C96,52 94,68 82,76 C78,90 62,96 48,88 C34,92 26,76 28,62 C20,52 28,36 42,34 C44,28 48,26 54,28 Z M88,18 C93,16 96,22 90,26 Z M16,44 C22,40 24,48 18,52 Z M82,102 C88,98 91,106 84,110 Z',
+            'M62,30 C76,34 86,46 90,60 C96,74 82,88 68,90 C56,96 42,92 34,80 C24,68 28,48 40,40 C44,30 52,26 62,30 Z M30,18 C36,15 39,23 32,26 Z M102,52 C108,49 111,57 104,60 Z M26,96 C32,93 35,101 28,104 Z'
           ];
-          const clotPolygons = [
-            '48,28 66,38 78,56 66,76 48,80 34,64 36,42',
-            '44,30 68,34 74,58 58,78 38,72 32,48',
-            '52,26 70,44 68,68 48,78 34,58 40,36'
-          ];
-          const rimPolygons = [
-            '54,18 64,34 86,28 74,50 96,60 74,74 52,102 36,78 18,68 34,48',
-            '50,20 70,24 82,46 98,56 78,74 68,94 48,82 26,64 40,42',
-            '54,16 70,34 92,38 78,58 88,76 62,84 44,98 28,64 42,34'
+          const clotPaths = [
+            'M56,44 C66,42 74,50 72,62 C70,74 58,80 48,74 C38,68 38,54 46,48 Z',
+            'M54,42 C66,40 74,52 70,66 C66,76 52,78 44,70 C36,60 42,44 54,42 Z',
+            'M58,42 C70,44 76,56 72,68 C66,78 50,78 42,68 C36,56 46,40 58,42 Z'
           ];
           const v = (splat.variant || 0) % 3;
 
           return (
             <motion.div
               key={splat.id}
-              initial={{ opacity: 0, scale: 0.25 }}
-              animate={{ opacity: [0, 0.96, 0.96, 0.65, 0], scale: splat.scale }}
+              initial={{ opacity: 0, scale: 0.35 }}
+              animate={{ opacity: [0, 0.92, 0.90, 0.58, 0], scale: splat.scale }}
               transition={{ duration: 3.8, ease: 'easeOut' }}
               className="absolute pointer-events-none"
               style={{
@@ -13122,64 +13425,41 @@ export function Arena3D({
               }}
             >
               <svg viewBox="0 0 120 120" className="w-full h-full overflow-visible">
-                {/* Outer Wet Crimson Rim */}
-                <polygon points={rimPolygons[v]} fill="#7a0808" opacity="0.72" />
-                {/* Main Deep Crimson Splat Body */}
-                <polygon points={corePolygons[v]} fill="#4a0202" opacity="0.94" />
-                {/* Dark Coagulated Clot Core */}
-                <polygon points={clotPolygons[v]} fill="#1b0000" opacity="0.98" />
-                {/* Angular Micro Shards */}
-                <polygon points="8,14 20,10 14,24" fill="#4a0202" />
-                <polygon points="102,16 116,22 106,32" fill="#2c0101" />
-                <polygon points="92,106 106,112 96,120" fill="#4a0202" />
-                <polygon points="10,96 22,102 12,114" fill="#1b0000" />
+                {/* Soft arterial mist halo */}
+                <circle cx="60" cy="60" r="40" fill="rgba(95, 6, 6, 0.24)" />
+                {/* Main Deep Venous/Arterial Splat Body */}
+                <path d={corePaths[v]} fill="#480304" opacity="0.92" />
+                {/* Dark Coagulated Center */}
+                <path d={clotPaths[v]} fill="#180102" opacity="0.96" />
+                {/* Fine satellite aerosol micro-droplets */}
+                <circle cx="14" cy="24" r="2.2" fill="#3a0202" opacity="0.88" />
+                <circle cx="104" cy="22" r="2.6" fill="#2c0101" opacity="0.85" />
+                <circle cx="108" cy="84" r="1.9" fill="#4a0303" opacity="0.86" />
+                <circle cx="16" cy="96" r="2.4" fill="#2a0000" opacity="0.88" />
+                <circle cx="62" cy="14" r="1.8" fill="#4a0303" opacity="0.82" />
               </svg>
 
-              {/* Tapered Low-Poly Gravity Drip Trails */}
+              {/* Smooth Organic Gravity Drip Trails */}
               <motion.svg
                 viewBox="0 0 20 180"
                 preserveAspectRatio="none"
-                animate={{ height: ['0px', '42px', '96px', '148px', '185px'], opacity: [0, 0.95, 0.95, 0.8, 0] }}
+                animate={{ height: ['0px', '42px', '96px', '148px', '185px'], opacity: [0, 0.92, 0.92, 0.75, 0] }}
                 transition={{ duration: 3.4, times: [0, 0.15, 0.4, 0.7, 1], ease: 'linear' }}
-                className="absolute left-[42%] top-[78%] w-[16px]"
+                className="absolute left-[42%] top-[76%] w-[12px]"
               >
-                <polygon points="2,0 18,0 14,140 10,180 5,138" fill="#4a0202" />
-                <polygon points="6,0 13,0 11,110 8,145" fill="#1b0000" />
+                <path d="M4,0 C6,48 7,120 7,156 C7,168 13,168 13,156 C13,118 14,48 16,0 Z" fill="#3e0202" />
+                <path d="M7,0 C8,40 8,95 9,126 C9,134 11,134 11,126 C12,95 12,40 13,0 Z" fill="#180101" />
               </motion.svg>
 
               <motion.svg
                 viewBox="0 0 16 110"
                 preserveAspectRatio="none"
-                animate={{ height: ['0px', '28px', '64px', '104px'], opacity: [0, 0.9, 0.88, 0] }}
+                animate={{ height: ['0px', '28px', '64px', '104px'], opacity: [0, 0.88, 0.84, 0] }}
                 transition={{ duration: 2.9, times: [0, 0.2, 0.6, 1], ease: 'linear' }}
-                className="absolute left-[22%] top-[68%] w-[12px]"
+                className="absolute left-[24%] top-[68%] w-[9px]"
               >
-                <polygon points="1,0 14,0 11,80 7,110 3,76" fill="#3a0101" />
+                <path d="M3,0 C5,35 5,72 6,95 C6,104 10,104 10,95 C11,72 11,35 13,0 Z" fill="#360202" />
               </motion.svg>
-
-              <motion.svg
-                viewBox="0 0 14 90"
-                preserveAspectRatio="none"
-                animate={{ height: ['0px', '22px', '50px', '82px'], opacity: [0, 0.88, 0.85, 0] }}
-                transition={{ duration: 2.6, times: [0, 0.2, 0.6, 1], ease: 'linear' }}
-                className="absolute left-[68%] top-[74%] w-[10px]"
-              >
-                <polygon points="2,0 12,0 9,68 6,90 3,64" fill="#4a0202" />
-              </motion.svg>
-
-              {/* Falling Angular Blood Tear Shards */}
-              <motion.div
-                animate={{ y: [0, 32, 74, 126, 188], opacity: [0, 1, 1, 1, 0] }}
-                transition={{ duration: 3.1, times: [0, 0.2, 0.45, 0.75, 1], ease: 'linear' }}
-                className="absolute left-[44%] top-[98%] w-[10px] h-[14px] bg-[#2a0000]"
-                style={{ clipPath: 'polygon(50% 0%, 100% 60%, 60% 100%, 15% 75%)' }}
-              />
-              <motion.div
-                animate={{ y: [0, 24, 56, 94, 146], opacity: [0, 1, 1, 1, 0] }}
-                transition={{ duration: 2.7, times: [0, 0.2, 0.45, 0.75, 1], ease: 'linear' }}
-                className="absolute left-[23%] top-[84%] w-[8px] h-[11px] bg-[#4a0202]"
-                style={{ clipPath: 'polygon(40% 0%, 95% 55%, 50% 100%, 5% 65%)' }}
-              />
             </motion.div>
           );
         })}
@@ -13791,33 +14071,6 @@ export function Arena3D({
          <div className="w-1 h-1 bg-white rounded-full" />
       </div>
 
-      {fallbackOverlay && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[9999] pointer-events-none select-none w-[min(360px,90vw)] font-mono">
-          <div className="frosted-glass-ui border border-amber-800/70 bg-[#0d0b08]/95 px-3.5 py-2.5 space-y-1.5 shadow-2xl">
-            <div className="flex items-center justify-between gap-2 text-[10px] font-bold uppercase tracking-wider">
-              <span className="flex items-center gap-1.5 text-amber-400">
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                {fallbackOverlay.phase === 'switching'
-                  ? 'EMERGENCY WEBGL 2.0 FALLBACK'
-                  : 'WEBGL 2.0 FALLBACK ACTIVE'}
-              </span>
-              <span className="text-neutral-300 tabular-nums">{fallbackOverlay.progress}%</span>
-            </div>
-            <div className="text-[9px] text-neutral-400 uppercase tracking-wider truncate">
-              {fallbackOverlay.phase === 'switching' ? fallbackOverlay.stage : fallbackOverlay.reason}
-            </div>
-            {fallbackOverlay.phase === 'switching' && (
-              <div className="w-full h-1 bg-[#171410] border border-amber-900/50 overflow-hidden">
-                <div
-                  className="h-full bg-amber-600 transition-[width] duration-150 ease-out"
-                  style={{ width: `${fallbackOverlay.progress}%` }}
-                />
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
       {webGpuError && (
         <div className="fixed inset-0 z-[999999] bg-[#08080a] text-neutral-100 flex items-center justify-center p-4 sm:p-6 font-mono select-none overflow-hidden">
           <div className="max-w-md w-full frosted-glass-ui p-6 flex flex-col gap-4 relative">
@@ -13838,7 +14091,7 @@ export function Arena3D({
             </div>
 
             <p className="text-[11px] text-neutral-400 leading-relaxed">
-              Failed to initialize WebGPU and WebGL fallback. Ensure hardware acceleration is enabled in your browser settings.
+              Failed to initialize the hardware graphics pipeline. Ensure hardware acceleration is enabled in your browser settings.
             </p>
 
             <div className="flex justify-end pt-3 border-t border-[#26262b]">

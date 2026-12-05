@@ -39,6 +39,7 @@ export class WebGPUComputeSparksSystem {
 
   private currentHead: number = 0;
   private isInitialized: boolean = false;
+  private hasGpuInitialized: boolean = false;
   private qualityScale: number = 1.0;
   private enabled: boolean = true;
   private activeRemainingSec: number = 0;
@@ -71,9 +72,9 @@ export class WebGPUComputeSparksSystem {
       const count = this.maxParticles;
 
       if (this.isWebGLMode) {
-        const posAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 3), 3);
+        const posAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
         posAttr.setUsage(THREE.DynamicDrawUsage);
-        const velAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 3), 3);
+        const velAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
         velAttr.setUsage(THREE.DynamicDrawUsage);
         const lifeAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
         lifeAttr.setUsage(THREE.DynamicDrawUsage);
@@ -81,8 +82,8 @@ export class WebGPUComputeSparksSystem {
         this.velAttribute = velAttr;
         this.lifeAttribute = lifeAttr;
       } else {
-        this.posAttribute = new StorageInstancedBufferAttribute(count, 3);
-        this.velAttribute = new StorageInstancedBufferAttribute(count, 3);
+        this.posAttribute = new StorageInstancedBufferAttribute(count, 4);
+        this.velAttribute = new StorageInstancedBufferAttribute(count, 4);
         this.lifeAttribute = new StorageInstancedBufferAttribute(count, 4);
       }
 
@@ -91,13 +92,15 @@ export class WebGPUComputeSparksSystem {
       const lifeArray = this.lifeAttribute.array as Float32Array;
 
       for (let i = 0; i < count; i++) {
-        posArray[i * 3 + 0] = 0;
-        posArray[i * 3 + 1] = -100;
-        posArray[i * 3 + 2] = 0;
+        posArray[i * 4 + 0] = 0;
+        posArray[i * 4 + 1] = -100;
+        posArray[i * 4 + 2] = 0;
+        posArray[i * 4 + 3] = 0;
 
-        velArray[i * 3 + 0] = 0;
-        velArray[i * 3 + 1] = 0;
-        velArray[i * 3 + 2] = 0;
+        velArray[i * 4 + 0] = 0;
+        velArray[i * 4 + 1] = 0;
+        velArray[i * 4 + 2] = 0;
+        velArray[i * 4 + 3] = 0;
 
         lifeArray[i * 4 + 0] = 2; // inactive at boot (>= maxLife)
         lifeArray[i * 4 + 1] = 1;
@@ -110,12 +113,12 @@ export class WebGPUComputeSparksSystem {
       let instanceLife: any;
 
       if (this.isWebGLMode) {
-        instancePos = instancedDynamicBufferAttribute(this.posAttribute as THREE.InstancedBufferAttribute, 'vec3');
-        instanceVel = instancedDynamicBufferAttribute(this.velAttribute as THREE.InstancedBufferAttribute, 'vec3');
+        instancePos = instancedDynamicBufferAttribute(this.posAttribute as THREE.InstancedBufferAttribute, 'vec4');
+        instanceVel = instancedDynamicBufferAttribute(this.velAttribute as THREE.InstancedBufferAttribute, 'vec4');
         instanceLife = instancedDynamicBufferAttribute(this.lifeAttribute as THREE.InstancedBufferAttribute, 'vec4');
       } else {
-        const posStorage = storage(this.posAttribute as StorageInstancedBufferAttribute, 'vec3', count);
-        const velStorage = storage(this.velAttribute as StorageInstancedBufferAttribute, 'vec3', count);
+        const posStorage = storage(this.posAttribute as StorageInstancedBufferAttribute, 'vec4', count);
+        const velStorage = storage(this.velAttribute as StorageInstancedBufferAttribute, 'vec4', count);
         const lifeStorage = storage(this.lifeAttribute as StorageInstancedBufferAttribute, 'vec4', count);
 
         // WebGPU Compute Shader for Kinetic Sparks & Shrapnel
@@ -135,7 +138,9 @@ export class WebGPUComputeSparksSystem {
             v.y.subAssign(this.uGravity.mul(this.uDeltaTime));
 
             // Move
-            p.addAssign(v.mul(this.uDeltaTime));
+            p.x.addAssign(v.x.mul(this.uDeltaTime));
+            p.y.addAssign(v.y.mul(this.uDeltaTime));
+            p.z.addAssign(v.z.mul(this.uDeltaTime));
 
             // Physical table bounce collision
             If(p.y.lessThanEqual(this.uTableHeight), () => {
@@ -150,8 +155,8 @@ export class WebGPUComputeSparksSystem {
           });
         })().compute(count);
 
-        instancePos = bufferAttribute(this.posAttribute, 'vec3');
-        instanceVel = bufferAttribute(this.velAttribute, 'vec3');
+        instancePos = bufferAttribute(this.posAttribute, 'vec4');
+        instanceVel = bufferAttribute(this.velAttribute, 'vec4');
         instanceLife = bufferAttribute(this.lifeAttribute, 'vec4');
       }
 
@@ -166,12 +171,12 @@ export class WebGPUComputeSparksSystem {
       const lifeRatio = clamp(curLife.div(max(mLife, 0.001)), 0.0, 1.0);
 
       // Velocity-stretched spark streak with clean zero-scale culling when inactive
-      const speedStretch = float(1.0).add(clamp(length(instanceVel).mul(0.28), 0.0, 2.5));
+      const speedStretch = float(1.0).add(clamp(length(instanceVel.xyz).mul(0.28), 0.0, 2.5));
       const fadeScale = clamp(float(1.0).sub(lifeRatio.mul(0.55)), 0.25, 1.0);
       const activeScale = vec3(fadeScale, fadeScale.mul(speedStretch), fadeScale);
       const finalScale = select(isActive, activeScale, vec3(0.0, 0.0, 0.0));
 
-      mat.positionNode = positionLocal.mul(finalScale).add(instancePos);
+      mat.positionNode = positionLocal.mul(finalScale).add(instancePos.xyz);
 
       // Dynamic Incandescent Thermal Color Degradation (White hot -> Gold -> Orange -> Red)
       const cWhite = color(0xffffff);
@@ -213,21 +218,24 @@ export class WebGPUComputeSparksSystem {
 
     const total = this.maxParticles;
     const spawnAmount = Math.max(1, Math.min(Math.round(count * this.qualityScale), 256));
+    const startHead = this.currentHead;
 
     for (let i = 0; i < spawnAmount; i++) {
-      const idx = (this.currentHead + i) % total;
+      const idx = (startHead + i) % total;
 
-      posArray[idx * 3 + 0] = origin.x + (Math.random() - 0.5) * 0.02;
-      posArray[idx * 3 + 1] = origin.y + (Math.random() - 0.5) * 0.02;
-      posArray[idx * 3 + 2] = origin.z + (Math.random() - 0.5) * 0.02;
+      posArray[idx * 4 + 0] = origin.x + (Math.random() - 0.5) * 0.02;
+      posArray[idx * 4 + 1] = origin.y + (Math.random() - 0.5) * 0.02;
+      posArray[idx * 4 + 2] = origin.z + (Math.random() - 0.5) * 0.02;
+      posArray[idx * 4 + 3] = 0;
 
       const vx = direction.x * speed + (Math.random() - 0.5) * spread * speed;
       const vy = direction.y * speed + (Math.random() - 0.2) * spread * speed + 1.2;
       const vz = direction.z * speed + (Math.random() - 0.5) * spread * speed;
 
-      velArray[idx * 3 + 0] = vx;
-      velArray[idx * 3 + 1] = vy;
-      velArray[idx * 3 + 2] = vz;
+      velArray[idx * 4 + 0] = vx;
+      velArray[idx * 4 + 1] = vy;
+      velArray[idx * 4 + 2] = vz;
+      velArray[idx * 4 + 3] = 0;
 
       lifeArray[idx * 4 + 0] = 0.0;
       lifeArray[idx * 4 + 1] = lifespan * (0.6 + Math.random() * 0.8);
@@ -235,7 +243,19 @@ export class WebGPUComputeSparksSystem {
       lifeArray[idx * 4 + 3] = 0.0;
     }
 
-    this.currentHead = (this.currentHead + spawnAmount) % total;
+    this.currentHead = (startHead + spawnAmount) % total;
+    if (!this.isWebGLMode && this.hasGpuInitialized) {
+      const firstCount = Math.min(spawnAmount, total - startHead);
+      const wrapCount = spawnAmount - firstCount;
+      this.posAttribute.addUpdateRange(startHead * 4, firstCount * 4);
+      this.velAttribute.addUpdateRange(startHead * 4, firstCount * 4);
+      this.lifeAttribute.addUpdateRange(startHead * 4, firstCount * 4);
+      if (wrapCount > 0) {
+        this.posAttribute.addUpdateRange(0, wrapCount * 4);
+        this.velAttribute.addUpdateRange(0, wrapCount * 4);
+        this.lifeAttribute.addUpdateRange(0, wrapCount * 4);
+      }
+    }
     this.posAttribute.needsUpdate = true;
     this.velAttribute.needsUpdate = true;
     this.lifeAttribute.needsUpdate = true;
@@ -262,7 +282,7 @@ export class WebGPUComputeSparksSystem {
       anyActive = true;
       life[lIdx] = curLife + dt;
 
-      const pIdx = i * 3;
+      const pIdx = i * 4;
       let vx = vel[pIdx];
       let vy = vel[pIdx + 1] - gravDt;
       let vz = vel[pIdx + 2];
@@ -288,6 +308,9 @@ export class WebGPUComputeSparksSystem {
     }
 
     if (anyActive) {
+      this.posAttribute.clearUpdateRanges();
+      this.velAttribute.clearUpdateRanges();
+      this.lifeAttribute.clearUpdateRanges();
       this.posAttribute.needsUpdate = true;
       this.velAttribute.needsUpdate = true;
       this.lifeAttribute.needsUpdate = true;
@@ -317,6 +340,7 @@ export class WebGPUComputeSparksSystem {
     try {
       if (typeof renderer.compute === 'function') {
         renderer.compute(this.computeNode);
+        this.hasGpuInitialized = true;
       }
     } catch (e) {}
   }
@@ -326,10 +350,34 @@ export class WebGPUComputeSparksSystem {
     this.uDeltaTime.value = 0.0;
     if (typeof renderer.compute === 'function') {
       renderer.compute(this.computeNode);
+      this.hasGpuInitialized = true;
     }
     if (this.mesh && this.activeRemainingSec <= 0) {
       this.mesh.visible = false;
     }
+  }
+
+  public clear() {
+    if (!this.posAttribute || !this.velAttribute || !this.lifeAttribute) return;
+    const posArray = this.posAttribute.array as Float32Array;
+    const velArray = this.velAttribute.array as Float32Array;
+    const lifeArray = this.lifeAttribute.array as Float32Array;
+    for (let i = 0; i < this.maxParticles; i++) {
+      posArray[i * 4 + 1] = -100;
+      velArray[i * 4 + 0] = 0;
+      velArray[i * 4 + 1] = 0;
+      velArray[i * 4 + 2] = 0;
+      lifeArray[i * 4 + 0] = lifeArray[i * 4 + 1] + 1;
+    }
+    this.posAttribute.clearUpdateRanges();
+    this.velAttribute.clearUpdateRanges();
+    this.lifeAttribute.clearUpdateRanges();
+    this.posAttribute.needsUpdate = true;
+    this.velAttribute.needsUpdate = true;
+    this.lifeAttribute.needsUpdate = true;
+    this.currentHead = 0;
+    this.activeRemainingSec = 0;
+    if (this.mesh) this.mesh.visible = false;
   }
 
   public dispose(scene: THREE.Scene) {

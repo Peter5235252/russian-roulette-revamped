@@ -16,6 +16,11 @@ const audioInstances = new Map<string, HTMLAudioElement>();
 
 let globalMasterVolume = 1.0;
 let globalAmbientVolume = 0.4;
+let isGameAudioPaused = false;
+let ambientRequested = false;
+let clubMusicPauseTime = 0;
+let wasClubMusicPaused = false;
+let carIdlePaused = false;
 
 export const setMasterVolume = (vol: number) => {
   globalMasterVolume = Math.max(0, Math.min(1, vol));
@@ -23,7 +28,21 @@ export const setMasterVolume = (vol: number) => {
   if (ambient) ambient.volume = globalAmbientVolume * globalMasterVolume;
   const heartbeat = audioInstances.get('heartbeat');
   if (heartbeat) heartbeat.volume = 1.0 * globalMasterVolume;
-  setClubMusicMuffle(clubCurrentOpenness, clubCurrentVolScale);
+  if (!isGameAudioPaused) {
+    setClubMusicMuffle(clubCurrentOpenness, clubCurrentVolScale);
+    if (activeCarIdleNodes && !carIdlePaused) {
+      try {
+        const ctx = getAudioContext();
+        if (ctx) {
+          activeCarIdleNodes.gain.gain.setTargetAtTime(
+            Math.max(0.001, 0.20 * globalMasterVolume),
+            ctx.currentTime,
+            0.05
+          );
+        }
+      } catch {}
+    }
+  }
 };
 
 export const setAmbientVolume = (vol: number) => {
@@ -62,6 +81,9 @@ const playSound = (key: string, restart = true, baseVolume = 1.0) => {
     }
     const finalVol = key === 'ambient' ? (globalAmbientVolume * globalMasterVolume) : (baseVolume * globalMasterVolume);
     audio.volume = finalVol;
+    if (isGameAudioPaused && key === 'ambient') {
+      return;
+    }
     audio.play().catch(() => {
       // Ignore benign browser autoplay or network blocks
     });
@@ -81,10 +103,13 @@ export const playStartAudio = () => {
 };
 
 export const startAmbientDrone = () => {
+  ambientRequested = true;
+  if (isGameAudioPaused) return;
   playSound('ambient', false, 0.4);
 };
 
 export const stopAmbientDrone = () => {
+  ambientRequested = false;
   stopSound('ambient');
 };
 
@@ -595,6 +620,7 @@ let heartbeatPlaying = false;
 let heartbeatInterval: number | null = null;
 
 const synthHeartbeat = () => {
+    if (isGameAudioPaused) return;
     try {
         const ctx = getAudioContext();
         if (!ctx) return;
@@ -3090,12 +3116,21 @@ export const startClubMusic = () => {
     clubBeatAnchorTime = ctx.currentTime + 0.04;
     clubNextStepTime = clubBeatAnchorTime;
     clubStepIndex = 0;
-
-    setClubMusicMuffle(clubCurrentOpenness, clubCurrentVolScale);
+    if (isGameAudioPaused) {
+      wasClubMusicPaused = true;
+      clubMusicPauseTime = ctx.currentTime;
+      if (clubMasterGain) {
+        clubMasterGain.gain.cancelScheduledValues(ctx.currentTime);
+        clubMasterGain.gain.setValueAtTime(0.0001, ctx.currentTime);
+      }
+    } else {
+      wasClubMusicPaused = false;
+      setClubMusicMuffle(clubCurrentOpenness, clubCurrentVolScale);
+    }
 
     if (clubSchedulerTimer) clearInterval(clubSchedulerTimer);
     clubSchedulerTimer = setInterval(() => {
-      if (!clubMusicActive) return;
+      if (!clubMusicActive || isGameAudioPaused) return;
       const c = getAudioContext();
       if (!c) return;
       if (c.state === 'suspended') return;
@@ -3116,6 +3151,7 @@ export const startClubMusic = () => {
 
 export const stopClubMusic = () => {
   clubMusicActive = false;
+  wasClubMusicPaused = false;
   if (clubSchedulerTimer) {
     clearInterval(clubSchedulerTimer);
     clubSchedulerTimer = null;
@@ -3134,6 +3170,7 @@ export const setClubMusicMuffle = (openness: number, volumeScale = 1.0) => {
   const clampedVol = Math.max(0, Math.min(1.5, volumeScale));
   clubCurrentOpenness = clampedOpen;
   clubCurrentVolScale = clampedVol;
+  if (isGameAudioPaused) return;
   try {
     const ctx = getAudioContext();
     if (!ctx || !clubMuffleFilter || !clubMasterGain) return;
@@ -3147,7 +3184,7 @@ export const setClubMusicMuffle = (openness: number, volumeScale = 1.0) => {
 };
 
 export const getClubBeatState = () => {
-  if (!clubMusicActive) {
+  if (!clubMusicActive || isGameAudioPaused) {
     return { beatPhase: 0, kickEnergy: 0, barPhase: 0, bpm: CLUB_BPM, isPlaying: false };
   }
   const ctx = getAudioContext();
@@ -3791,6 +3828,7 @@ let activeCarIdleNodes: {
 } | null = null;
 
 export const stopCarEngineIdleSound = () => {
+  carIdlePaused = false;
   if (!activeCarIdleNodes) return;
   try {
     const ctx = getAudioContext();
@@ -3819,6 +3857,55 @@ export const stopCarEngineIdleSound = () => {
     }
   } catch {}
   activeCarIdleNodes = null;
+};
+
+export const setGameAudioPaused = (paused: boolean) => {
+  if (isGameAudioPaused === paused) return;
+  isGameAudioPaused = paused;
+
+  const ambient = audioInstances.get('ambient');
+  if (paused) {
+    if (ambient) {
+      try { ambient.pause(); } catch {}
+    }
+  } else if (ambientRequested) {
+    playSound('ambient', false, 0.4);
+  }
+
+  try {
+    const ctx = getAudioContext();
+    if (ctx) {
+      const now = ctx.currentTime;
+      if (paused) {
+        if (clubMusicActive && clubMasterGain) {
+          clubMusicPauseTime = now;
+          wasClubMusicPaused = true;
+          clubMasterGain.gain.cancelScheduledValues(now);
+          clubMasterGain.gain.setTargetAtTime(0.0001, now, 0.03);
+        }
+        if (activeCarIdleNodes) {
+          carIdlePaused = true;
+          activeCarIdleNodes.gain.gain.cancelScheduledValues(now);
+          activeCarIdleNodes.gain.gain.setTargetAtTime(0.0005, now, 0.03);
+        }
+      } else {
+        if (clubMusicActive) {
+          if (wasClubMusicPaused) {
+            const pausedAudioDelta = Math.max(0, now - clubMusicPauseTime);
+            clubBeatAnchorTime += pausedAudioDelta;
+            clubNextStepTime = now + 0.02;
+            wasClubMusicPaused = false;
+          }
+          setClubMusicMuffle(clubCurrentOpenness, clubCurrentVolScale);
+        }
+        if (activeCarIdleNodes && carIdlePaused) {
+          carIdlePaused = false;
+          activeCarIdleNodes.gain.gain.cancelScheduledValues(now);
+          activeCarIdleNodes.gain.gain.setTargetAtTime(Math.max(0.001, 0.20 * globalMasterVolume), now, 0.06);
+        }
+      }
+    }
+  } catch {}
 };
 
 // Authentic starter motor pinion whirr + cylinder compression chugs -> raw V8 ignition flare & gritty cabin idle

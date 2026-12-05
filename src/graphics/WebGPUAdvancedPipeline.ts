@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import { RenderPipeline } from 'three/webgpu';
+import { RenderPipeline, BlendMode } from 'three/webgpu';
 import {
+  Fn,
   pass,
   mrt,
   output,
@@ -15,13 +16,25 @@ import {
   int,
   mix,
   screenUV,
+  uv,
   length,
   smoothstep,
   convertToTexture,
+  clamp,
+  abs,
+  max,
+  min,
+  select,
+  Loop,
+  If,
+  screenCoordinate,
+  interleavedGradientNoise,
+  getViewPosition,
+  getScreenPosition,
+  perspectiveDepthToViewZ,
 } from 'three/tsl';
 import { ao } from 'three/examples/jsm/tsl/display/GTAONode.js';
 import { ssr } from 'three/examples/jsm/tsl/display/SSRNode.js';
-import { motionBlur } from 'three/examples/jsm/tsl/display/MotionBlur.js';
 import { bloom } from 'three/examples/jsm/tsl/display/BloomNode.js';
 import { fxaa } from 'three/examples/jsm/tsl/display/FXAANode.js';
 import { smaa } from 'three/examples/jsm/tsl/display/SMAANode.js';
@@ -79,6 +92,15 @@ export class WebGPUAdvancedPipeline {
   public uVelocity = uniform(vec2(0.0, 0.0));
   public uMotionBlurSamples = uniform(int(8));
   public uMotionBlurEnabled = uniform(1.0);
+  public uMotionBlurShutter = uniform(0.5);
+  public uMbMaxRadius = uniform(0.042);
+  public uFrameHasMotion = uniform(0.0);
+
+  public uCurrProjInv = uniform(new THREE.Matrix4());
+  public uPrevProj = uniform(new THREE.Matrix4());
+  public uCurrViewToPrevView = uniform(new THREE.Matrix4());
+  public uCameraNear = uniform(0.1);
+  public uCameraFar = uniform(160.0);
 
   public uAoIntensity = uniform(1.0);
   public uSsrIntensity = uniform(1.0);
@@ -86,7 +108,6 @@ export class WebGPUAdvancedPipeline {
   public uAberrationStrength = uniform(0.08);
   public uVignetteStrength = uniform(0.28);
 
-  private isConfigured: boolean = false;
   private currentKey: string = '';
   private mrtActive: boolean = false;
   private motionBlurScale: number = 0.5;
@@ -101,6 +122,17 @@ export class WebGPUAdvancedPipeline {
   /** Open measure covering the first render after a graph switch (where pipeline compilation would show up). */
   private endFirstFrameSpan: ((extra?: Record<string, unknown>) => number) | null = null;
 
+  // Motion-blur camera reprojection state
+  private hasPrevCamState = false;
+  private prevViewMatrix = new THREE.Matrix4();
+  private prevProjMatrix = new THREE.Matrix4();
+  private prevCamPos = new THREE.Vector3();
+  private prevCamFwd = new THREE.Vector3(0, 0, -1);
+  private prevGameState = '';
+  private tempWorldMat = new THREE.Matrix4();
+  private tempCamPos = new THREE.Vector3();
+  private tempCamFwd = new THREE.Vector3();
+
   constructor(private renderer: any, private scene: THREE.Scene, private camera: THREE.Camera) {
     this.initPipeline();
   }
@@ -112,10 +144,95 @@ export class WebGPUAdvancedPipeline {
       this.renderPipeline = new RenderPipeline(this.renderer);
       this.scenePass = pass(this.scene, this.camera);
       this.mrtActive = false;
-      this.isConfigured = true;
+      this.snapMotionHistory();
     } catch (e) {
       console.warn('Advanced Pipeline init fallback:', e);
     }
+  }
+
+  public snapMotionHistory() {
+    if (!this.camera) return;
+    this.camera.updateMatrixWorld(true);
+    const persp = this.camera as THREE.PerspectiveCamera;
+    this.prevViewMatrix.copy(this.camera.matrixWorldInverse);
+    this.prevProjMatrix.copy(this.camera.projectionMatrix);
+    this.prevCamPos.setFromMatrixPosition(this.camera.matrixWorld);
+    this.camera.getWorldDirection(this.prevCamFwd);
+    this.uCurrProjInv.value.copy(this.camera.projectionMatrixInverse);
+    this.uPrevProj.value.copy(this.prevProjMatrix);
+    this.uCurrViewToPrevView.value.identity();
+    if (typeof persp.near === 'number') this.uCameraNear.value = persp.near;
+    if (typeof persp.far === 'number') this.uCameraFar.value = persp.far;
+    this.uFrameHasMotion.value = 0.0;
+    this.hasPrevCamState = true;
+  }
+
+  private createRealisticMotionBlurPass(inputNode: any, depthNode: any, numSamples: number) {
+    // McGuire-inspired depth-reconstructed per-pixel camera velocity + bilateral occlusion weighting
+    // + Interleaved Gradient Noise (IGN) shutter dithering. Uses Three.js backend-agnostic helpers
+    // so both WebGPU (WGSL) and WebGL 2.0 (GLSL 3.00 ES) execute identically without Y/depth flips.
+    const realisticMotionBlurFn = Fn(() => {
+      const uvs = uv();
+      const centerColor = inputNode.sample(uvs);
+      const result = centerColor.toVar();
+
+      // Uniform control flow branch: 0.00ms extra cost when camera & recoil are completely still (WGSL-safe)
+      If(this.uFrameHasMotion.greaterThan(float(0.5)), () => {
+        const centerDepth = depthNode.sample(uvs).r;
+        const viewPos = getViewPosition(uvs, centerDepth, this.uCurrProjInv);
+        const prevViewPos = this.uCurrViewToPrevView.mul(vec4(viewPos, 1.0)).xyz;
+        const prevUv = getScreenPosition(prevViewPos, this.uPrevProj);
+
+        const centerZ = perspectiveDepthToViewZ(centerDepth, this.uCameraNear, this.uCameraFar).negate();
+        // Attenuate camera-pan blur on held close-range viewmodels (<0.95m) so turns stay tactile & crisp,
+        // while keeping recoil/gunshot impulse active across the entire frame.
+        const worldViewWeight = smoothstep(float(0.58), float(1.05), centerZ);
+
+        // Sky / far background clamp & UV delta
+        const camVel = uvs.sub(prevUv).mul(worldViewWeight);
+        // Subtle radial lens kick accent during recoil/shockwaves
+        const centerOffset = uvs.sub(vec2(0.5, 0.5));
+        const radialShock = centerOffset.mul(length(this.uVelocity).mul(0.85));
+        const rawVel = camVel.mul(this.uMotionBlurShutter).add(this.uVelocity).add(radialShock);
+
+        const speed = length(rawVel);
+        const clampedVel = select(
+          speed.greaterThan(this.uMbMaxRadius),
+          rawVel.mul(this.uMbMaxRadius.div(max(speed, float(0.00001)))),
+          rawVel
+        );
+
+        const jitter = interleavedGradientNoise(screenCoordinate.xy).sub(0.5);
+        const accumColor = centerColor.rgb.toVar();
+        const accumWeight = float(1.0).toVar();
+        const fSamples = float(numSamples);
+
+        Loop({ start: int(1), end: int(numSamples), type: 'int', condition: '<=' }, ({ i }: any) => {
+          const t = float(i).sub(0.5).add(jitter).div(fSamples).sub(0.5);
+          const sampleUv = clamp(uvs.add(clampedVel.mul(t)), vec2(0.001), vec2(0.999));
+
+          const sCol = inputNode.sample(sampleUv);
+          const sDepth = depthNode.sample(sampleUv).r;
+          const sZ = perspectiveDepthToViewZ(sDepth, this.uCameraNear, this.uCameraFar).negate();
+
+          // Bilateral depth comparison prevents distant background sky/walls from bleeding sharply over foreground silhouettes
+          const zDiff = abs(sZ.sub(centerZ));
+          const depthScale = max(min(centerZ, sZ), float(0.45)).mul(0.32);
+          const depthMatch = float(1.0).sub(smoothstep(depthScale.mul(0.3), depthScale, zDiff));
+          const isCloserSample = sZ.lessThan(centerZ);
+          const sampleWeight = select(isCloserSample, max(depthMatch, float(0.35)), max(depthMatch, float(0.04)));
+
+          accumColor.addAssign(sCol.rgb.mul(sampleWeight));
+          accumWeight.addAssign(sampleWeight);
+        });
+
+        result.assign(vec4(accumColor.div(max(accumWeight, float(0.001))), centerColor.a));
+      });
+
+      return result;
+    });
+
+    return realisticMotionBlurFn();
   }
 
   private disposeEntry(entry: CachedGraph) {
@@ -229,22 +346,23 @@ export class WebGPUAdvancedPipeline {
     const mbIntensity = settings.motionBlurIntensity !== undefined ? settings.motionBlurIntensity : 0.35;
 
     // Track continuous scales for updateFrame()
-    const mbQualityMult = mbQ === 'low' ? 0.5 : mbQ === 'medium' ? 0.75 : mbQ === 'high' ? 1.0 : 1.35;
+    const mbQualityMult = mbQ === 'low' ? 0.62 : mbQ === 'medium' ? 0.85 : mbQ === 'high' ? 1.05 : 1.3;
     this.motionBlurScale = mbOn ? mbIntensity * mbQualityMult : 0;
-    this.baseAberration = postProfile === 'cinematic' ? 0.14 : postProfile === 'high' ? 0.04 : 0.0;
+    this.uMotionBlurEnabled.value = mbOn ? 1.0 : 0.0;
+    this.baseAberration = postProfile === 'cinematic' ? 0.036 : postProfile === 'high' ? 0.014 : 0.0;
     this.uAberrationStrength.value = this.baseAberration;
-    this.uVignetteStrength.value = postProfile === 'cinematic' ? 0.38 : postProfile === 'high' ? 0.22 : 0.16;
+    this.uVignetteStrength.value = postProfile === 'cinematic' ? 0.36 : postProfile === 'high' ? 0.22 : 0.16;
 
-    // Calibrate tone-mapping exposure evenly across post-processing profiles so higher tiers stay grounded
+    // Calibrate tone-mapping exposure evenly across post-processing profiles so shadows retain rich contrast
     if (this.renderer) {
       this.renderer.toneMappingExposure =
-        postProfile === 'cinematic' ? 0.96 : postProfile === 'high' ? 0.98 : 1.02;
+        postProfile === 'cinematic' ? 0.98 : postProfile === 'high' ? 1.0 : 1.03;
     }
 
     const graphKey = `${isWebGL ? 'webgl' : 'webgpu'}_${postProfile}_${aaMode}_${gtaoOn ? gtaoQ : 'off'}_${ssrOn ? ssrQ : 'off'}_${mbOn ? mbQ : 'off'}_${bloomVal.toFixed(2)}_${upscaling}_${sharpeningVal.toFixed(2)}_${scale}`;
     this.lastScale = scale;
-    const mbSamplesMap: Record<string, number> = { low: 4, medium: 6, high: 8, ultra: 12 };
-    const mbSamples = mbSamplesMap[mbQ] || 4;
+    const mbSamplesMap: Record<string, number> = { low: 6, medium: 8, high: 12, ultra: 16 };
+    const mbSamples = mbSamplesMap[mbQ] || 8;
     if (graphKey === this.currentKey) return;
 
     // Cache hit: reuse the already-built (and already-compiled) node graph and its render targets.
@@ -260,6 +378,7 @@ export class WebGPUAdvancedPipeline {
       this.uMotionBlurSamples.value = cached.mbSamples;
       this.renderPipeline.outputNode = cached.outputNode;
       this.renderPipeline.needsUpdate = true;
+      this.snapMotionHistory();
       perfLog(`graph hit ${graphKey}: ${endSpan().toFixed(2)}ms`);
       this.beginFirstFrameSpan('hit', graphKey);
       return;
@@ -269,18 +388,48 @@ export class WebGPUAdvancedPipeline {
     this.currentKey = graphKey;
 
     // Cache miss: build a fresh graph with its own PassNode (own render targets and resolution scale).
-    // Previous graphs stay alive in the cache until evicted, so switching back later costs nothing.
+    // Dispose the bootstrap PassNode if it was never stored in graphCache; previous cached graphs stay alive until evicted.
+    const previousUnboundPass = this.scenePass;
+    const isPrevCached =
+      previousUnboundPass &&
+      Array.from(this.graphCache.values()).some((g) => g.scenePass === previousUnboundPass);
+    if (previousUnboundPass && !isPrevCached && typeof previousUnboundPass.dispose === 'function') {
+      try { previousUnboundPass.dispose(); } catch (e) {}
+    }
+
     this.disposableNodes = [];
     try {
       this.scenePass = pass(this.scene, this.camera);
       if (needsMrt) {
-        // Pack metalness (.r) and roughness (.g) into a single RGBA16F attachment (3 MRT targets total)
+        // Pack metalness (.r) and roughness (.g) into a single RGBA16F attachment (3 MRT targets total).
+        // Skip G-buffer normal/metalrough writes on transparent materials (e.g. smoke/dust/light cones) so they
+        // never stamp rectangular quad artifacts into GTAO or SSR buffers.
+        const gbufferNormal = Fn((_inputs: any, builder: any) =>
+          builder?.material?.transparent
+            ? vec4(0.0, 0.0, 0.0, 0.0)
+            : vec4(normalView, float(1.0))
+        )();
+        const gbufferMetalRough = Fn((_inputs: any, builder: any) =>
+          builder?.material?.transparent
+            ? vec4(0.0, 0.0, 0.0, 0.0)
+            : vec4(metalness, roughness, float(0.0), float(1.0))
+        )();
+        const gbufferBlend = new BlendMode(THREE.CustomBlending);
+        gbufferBlend.blendSrc = THREE.SrcAlphaFactor;
+        gbufferBlend.blendDst = THREE.OneMinusSrcAlphaFactor;
+        gbufferBlend.blendEquation = THREE.AddEquation;
+        gbufferBlend.blendSrcAlpha = THREE.ZeroFactor;
+        gbufferBlend.blendDstAlpha = THREE.OneFactor;
+        gbufferBlend.blendEquationAlpha = THREE.AddEquation;
+
         this.scenePass.setMRT(
           mrt({
             output: output,
-            normal: normalView,
-            metalrough: vec4(metalness, roughness, float(0.0), float(1.0)),
+            normal: gbufferNormal,
+            metalrough: gbufferMetalRough,
           })
+            .setBlendMode('normal', gbufferBlend)
+            .setBlendMode('metalrough', gbufferBlend)
         );
       }
       this.mrtActive = needsMrt;
@@ -299,12 +448,12 @@ export class WebGPUAdvancedPipeline {
         this.scenePass.setResolutionScale(scale);
       }
 
+      const depthTex = this.scenePass.getTextureNode('depth');
       let currentNode: any;
 
       if (this.mrtActive) {
         const colorTex = this.scenePass.getTextureNode('output');
         const normalTex = this.scenePass.getTextureNode('normal');
-        const depthTex = this.scenePass.getTextureNode('depth');
         const metalRoughTex = this.scenePass.getTextureNode('metalrough');
 
         currentNode = colorTex;
@@ -317,13 +466,13 @@ export class WebGPUAdvancedPipeline {
               aoPass.samples.value = gtaoQ === 'low' ? 6 : gtaoQ === 'medium' ? 10 : gtaoQ === 'high' ? 14 : 16;
             }
             if (aoPass.radius && aoPass.radius.value !== undefined) {
-              aoPass.radius.value = gtaoQ === 'low' ? 0.22 : gtaoQ === 'medium' ? 0.28 : gtaoQ === 'high' ? 0.34 : 0.42;
+              aoPass.radius.value = gtaoQ === 'low' ? 0.24 : gtaoQ === 'medium' ? 0.30 : gtaoQ === 'high' ? 0.36 : 0.44;
             }
             if (aoPass.resolutionScale !== undefined) {
               aoPass.resolutionScale = gtaoQ === 'low' ? 0.5 : gtaoQ === 'medium' ? 0.75 : 1.0;
             }
             const aoTex = aoPass.getTextureNode();
-            const aoWeight = gtaoQ === 'low' ? 0.45 : gtaoQ === 'medium' ? 0.65 : gtaoQ === 'high' ? 0.84 : 0.96;
+            const aoWeight = gtaoQ === 'low' ? 0.48 : gtaoQ === 'medium' ? 0.68 : gtaoQ === 'high' ? 0.85 : 0.96;
             const aoColor = mix(vec3(1.0), vec3(aoTex.r), float(aoWeight));
             currentNode = vec4(currentNode.rgb.mul(aoColor), currentNode.a);
           } catch (e) {
@@ -331,7 +480,7 @@ export class WebGPUAdvancedPipeline {
           }
         }
 
-        // 2. Screen Space Reflections (SSR) — real-time reflections on gunmetal, wet blood puddles, and glass
+        // 2. Screen Space Reflections (SSR) — real-time reflections on wet blood, rain puddles, chrome, and gunmetal
         if (ssrOn) {
           try {
             const ssrPass = this.trackDisposable(
@@ -339,25 +488,25 @@ export class WebGPUAdvancedPipeline {
             );
 
             if (ssrPass.maxDistance && ssrPass.maxDistance.value !== undefined) {
-              ssrPass.maxDistance.value = ssrQ === 'low' ? 3.2 : ssrQ === 'medium' ? 5.5 : ssrQ === 'high' ? 8.5 : 12.0;
+              ssrPass.maxDistance.value = ssrQ === 'low' ? 3.8 : ssrQ === 'medium' ? 6.2 : ssrQ === 'high' ? 9.5 : 13.5;
             }
             if (ssrPass.thickness && ssrPass.thickness.value !== undefined) {
-              ssrPass.thickness.value = ssrQ === 'low' ? 0.08 : ssrQ === 'medium' ? 0.1 : ssrQ === 'high' ? 0.12 : 0.14;
+              ssrPass.thickness.value = ssrQ === 'low' ? 0.09 : ssrQ === 'medium' ? 0.11 : ssrQ === 'high' ? 0.13 : 0.15;
             }
             if (ssrPass.quality && ssrPass.quality.value !== undefined) {
-              ssrPass.quality.value = ssrQ === 'low' ? 0.28 : ssrQ === 'medium' ? 0.52 : ssrQ === 'high' ? 0.8 : 1.0;
+              ssrPass.quality.value = ssrQ === 'low' ? 0.30 : ssrQ === 'medium' ? 0.56 : ssrQ === 'high' ? 0.82 : 1.0;
             }
             if (ssrPass.blurQuality && ssrPass.blurQuality.value !== undefined) {
               ssrPass.blurQuality.value = ssrQ === 'low' ? 1 : ssrQ === 'medium' ? 2 : ssrQ === 'high' ? 2 : 3;
             }
             if (ssrPass.opacity && ssrPass.opacity.value !== undefined) {
-              ssrPass.opacity.value = ssrQ === 'low' ? 0.20 : ssrQ === 'medium' ? 0.26 : ssrQ === 'high' ? 0.32 : 0.38;
+              ssrPass.opacity.value = ssrQ === 'low' ? 0.24 : ssrQ === 'medium' ? 0.30 : ssrQ === 'high' ? 0.36 : 0.42;
             }
             if (ssrPass.resolutionScale !== undefined) {
               ssrPass.resolutionScale = ssrQ === 'low' ? 0.5 : ssrQ === 'medium' ? 0.75 : 1.0;
             }
 
-            const ssrGain = ssrQ === 'low' ? 0.45 : ssrQ === 'medium' ? 0.55 : ssrQ === 'high' ? 0.65 : 0.72;
+            const ssrGain = ssrQ === 'low' ? 0.48 : ssrQ === 'medium' ? 0.60 : ssrQ === 'high' ? 0.70 : 0.78;
             const ssrColor = vec3(ssrPass.rgb).mul(float(ssrGain));
             currentNode = vec4(currentNode.rgb.add(ssrColor), currentNode.a);
           } catch (e) {
@@ -371,15 +520,15 @@ export class WebGPUAdvancedPipeline {
           : this.scenePass;
       }
 
-      // 3. Calibrated HDR Bloom (confined to hot filaments, embers, TV CRT tubes, eyes, muzzle flash)
+      // 3. Calibrated HDR Bloom (neon signage, streetlamps, embers, TV CRT tubes, headlights, muzzle flash)
       if (bloomVal > 0.01) {
         try {
           const bloomStrengthMult =
-            postProfile === 'cinematic' ? 0.38 : postProfile === 'high' ? 0.32 : 0.26;
+            postProfile === 'cinematic' ? 0.44 : postProfile === 'high' ? 0.36 : 0.28;
           const bloomRadius =
-            postProfile === 'cinematic' ? 0.56 : postProfile === 'high' ? 0.48 : 0.38;
+            postProfile === 'cinematic' ? 0.58 : postProfile === 'high' ? 0.50 : 0.40;
           const bloomThreshold =
-            postProfile === 'cinematic' ? 0.84 : postProfile === 'high' ? 0.88 : 0.92;
+            postProfile === 'cinematic' ? 0.78 : postProfile === 'high' ? 0.82 : 0.86;
           const bloomNode = this.trackDisposable(
             bloom(
               currentNode,
@@ -394,7 +543,7 @@ export class WebGPUAdvancedPipeline {
         }
       }
 
-      // 4. Gritty Optical Lens Calibration
+      // 4. Optical Chromatic Aberration & Gritty Bleach-Bypass Mood (before motion blur so streaks glow cleanly)
       if (postProfile === 'high' || postProfile === 'cinematic') {
         try {
           const caNode = this.trackDisposable(
@@ -405,45 +554,51 @@ export class WebGPUAdvancedPipeline {
           console.warn('Chromatic aberration pass setup fallback:', e);
         }
 
-        // Subtle gritty bleach-bypass style desaturation & shadow depth without washing out highlights
         const luma = currentNode.r.mul(0.299).add(currentNode.g.mul(0.587)).add(currentNode.b.mul(0.114));
-        const gritSat = postProfile === 'cinematic' ? float(0.88) : float(0.93);
+        const gritSat = postProfile === 'cinematic' ? float(0.89) : float(0.94);
         const gradedRgb = mix(vec3(luma), currentNode.rgb, gritSat);
-        currentNode = vec4(gradedRgb, currentNode.a);
-
-        // Atmospheric optical vignette framing the gritty scene
-        const screenDist = length(screenUV.sub(vec2(0.5, 0.5)));
-        const vignetteMask = float(1.0).sub(smoothstep(float(0.30), float(0.85), screenDist).mul(this.uVignetteStrength));
-        currentNode = vec4(currentNode.rgb.mul(vignetteMask), currentNode.a);
-
-        try {
-          const grainStrength = postProfile === 'cinematic' ? float(0.036) : float(0.018);
-          currentNode = this.trackDisposable(film(currentNode, grainStrength));
-        } catch (e) {
-          console.warn('Film grain pass setup fallback:', e);
-        }
-      } else {
-        // Zero-extra-pass inline noir mood on Low preset (fused ALU vignette + slight gritty contrast)
-        const screenDist = length(screenUV.sub(vec2(0.5, 0.5)));
-        const vignetteMask = float(1.0).sub(smoothstep(float(0.36), float(0.88), screenDist).mul(this.uVignetteStrength));
-        currentNode = vec4(currentNode.rgb.mul(vignetteMask), currentNode.a);
+        // Subtle filmic shadow toe / highlight punch that keeps grit & stylized contrast crisp
+        const filmicContrast = postProfile === 'cinematic' ? float(1.055) : float(1.03);
+        const punchedRgb = clamp(
+          gradedRgb.sub(0.5).mul(filmicContrast).add(0.5),
+          vec3(0.0),
+          vec3(1.6)
+        );
+        currentNode = vec4(punchedRgb, currentNode.a);
       }
 
-      // 5. Object & Recoil Velocity Motion Blur (completely bypassed when disabled)
+      // 5. Realistic Per-Pixel Depth-Reconstructed Bilateral Motion Blur (WebGPU & WebGL2)
       if (mbOn) {
         try {
           const mbInput =
             typeof currentNode.sample === 'function'
               ? currentNode
               : this.trackDisposable(convertToTexture(currentNode));
-          const mbNode = this.trackDisposable(motionBlur(mbInput, this.uVelocity, int(mbSamples)));
-          currentNode = mbNode;
+          currentNode = this.createRealisticMotionBlurPass(mbInput, depthTex, mbSamples);
         } catch (e) {
           console.warn('Motion Blur pass setup fallback:', e);
         }
       }
 
-      // 6. Anti-Aliasing (SMAA / FXAA) — runs before Spatial Upscaling for crisp edge reconstruction
+      // 6. Optical Vignette & Filmic Grain (applied after motion blur so grain never smears into streaks)
+      if (postProfile === 'high' || postProfile === 'cinematic') {
+        const screenDist = length(screenUV.sub(vec2(0.5, 0.5)));
+        const vignetteMask = float(1.0).sub(smoothstep(float(0.30), float(0.86), screenDist).mul(this.uVignetteStrength));
+        currentNode = vec4(currentNode.rgb.mul(vignetteMask), currentNode.a);
+
+        try {
+          const grainStrength = postProfile === 'cinematic' ? float(0.032) : float(0.016);
+          currentNode = this.trackDisposable(film(currentNode, grainStrength));
+        } catch (e) {
+          console.warn('Film grain pass setup fallback:', e);
+        }
+      } else {
+        const screenDist = length(screenUV.sub(vec2(0.5, 0.5)));
+        const vignetteMask = float(1.0).sub(smoothstep(float(0.36), float(0.88), screenDist).mul(this.uVignetteStrength));
+        currentNode = vec4(currentNode.rgb.mul(vignetteMask), currentNode.a);
+      }
+
+      // 7. Anti-Aliasing (SMAA / FXAA) — runs before Spatial Upscaling for crisp edge reconstruction
       try {
         if (aaMode === 'smaa') {
           currentNode = this.trackDisposable(smaa(currentNode));
@@ -454,7 +609,7 @@ export class WebGPUAdvancedPipeline {
         console.warn('Anti-aliasing pass setup fallback:', e);
       }
 
-      // 7. Spatial Upscaling & Robust Contrast-Adaptive Sharpening (active when not Native 100%)
+      // 8. Spatial Upscaling & Robust Contrast-Adaptive Sharpening (active when not Native 100%)
       if (upscaling !== 'native') {
         try {
           currentNode = this.trackDisposable(fsr1(currentNode, contrastAdaptiveSharpness));
@@ -465,6 +620,7 @@ export class WebGPUAdvancedPipeline {
 
       this.renderPipeline.outputNode = currentNode;
       this.renderPipeline.needsUpdate = true;
+      this.snapMotionHistory();
 
       const entry: CachedGraph = {
         outputNode: currentNode,
@@ -503,7 +659,7 @@ export class WebGPUAdvancedPipeline {
   public updateFrame(
     delta: number,
     gameState: string,
-    aimProgress: number,
+    _aimProgress: number,
     cameraShake: number,
     recoilKick: number
   ) {
@@ -511,10 +667,11 @@ export class WebGPUAdvancedPipeline {
     const decay = Math.exp(-16.0 * dt);
 
     // Physical gunshot recoil & shockwave velocity for Motion Blur and dynamic chromatic lens jolt
-    const impulse = recoilKick * 0.028 + cameraShake * 0.003;
-    if (impulse > 0.002 && this.motionBlurScale > 0) {
-      const targetX = (Math.random() - 0.5) * impulse * this.motionBlurScale;
-      const targetY = (Math.random() - 0.35) * impulse * this.motionBlurScale;
+    const impulse = recoilKick * 0.022 + cameraShake * 0.0024;
+    if (impulse > 0.0015 && this.motionBlurScale > 0) {
+      const clampedMag = Math.min(0.018, impulse * this.motionBlurScale);
+      const targetX = clampedMag * 0.32;
+      const targetY = -clampedMag * 0.88;
       this.currentVelX = this.currentVelX * decay + targetX * (1 - decay);
       this.currentVelY = this.currentVelY * decay + targetY * (1 - decay);
     } else {
@@ -523,7 +680,60 @@ export class WebGPUAdvancedPipeline {
     }
 
     this.uVelocity.value.set(this.currentVelX, this.currentVelY);
-    this.uAberrationStrength.value = Math.min(0.85, this.baseAberration + recoilKick * 0.32 + cameraShake * 0.025);
+    this.uAberrationStrength.value = Math.min(0.18, this.baseAberration + recoilKick * 0.14 + cameraShake * 0.01);
+
+    // Update per-pixel depth-reprojection motion blur matrices
+    if (this.camera) {
+      this.camera.updateMatrixWorld(true);
+      const persp = this.camera as THREE.PerspectiveCamera;
+      if (typeof persp.near === 'number') this.uCameraNear.value = persp.near;
+      if (typeof persp.far === 'number') this.uCameraFar.value = persp.far;
+
+      this.tempCamPos.setFromMatrixPosition(this.camera.matrixWorld);
+      this.camera.getWorldDirection(this.tempCamFwd);
+
+      const posJump = this.hasPrevCamState ? this.tempCamPos.distanceTo(this.prevCamPos) : 99;
+      const fwdDot = this.hasPrevCamState ? this.tempCamFwd.dot(this.prevCamFwd) : 0;
+      const stateCut =
+        this.prevGameState !== '' &&
+        this.prevGameState !== gameState &&
+        (gameState === 'MENU' || this.prevGameState === 'MENU');
+
+      if (!this.hasPrevCamState || posJump > 2.4 || fwdDot < 0.25 || stateCut) {
+        // Camera cut/teleport: zero velocity on cut frame so there is no one-frame streak
+        this.prevViewMatrix.copy(this.camera.matrixWorldInverse);
+        this.prevProjMatrix.copy(this.camera.projectionMatrix);
+        this.prevCamPos.copy(this.tempCamPos);
+        this.prevCamFwd.copy(this.tempCamFwd);
+        this.uCurrViewToPrevView.value.identity();
+        this.uCurrProjInv.value.copy(this.camera.projectionMatrixInverse);
+        this.uPrevProj.value.copy(this.prevProjMatrix);
+        this.uFrameHasMotion.value = 0.0;
+        this.hasPrevCamState = true;
+      } else {
+        this.uCurrProjInv.value.copy(this.camera.projectionMatrixInverse);
+        this.uPrevProj.value.copy(this.prevProjMatrix);
+        // currView -> world -> prevView
+        this.tempWorldMat.copy(this.prevViewMatrix).multiply(this.camera.matrixWorld);
+        this.uCurrViewToPrevView.value.copy(this.tempWorldMat);
+
+        // Normalize shutter exposure around 60fps so 120Hz & 30Hz monitors get consistent physical motion blur
+        const fpsNorm = Math.max(0.35, Math.min(1.85, (1 / 60) / dt));
+        this.uMotionBlurShutter.value = 0.62 * fpsNorm * this.motionBlurScale;
+
+        const rotDelta = Math.max(0, 1.0 - fwdDot);
+        const impulseMag = Math.hypot(this.currentVelX, this.currentVelY);
+        const motionScore = posJump * 0.45 + rotDelta * 3.5 + impulseMag * 6.0;
+        this.uFrameHasMotion.value =
+          this.motionBlurScale > 0 && motionScore > 0.0005 ? 1.0 : 0.0;
+
+        this.prevViewMatrix.copy(this.camera.matrixWorldInverse);
+        this.prevProjMatrix.copy(this.camera.projectionMatrix);
+        this.prevCamPos.copy(this.tempCamPos);
+        this.prevCamFwd.copy(this.tempCamFwd);
+      }
+      this.prevGameState = gameState;
+    }
   }
 
   public render() {

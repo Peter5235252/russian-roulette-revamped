@@ -24,6 +24,7 @@ import {
   max,
   uv,
   length,
+  smoothstep,
   positionLocal,
   cameraWorldMatrix,
 } from 'three/tsl';
@@ -44,6 +45,7 @@ export class WebGPUVolumetricSmokeSystem {
 
   private currentHead: number = 0;
   private isInitialized: boolean = false;
+  private hasGpuInitialized: boolean = false;
   private qualityScale: number = 1.0;
   private enabled: boolean = true;
   private activeRemainingSec: number = 0;
@@ -75,9 +77,9 @@ export class WebGPUVolumetricSmokeSystem {
       const count = this.maxCigaretteParticles;
 
       if (this.isWebGLMode) {
-        const posAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 3), 3);
+        const posAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
         posAttr.setUsage(THREE.DynamicDrawUsage);
-        const velAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 3), 3);
+        const velAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
         velAttr.setUsage(THREE.DynamicDrawUsage);
         const lifeAttr = new THREE.InstancedBufferAttribute(new Float32Array(count * 4), 4);
         lifeAttr.setUsage(THREE.DynamicDrawUsage);
@@ -85,8 +87,8 @@ export class WebGPUVolumetricSmokeSystem {
         this.cigVelAttr = velAttr;
         this.cigLifeAttr = lifeAttr;
       } else {
-        this.cigPosAttr = new StorageInstancedBufferAttribute(count, 3);
-        this.cigVelAttr = new StorageInstancedBufferAttribute(count, 3);
+        this.cigPosAttr = new StorageInstancedBufferAttribute(count, 4);
+        this.cigVelAttr = new StorageInstancedBufferAttribute(count, 4);
         this.cigLifeAttr = new StorageInstancedBufferAttribute(count, 4);
       }
 
@@ -95,13 +97,15 @@ export class WebGPUVolumetricSmokeSystem {
       const lifeArray = this.cigLifeAttr.array as Float32Array;
 
       for (let i = 0; i < count; i++) {
-        posArray[i * 3 + 0] = 0;
-        posArray[i * 3 + 1] = -100;
-        posArray[i * 3 + 2] = 0;
+        posArray[i * 4 + 0] = 0;
+        posArray[i * 4 + 1] = -100;
+        posArray[i * 4 + 2] = 0;
+        posArray[i * 4 + 3] = 0;
 
-        velArray[i * 3 + 0] = 0;
-        velArray[i * 3 + 1] = 0;
-        velArray[i * 3 + 2] = 0;
+        velArray[i * 4 + 0] = 0;
+        velArray[i * 4 + 1] = 0;
+        velArray[i * 4 + 2] = 0;
+        velArray[i * 4 + 3] = 0;
 
         lifeArray[i * 4 + 0] = 2; // inactive at boot (>= maxLife)
         lifeArray[i * 4 + 1] = 1;
@@ -113,11 +117,11 @@ export class WebGPUVolumetricSmokeSystem {
       let instanceLife: any;
 
       if (this.isWebGLMode) {
-        instancePos = instancedDynamicBufferAttribute(this.cigPosAttr as THREE.InstancedBufferAttribute, 'vec3');
+        instancePos = instancedDynamicBufferAttribute(this.cigPosAttr as THREE.InstancedBufferAttribute, 'vec4');
         instanceLife = instancedDynamicBufferAttribute(this.cigLifeAttr as THREE.InstancedBufferAttribute, 'vec4');
       } else {
-        const posStorage = storage(this.cigPosAttr as StorageInstancedBufferAttribute, 'vec3', count);
-        const velStorage = storage(this.cigVelAttr as StorageInstancedBufferAttribute, 'vec3', count);
+        const posStorage = storage(this.cigPosAttr as StorageInstancedBufferAttribute, 'vec4', count);
+        const velStorage = storage(this.cigVelAttr as StorageInstancedBufferAttribute, 'vec4', count);
         const lifeStorage = storage(this.cigLifeAttr as StorageInstancedBufferAttribute, 'vec4', count);
 
         // WebGPU Compute Shader for Grounded Atmospheric Smoke Plumes
@@ -149,7 +153,9 @@ export class WebGPUVolumetricSmokeSystem {
             v.z.addAssign(curlZ.mul(this.uDeltaTime));
 
             // Position update
-            p.addAssign(v.mul(this.uDeltaTime));
+            p.x.addAssign(v.x.mul(this.uDeltaTime));
+            p.y.addAssign(v.y.mul(this.uDeltaTime));
+            p.z.addAssign(v.z.mul(this.uDeltaTime));
 
             // Soft expansion and swirl rotation
             l.z.addAssign(float(0.042).mul(this.uDeltaTime));
@@ -157,7 +163,7 @@ export class WebGPUVolumetricSmokeSystem {
           });
         })().compute(count);
 
-        instancePos = bufferAttribute(this.cigPosAttr, 'vec3');
+        instancePos = bufferAttribute(this.cigPosAttr, 'vec4');
         instanceLife = bufferAttribute(this.cigLifeAttr, 'vec4');
       }
 
@@ -167,6 +173,7 @@ export class WebGPUVolumetricSmokeSystem {
       const mat = new MeshBasicNodeMaterial();
       mat.transparent = true;
       mat.depthWrite = false;
+      mat.alphaTest = 0.001;
       mat.blending = THREE.NormalBlending;
 
       const curLife = instanceLife.x;
@@ -183,13 +190,13 @@ export class WebGPUVolumetricSmokeSystem {
       const ry = positionLocal.x.mul(sa).add(positionLocal.y.mul(ca)).mul(activeSize);
       const billboardOffset = cameraWorldMatrix.mul(vec4(rx, ry, 0.0, 0.0)).xyz;
 
-      mat.positionNode = instancePos.add(billboardOffset);
+      mat.positionNode = instancePos.xyz.add(billboardOffset);
 
       // Soft gaussian smoke puff with zero square boundary
       const uvs = uv();
       const distFromCenter = length(uvs.sub(0.5));
       const gaussian = exp(distFromCenter.mul(distFromCenter).mul(-16.0));
-      const edgeMask = clamp(float(1.0).sub(distFromCenter.mul(2.1)), 0.0, 1.0);
+      const edgeMask = float(1.0).sub(smoothstep(0.12, 0.47, distFromCenter));
       const puffAlpha = gaussian.mul(edgeMask);
 
       // Quick bloom in, lingering drift, smooth dissolve
@@ -202,7 +209,8 @@ export class WebGPUVolumetricSmokeSystem {
       const litSmokeColor = color(0xb2bac5);
       const smokeTint = mix(baseSmokeColor, litSmokeColor, fadeOut);
 
-      mat.colorNode = vec4(smokeTint, finalAlpha);
+      mat.colorNode = smokeTint;
+      mat.opacityNode = finalAlpha;
 
       this.cigaretteSmokeMesh = new InstancedMesh(geom, mat, count);
       this.cigaretteSmokeMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -232,17 +240,20 @@ export class WebGPUVolumetricSmokeSystem {
 
     const total = this.maxCigaretteParticles;
     const spawnAmount = Math.max(1, Math.min(Math.round(count * this.qualityScale), 24));
+    const startHead = this.currentHead;
 
     for (let i = 0; i < spawnAmount; i++) {
-      const idx = (this.currentHead + i) % total;
+      const idx = (startHead + i) % total;
 
-      posArray[idx * 3 + 0] = origin.x + (Math.random() - 0.5) * 0.015;
-      posArray[idx * 3 + 1] = origin.y + (Math.random() - 0.5) * 0.015;
-      posArray[idx * 3 + 2] = origin.z + (Math.random() - 0.5) * 0.015;
+      posArray[idx * 4 + 0] = origin.x + (Math.random() - 0.5) * 0.015;
+      posArray[idx * 4 + 1] = origin.y + (Math.random() - 0.5) * 0.015;
+      posArray[idx * 4 + 2] = origin.z + (Math.random() - 0.5) * 0.015;
+      posArray[idx * 4 + 3] = 0;
 
-      velArray[idx * 3 + 0] = direction.x * speed + (Math.random() - 0.5) * 0.03;
-      velArray[idx * 3 + 1] = direction.y * speed + Math.random() * 0.06;
-      velArray[idx * 3 + 2] = direction.z * speed + (Math.random() - 0.5) * 0.03;
+      velArray[idx * 4 + 0] = direction.x * speed + (Math.random() - 0.5) * 0.03;
+      velArray[idx * 4 + 1] = direction.y * speed + Math.random() * 0.06;
+      velArray[idx * 4 + 2] = direction.z * speed + (Math.random() - 0.5) * 0.03;
+      velArray[idx * 4 + 3] = 0;
 
       lifeArray[idx * 4 + 0] = 0.0;
       lifeArray[idx * 4 + 1] = lifespan * (0.75 + 0.25 * this.qualityScale) * (0.8 + Math.random() * 0.4);
@@ -250,7 +261,19 @@ export class WebGPUVolumetricSmokeSystem {
       lifeArray[idx * 4 + 3] = Math.random() * Math.PI * 2;
     }
 
-    this.currentHead = (this.currentHead + spawnAmount) % total;
+    this.currentHead = (startHead + spawnAmount) % total;
+    if (!this.isWebGLMode && this.hasGpuInitialized) {
+      const firstCount = Math.min(spawnAmount, total - startHead);
+      const wrapCount = spawnAmount - firstCount;
+      this.cigPosAttr.addUpdateRange(startHead * 4, firstCount * 4);
+      this.cigVelAttr.addUpdateRange(startHead * 4, firstCount * 4);
+      this.cigLifeAttr.addUpdateRange(startHead * 4, firstCount * 4);
+      if (wrapCount > 0) {
+        this.cigPosAttr.addUpdateRange(0, wrapCount * 4);
+        this.cigVelAttr.addUpdateRange(0, wrapCount * 4);
+        this.cigLifeAttr.addUpdateRange(0, wrapCount * 4);
+      }
+    }
     this.cigPosAttr.needsUpdate = true;
     this.cigVelAttr.needsUpdate = true;
     this.cigLifeAttr.needsUpdate = true;
@@ -280,7 +303,7 @@ export class WebGPUVolumetricSmokeSystem {
       anyActive = true;
       life[lIdx] = curLife + dt;
 
-      const pIdx = i * 3;
+      const pIdx = i * 4;
       const py = pos[pIdx + 1];
       const t = elapsedTime + i * 0.11;
       const curlX = Math.sin(t * 1.4 + py * 4.5) * 0.06;
@@ -303,6 +326,9 @@ export class WebGPUVolumetricSmokeSystem {
     }
 
     if (anyActive) {
+      this.cigPosAttr.clearUpdateRanges();
+      this.cigVelAttr.clearUpdateRanges();
+      this.cigLifeAttr.clearUpdateRanges();
       this.cigPosAttr.needsUpdate = true;
       this.cigVelAttr.needsUpdate = true;
       this.cigLifeAttr.needsUpdate = true;
@@ -334,6 +360,7 @@ export class WebGPUVolumetricSmokeSystem {
     if (this.computeNode && typeof renderer.compute === 'function') {
       try {
         renderer.compute(this.computeNode);
+        this.hasGpuInitialized = true;
       } catch (e) {}
     }
   }
@@ -344,10 +371,34 @@ export class WebGPUVolumetricSmokeSystem {
     this.uTime.value = 0.0;
     if (typeof renderer.compute === 'function') {
       renderer.compute(this.computeNode);
+      this.hasGpuInitialized = true;
     }
     if (this.cigaretteSmokeMesh && this.activeRemainingSec <= 0) {
       this.cigaretteSmokeMesh.visible = false;
     }
+  }
+
+  public clear() {
+    if (!this.cigPosAttr || !this.cigVelAttr || !this.cigLifeAttr) return;
+    const posArray = this.cigPosAttr.array as Float32Array;
+    const velArray = this.cigVelAttr.array as Float32Array;
+    const lifeArray = this.cigLifeAttr.array as Float32Array;
+    for (let i = 0; i < this.maxCigaretteParticles; i++) {
+      posArray[i * 4 + 1] = -100;
+      velArray[i * 4 + 0] = 0;
+      velArray[i * 4 + 1] = 0;
+      velArray[i * 4 + 2] = 0;
+      lifeArray[i * 4 + 0] = lifeArray[i * 4 + 1] + 1;
+    }
+    this.cigPosAttr.clearUpdateRanges();
+    this.cigVelAttr.clearUpdateRanges();
+    this.cigLifeAttr.clearUpdateRanges();
+    this.cigPosAttr.needsUpdate = true;
+    this.cigVelAttr.needsUpdate = true;
+    this.cigLifeAttr.needsUpdate = true;
+    this.currentHead = 0;
+    this.activeRemainingSec = 0;
+    if (this.cigaretteSmokeMesh) this.cigaretteSmokeMesh.visible = false;
   }
 
   public dispose(scene: THREE.Scene) {

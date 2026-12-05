@@ -83,7 +83,7 @@ const pickDialogue = (lines: string[], lastLine?: string): string => {
   return pool[Math.floor(Math.random() * pool.length)] || '';
 };
 
-export const useGameState = () => {
+export const useGameState = (isPaused: boolean = false) => {
   const [state, setState] = useState<CoreState>({
     gameState: 'MENU',
     difficulty: 'NORMAL',
@@ -111,6 +111,12 @@ export const useGameState = () => {
 
   const stateRef = useRef<CoreState>(state);
   stateRef.current = state;
+  const isPausedRef = useRef(isPaused);
+  isPausedRef.current = isPaused;
+  const pauseStartedAtRef = useRef<number | null>(null);
+  const speechRemainingMsRef = useRef(0);
+  const speechDeadlineRef = useRef(0);
+  const speechTextRef = useRef('');
   const dealerItemsUsedThisTurnRef = useRef(0);
   const dealerKnownShellRef = useRef<boolean | null>(null);
   const lastSpokenAtRef = useRef(0);
@@ -127,6 +133,9 @@ export const useGameState = () => {
       clearTimeout(speechClearTimerRef.current);
       speechClearTimerRef.current = null;
     }
+    speechRemainingMsRef.current = 0;
+    speechDeadlineRef.current = 0;
+    speechTextRef.current = '';
     if (stateRef.current.message || stateRef.current.dialogueSpeaker || stateRef.current.subMessage) {
       updateState({ dialogueSpeaker: '', message: '', subMessage: '' });
     }
@@ -151,12 +160,25 @@ export const useGameState = () => {
     });
     const autoClearMs = options?.autoClearMs ?? 4200;
     if (autoClearMs > 0) {
-      speechClearTimerRef.current = setTimeout(() => {
-        speechClearTimerRef.current = null;
-        if (stateRef.current.message === text) {
-          updateState({ dialogueSpeaker: '', message: '', subMessage: '' });
-        }
-      }, autoClearMs);
+      speechTextRef.current = text;
+      if (isPausedRef.current) {
+        speechRemainingMsRef.current = autoClearMs;
+        speechDeadlineRef.current = 0;
+      } else {
+        speechRemainingMsRef.current = 0;
+        speechDeadlineRef.current = Date.now() + autoClearMs;
+        speechClearTimerRef.current = setTimeout(() => {
+          speechClearTimerRef.current = null;
+          speechDeadlineRef.current = 0;
+          if (stateRef.current.message === text) {
+            updateState({ dialogueSpeaker: '', message: '', subMessage: '' });
+          }
+        }, autoClearMs);
+      }
+    } else {
+      speechRemainingMsRef.current = 0;
+      speechDeadlineRef.current = 0;
+      speechTextRef.current = '';
     }
   }, [updateState]);
 
@@ -200,10 +222,69 @@ export const useGameState = () => {
     };
   }, []);
 
+  useEffect(() => {
+    if (isPaused) {
+      if (pauseStartedAtRef.current === null) {
+        pauseStartedAtRef.current = Date.now();
+      }
+      if (speechClearTimerRef.current) {
+        clearTimeout(speechClearTimerRef.current);
+        speechClearTimerRef.current = null;
+        speechRemainingMsRef.current = Math.max(250, speechDeadlineRef.current - Date.now());
+      }
+    } else if (pauseStartedAtRef.current !== null) {
+      const pausedDelta = Math.max(0, Date.now() - pauseStartedAtRef.current);
+      pauseStartedAtRef.current = null;
+      lastSpokenAtRef.current += pausedDelta;
+
+      const pEnd = stateRef.current.playerDamageReductionEnd;
+      const dEnd = stateRef.current.dealerDamageReductionEnd;
+      if (pEnd || dEnd) {
+        updateState({
+          ...(pEnd ? { playerDamageReductionEnd: pEnd + pausedDelta } : {}),
+          ...(dEnd ? { dealerDamageReductionEnd: dEnd + pausedDelta } : {}),
+        });
+      }
+
+      if (speechRemainingMsRef.current > 0) {
+        const rem = speechRemainingMsRef.current;
+        const text = speechTextRef.current;
+        speechRemainingMsRef.current = 0;
+        speechDeadlineRef.current = Date.now() + rem;
+        speechClearTimerRef.current = setTimeout(() => {
+          speechClearTimerRef.current = null;
+          speechDeadlineRef.current = 0;
+          if (stateRef.current.message === text) {
+            updateState({ dialogueSpeaker: '', message: '', subMessage: '' });
+          }
+        }, rem);
+      }
+    }
+  }, [isPaused, updateState]);
+
   const liveCount = state.chambers.filter(c => c.isLive && !c.isSpent).length;
   const blankCount = state.chambers.filter(c => !c.isLive && !c.isSpent).length;
 
-  const wait = (ms: number) => new Promise(res => setTimeout(res, ms));
+  const wait = useCallback((ms: number) => {
+    if (ms <= 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let elapsed = 0;
+      let lastCheck = performance.now();
+      const step = () => {
+        const now = performance.now();
+        if (!isPausedRef.current) {
+          elapsed += now - lastCheck;
+        }
+        lastCheck = now;
+        if (elapsed >= ms) {
+          resolve();
+        } else {
+          setTimeout(step, Math.min(25, Math.max(10, ms - elapsed)));
+        }
+      };
+      setTimeout(step, Math.min(25, ms));
+    });
+  }, []);
 
   const startRound = async (initialLoading = false) => {
     dealerItemsUsedThisTurnRef.current = 0;
@@ -493,7 +574,7 @@ export const useGameState = () => {
     if (chamber.isLive) {
       playGunshot();
       vibrateGamepad(effectiveTarget === 'player' ? 'strong' : 'burst');
-      setTimeout(playBloodSplatter, 150);
+      void wait(150).then(() => playBloodSplatter());
       updateState({ message: "", bloodLevel: 100 });
       
       let damage = isClassic
@@ -543,7 +624,7 @@ export const useGameState = () => {
         });
       }
       
-      setTimeout(() => updateState({ bloodLevel: 0 }), 500);
+      void wait(500).then(() => updateState({ bloodLevel: 0 }));
       
       const isDeadlyToPlayer = effectiveTarget === 'player' && stateRef.current.player.health <= 0;
       const isDeadlyToDealer = effectiveTarget === 'dealer' && stateRef.current.dealer.health <= 0;
@@ -908,9 +989,9 @@ export const useGameState = () => {
          const bladeChambers = [...s2.chambers];
          const rChamber = bladeChambers[s2.currentChamberIndex];
          
-         setTimeout(() => { playBloodSplatter(); if (user === 'player') vibrateGamepad('burst'); }, 50);
-         setTimeout(() => { playEmptyClick(); if (user === 'player') vibrateGamepad('click'); }, 150);
-         setTimeout(() => { playBloodSplatter(); if (user === 'player') vibrateGamepad('strong'); }, 250);
+         void wait(50).then(() => { playBloodSplatter(); if (user === 'player') vibrateGamepad('burst'); });
+         void wait(150).then(() => { playEmptyClick(); if (user === 'player') vibrateGamepad('click'); });
+         void wait(250).then(() => { playBloodSplatter(); if (user === 'player') vibrateGamepad('strong'); });
          
          await wait(1000);
          
@@ -924,7 +1005,7 @@ export const useGameState = () => {
              updateState({ chambers: bladeChambers });
              maybeSpeak(0.55, speakerLabel, [user === 'player' ? "Blood sealed the primer. That blank's live now." : "That blank just turned live."], { minCooldownMs: 2400, autoClearMs: 3400, clearIfSkipped: false });
          }
-         setTimeout(() => updateState({ bloodLevel: 0 }), 1500);
+         void wait(1500).then(() => updateState({ bloodLevel: 0 }));
          break;
     }
     
@@ -949,10 +1030,10 @@ export const useGameState = () => {
 
   // Spontaneous idle hesitation taunt if the player stares at the table too long
   useEffect(() => {
-    if (state.gameState !== 'PLAYER_TURN') return;
+    if (isPaused || state.gameState !== 'PLAYER_TURN') return;
     const delayMs = 6800 + Math.random() * 4400;
     const timer = setTimeout(() => {
-      if (stateRef.current.gameState !== 'PLAYER_TURN') return;
+      if (isPausedRef.current || stateRef.current.gameState !== 'PLAYER_TURN') return;
       if (stateRef.current.message) return;
       maybeSpeak(
         0.55,
@@ -966,12 +1047,13 @@ export const useGameState = () => {
       );
     }, delayMs);
     return () => clearTimeout(timer);
-  }, [state.gameState, state.turnSequence, maybeSpeak]);
+  }, [state.gameState, state.turnSequence, isPaused, maybeSpeak]);
 
   // Dealer AI effect trigger
   const aiRef = useRef(false);
   
   useEffect(() => {
+    if (isPaused) return;
     if (state.gameState === 'DEALER_TURN' && !aiRef.current) {
       aiRef.current = true;
       const playDealerTurn = async () => {
@@ -1048,7 +1130,7 @@ export const useGameState = () => {
 
       playDealerTurn();
     }
-  }, [state.gameState, state.turnSequence]); // Trigger on every state update while dealer turn matches
+  }, [state.gameState, state.turnSequence, isPaused]); // Trigger on every state update while dealer turn matches
 
   const buyItem = (itemType: ItemType, cost: number) => {
       if (stateRef.current.branch === 'CLASSIC' && itemType === 'SCALPEL') return;

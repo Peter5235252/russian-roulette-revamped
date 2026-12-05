@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'motion/react';
-import { X, Monitor, Sparkles, Volume2, Gamepad2, Cpu, Lock, AlertTriangle, Smartphone } from 'lucide-react';
+import { X, Monitor, Sparkles, Volume2, Gamepad2, Cpu, AlertTriangle, Smartphone } from 'lucide-react';
 import { CustomSelect, SelectOption } from './CustomSelect';
 import { IndustrialScrollArea } from './IndustrialScrollArea';
 import { ControllerGlyph, CONTROLLER_LAYOUT_META } from './ControllerGlyph';
@@ -21,12 +21,7 @@ import {
   EffectQuality,
 } from '../controller';
 import { Difficulty } from '../types';
-import {
-  isWebGPUSupported,
-  getWebGpuEmergencyFallbackState,
-  subscribeWebGpuFallbackState,
-  WebGpuFallbackState,
-} from '../renderers/RendererManager';
+import { isWebGPUSupported } from '../renderers/RendererManager';
 
 interface SettingsPanelProps {
   difficulty?: Difficulty;
@@ -93,6 +88,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [webGpuUpscalingPreset, setWebGpuUpscalingPreset] = useState(settings.webGpuUpscalingPreset || 'balanced');
   const [webGpuSharpening, setWebGpuSharpening] = useState(settings.webGpuSharpening !== undefined ? settings.webGpuSharpening : 0.6);
   const [showKeyboardHudSetting, setShowKeyboardHudSetting] = useState(settings.showKeyboardHud !== false);
+  const [graphicsBackend, setGraphicsBackend] = useState<'webgpu' | 'webgl'>(settings.graphicsBackend || 'webgpu');
   const [gamepadConnected, setGamepadConnected] = useState(false);
   const [gamepadMappingMode, setGamepadMappingMode] = useState<'standard' | 'raw' | ''>('');
   const [swapWestNorth, setSwapWestNorth] = useState(Boolean(settings.swapWestNorth));
@@ -101,17 +97,6 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
   const [liveRawButtons, setLiveRawButtons] = useState<number[]>([]);
   const listeningActionRef = useRef<RemappableGamepadAction | null>(null);
   listeningActionRef.current = listeningAction;
-
-  // Close on ESC key press
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose]);
 
   useEffect(() => {
     const checkGamepads = () => {
@@ -295,20 +280,14 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
   }, [onClose]);
 
   const [isWebGpuSupportedOnHardware, setIsWebGpuSupportedOnHardware] = useState(true);
-  const [fallbackState, setFallbackState] = useState<WebGpuFallbackState>(() =>
-    getWebGpuEmergencyFallbackState()
-  );
 
   useEffect(() => {
     isWebGPUSupported().then(res => {
       setIsWebGpuSupportedOnHardware(res.supported);
     });
-    return subscribeWebGpuFallbackState((next) => {
-      setFallbackState(next);
-    });
   }, []);
 
-  const isWebGLActive = !isWebGpuSupportedOnHardware || fallbackState.active;
+  const isWebGLActive = !isWebGpuSupportedOnHardware || graphicsBackend === 'webgl';
 
   useEffect(() => {
     return subscribeControllerSettings(s => {
@@ -343,6 +322,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
       setWebGpuUpscalingPreset(s.webGpuUpscalingPreset || 'balanced');
       setWebGpuSharpening(s.webGpuSharpening !== undefined ? s.webGpuSharpening : 0.6);
       setShowKeyboardHudSetting(s.showKeyboardHud !== false);
+      setGraphicsBackend(s.graphicsBackend || 'webgpu');
       setSwapWestNorth(Boolean(s.swapWestNorth));
       setCustomButtonMap(s.customButtonMap || {});
     });
@@ -386,7 +366,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
           textureFiltering: 2,
           materialEnhancements: true,
           materialQuality: 'low',
-          bloomIntensity: 0.0,
+          bloomIntensity: 0.14,
           gtaoEnabled: false,
           gtaoQuality: 'low',
           ssrEnabled: false,
@@ -395,9 +375,9 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
           volumetricSmokeQuality: 'low',
           gpuComputePhysics: false,
           computePhysicsQuality: 'low',
-          motionBlurEnabled: false,
+          motionBlurEnabled: true,
           motionBlurQuality: 'low',
-          motionBlurIntensity: 0.0,
+          motionBlurIntensity: 0.28,
           polygonCount: 'low',
           webGpuUpscalingPreset: 'balanced',
           webGpuSharpening: 0.65,
@@ -514,7 +494,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
       exit={{ opacity: 0 }}
       transition={{ duration: 0.15 }}
       onClick={handleBackdropClick}
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-4 sm:p-6"
+      className="fixed inset-0 z-[250] flex items-center justify-center bg-black/80 p-4 sm:p-6"
     >
       <motion.div
         ref={modalRef}
@@ -575,7 +555,7 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
           {activeTab === 'graphics' && (
             <div className="space-y-6">
 
-              {/* SECTION: RENDERING PIPELINE (AUTO-LOCKED BY WEBGPU SUPPORT) */}
+              {/* SECTION: RENDERING PIPELINE */}
               <div className="p-3.5 border border-[#26262b] bg-[#101013] space-y-3 font-mono">
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="flex items-center gap-2">
@@ -587,84 +567,77 @@ export function SettingsPanel({ onClose }: SettingsPanelProps) {
                   <span className={`text-[10px] font-mono font-bold uppercase tracking-wider ${
                     isWebGLActive ? 'text-amber-500' : 'text-neutral-200'
                   }`}>
-                    {fallbackState.active
-                      ? 'WEBGL 2.0 (EMERGENCY FALLBACK)'
-                      : isWebGLActive
-                      ? 'WEBGL 2.0 (FORCED)'
-                      : 'WEBGPU (FORCED)'}
+                    {isWebGLActive ? 'WEBGL 2.0' : 'WEBGPU'}
                   </span>
                 </div>
 
                 <div className="flex items-center justify-between gap-4 flex-wrap pt-0.5">
                   <div className="space-y-0.5 max-w-sm">
                     <div className="text-[11px] text-neutral-300 font-bold uppercase tracking-wide">
-                      {fallbackState.active
-                        ? 'WebGL 2.0 Emergency Fallback Pipeline'
-                        : isWebGLActive
-                        ? 'WebGL 2.0 Fallback Pipeline'
-                        : 'WebGPU Hardware Pipeline'}
+                      {isWebGLActive ? 'WebGL 2.0 Pipeline' : 'WebGPU Hardware Pipeline'}
                     </div>
                     <p className="text-[10px] text-neutral-500 leading-relaxed font-sans">
-                      {fallbackState.active
-                        ? `Emergency WebGL 2.0 fallback activated (${fallbackState.reason || 'WebGPU instability detected'}). Full GLSL parity active for GTAO, SSR, physics blood/sparks, and atmospheric smoke wisps.`
+                      {!isWebGpuSupportedOnHardware
+                        ? 'WebGPU is not supported in this browser. Running WebGL 2.0 with full GLSL 3.00 ES ports of GTAO, SSR, motion blur, dynamic blood/sparks physics, and volumetric smoke.'
                         : isWebGLActive
-                        ? 'WebGPU is not supported in this browser. Running WebGL 2.0 with full GLSL 3.00 ES ports of GTAO, SSR, dynamic blood/sparks physics, and atmospheric smoke wisps.'
-                        : 'WebGPU is supported in this browser and enforced as the primary pipeline. WGSL compute shaders, deferred normals, GTAO, and SSR active.'}
+                        ? 'Running WebGL 2.0 with full GLSL 3.00 ES ports of GTAO, SSR, motion blur, dynamic blood/sparks physics, and atmospheric smoke wisps.'
+                        : 'Running native WebGPU pipeline. WGSL compute shaders, deferred normals, GTAO, SSR, and bilateral motion blur active.'}
                     </p>
                   </div>
 
-                  {/* Locked Backend Selector Display */}
+                  {/* Interactive Backend Switcher */}
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      disabled
                       aria-pressed={isWebGLActive}
-                      title={
-                        fallbackState.active
-                          ? 'WebGL 2.0 active via runtime emergency fallback'
-                          : isWebGLActive
-                          ? 'WebGL 2.0 forced (WebGPU unsupported in this browser)'
-                          : 'WebGL disabled — WebGPU is supported and enforced'
-                      }
-                      className={`px-3 py-1.5 border font-mono text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 ${
+                      onClick={() => {
+                        if (!isWebGLActive) {
+                          setGraphicsBackend('webgl');
+                          setControllerSettings({ graphicsBackend: 'webgl' });
+                        }
+                      }}
+                      title="Switch to WebGL 2.0 rendering pipeline"
+                      className={`px-3 py-1.5 border font-mono text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 transition-colors cursor-pointer ${
                         isWebGLActive
-                          ? 'bg-[#1c150c] border-amber-700 text-amber-400 cursor-default'
-                          : 'bg-[#0b0b0d] border-[#1c1c20] text-neutral-600 opacity-40 cursor-not-allowed'
+                          ? 'bg-[#250909] border-red-800 text-neutral-100'
+                          : 'bg-[#121215] border-[#26262b] text-neutral-400 hover:bg-[#18181c] hover:text-neutral-200'
                       }`}
                     >
-                      {!isWebGLActive && <Lock className="w-3 h-3" />}
                       <span>WebGL</span>
                     </button>
                     <button
                       type="button"
-                      disabled
+                      disabled={!isWebGpuSupportedOnHardware}
                       aria-pressed={!isWebGLActive}
+                      onClick={() => {
+                        if (isWebGpuSupportedOnHardware && isWebGLActive) {
+                          setGraphicsBackend('webgpu');
+                          setControllerSettings({ graphicsBackend: 'webgpu' });
+                        }
+                      }}
                       title={
-                        fallbackState.active
-                          ? `WebGPU disabled for this session (${fallbackState.reason || 'runtime fallback'})`
-                          : !isWebGLActive
-                          ? 'WebGPU forced as primary rendering pipeline'
+                        isWebGpuSupportedOnHardware
+                          ? 'Switch to WebGPU rendering pipeline'
                           : 'WebGPU unavailable — unsupported in this browser'
                       }
-                      className={`px-3 py-1.5 border font-mono text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 ${
-                        !isWebGLActive
-                          ? 'bg-[#250909] border-red-800 text-neutral-100 cursor-default'
-                          : 'bg-[#0b0b0d] border-[#1c1c20] text-neutral-600 opacity-40 cursor-not-allowed'
+                      className={`px-3 py-1.5 border font-mono text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 transition-colors ${
+                        !isWebGpuSupportedOnHardware
+                          ? 'bg-[#0b0b0d] border-[#1c1c20] text-neutral-600 opacity-40 cursor-not-allowed'
+                          : !isWebGLActive
+                          ? 'bg-[#250909] border-red-800 text-neutral-100 cursor-pointer'
+                          : 'bg-[#121215] border-[#26262b] text-neutral-400 hover:bg-[#18181c] hover:text-neutral-200 cursor-pointer'
                       }`}
                     >
-                      {isWebGLActive && <Lock className="w-3 h-3" />}
                       <span>WebGPU</span>
                     </button>
                   </div>
                 </div>
 
-                {isWebGLActive && (
+                {!isWebGpuSupportedOnHardware && (
                   <div className="p-2 bg-[#16120b] border border-amber-900/60 flex items-center gap-2 text-[10px] text-amber-400 font-mono">
                     <AlertTriangle className="w-3.5 h-3.5 text-amber-500 flex-shrink-0" />
                     <span>
-                      {fallbackState.active
-                        ? `Emergency WebGL 2.0 fallback active: ${fallbackState.reason || 'WebGPU choking or corruption detected'}.`
-                        : 'WebGPU unsupported in this browser. Forced to WebGL 2.0 compatibility mode.'}
+                      WebGPU is unsupported in this browser. WebGL 2.0 compatibility mode is active.
                     </span>
                   </div>
                 )}
