@@ -34,14 +34,14 @@ jobs:
       - name: Type-check
         run: npm run lint
 
+      - name: Build the WASM rules engine from the Rust sources
+        run: npm run build:wasm
+
       - name: Dialogue tests
         run: npm run test:dialogue
 
       - name: Save, stats, daily-seed and tutorial tests
         run: npm run test:progress
-
-      - name: Build the WASM rules engine from the Rust sources
-        run: npm run build:wasm
 
       - name: Build static site (hashed WASM asset, Pages subpath)
         run: npm run build:pages

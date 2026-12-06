@@ -517,7 +517,16 @@ mod tests {
 
         // Damage is detected and repaired from the pinned archive.
         let installed_runtime = store.runtime_installed()?.context("Runtime missing")?;
-        let victim = store.runtime_dir(&installed_runtime)?.join("icudtl.dat");
+        // Pick a file from the inventory: its location differs by platform (macOS keeps
+        // icudtl.dat inside the framework bundle, not at the runtime root).
+        let victim_entry = installed_runtime
+            .files
+            .iter()
+            .filter(|file| file.link_target.is_none())
+            .find(|file| file.path.ends_with("icudtl.dat"))
+            .or_else(|| installed_runtime.files.iter().find(|file| file.link_target.is_none()))
+            .context("Runtime inventory has no regular files")?;
+        let victim = store.runtime_dir(&installed_runtime)?.join(&victim_entry.path);
         fs::write(&victim, b"corrupt")?;
         assert!(store.verify_runtime().is_err());
         assert!(store.start_session(&Default::default()).is_err(), "Play must refuse a damaged runtime");
