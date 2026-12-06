@@ -1,7 +1,8 @@
 use crate::{
     downloader::{download, Progress},
     manifest::{
-        validate_artifact, Artifact, ArtifactFile, ReleaseManifest, Target, MANIFEST_SCHEMA_VERSION,
+        validate_artifact, Artifact, ArtifactFile, ReleaseManifest, RuntimeArtifact, Target,
+        MANIFEST_SCHEMA_VERSION,
     },
     LAUNCHER_VERSION,
 };
@@ -16,7 +17,6 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
 };
 use tempfile::{NamedTempFile, TempDir};
@@ -33,7 +33,7 @@ pub struct VersionInfo(pub String);
 
 #[derive(Clone)]
 pub struct Store {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 
 /// An explicitly selected development bundle built by package-release.py.
@@ -58,6 +58,12 @@ impl LocalPackage {
                 "url".into(),
                 serde_json::Value::String("https://local-package.invalid/game.zip".into()),
             );
+        let runtime: Option<RuntimeArtifact> = metadata
+            .as_object_mut()
+            .and_then(|object| object.remove("runtime"))
+            .map(serde_json::from_value)
+            .transpose()
+            .context("Could not read the pinned Chromium runtime")?;
         let artifact: Artifact = serde_json::from_value(metadata)?;
         let manifest = ReleaseManifest {
             schema_version: MANIFEST_SCHEMA_VERSION,
@@ -66,6 +72,7 @@ impl LocalPackage {
             release_notes_url: None,
             minimum_launcher_version: None,
             artifacts: vec![artifact],
+            runtimes: runtime.into_iter().collect(),
         };
         manifest.artifact_for(&target)?;
         Ok(Self {
@@ -85,7 +92,7 @@ impl Store {
     pub fn new(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root)?;
         let root = root.canonicalize()?;
-        for name in ["versions", "logs"] {
+        for name in ["versions", "runtimes", "logs"] {
             let directory = root.join(name);
             match fs::create_dir(&directory) {
                 Ok(()) => {}
@@ -135,7 +142,7 @@ impl Store {
         self.root.join("installed.json")
     }
 
-    fn lock(&self) -> Result<File> {
+    pub(crate) fn lock(&self) -> Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -309,6 +316,14 @@ impl Store {
         verify_files(&self.game_dir(&installed)?, &installed.artifact)
     }
 
+    /// Removes the game and the Chromium runtime. The private profile (saves, settings) and logs stay.
+    pub fn uninstall_all(&self) -> Result<()> {
+        if self.installed()?.is_some() {
+            self.uninstall()?;
+        }
+        self.uninstall_runtime()
+    }
+
     pub fn uninstall(&self) -> Result<()> {
         let _lock = self.lock()?;
         let installed = self.installed()?.context("No installed game")?;
@@ -332,42 +347,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn launch(&self) -> Result<Child> {
-        self.launch_with_args(&["--serve-only"])
-    }
-
-    pub fn launch_preview(&self) -> Result<Child> {
-        self.launch_with_args(&["--serve-only", "--preview"])
-    }
-
-    fn launch_with_args(&self, args: &[&str]) -> Result<Child> {
-        let _lock = self.lock()?;
+    /// Verifies the installed game and returns its directory and server executable.
+    pub(crate) fn verified_game(&self) -> Result<(PathBuf, PathBuf)> {
         let installed = self.installed()?.context("No installed game")?;
         let dir = self.game_dir(&installed)?;
         verify_files(&dir, &installed.artifact).context("Game files need repair")?;
-        if !args.contains(&"--serve-only") && !installed.artifact.files.iter().any(|file| file.path == "desktop/main.cjs") {
-            bail!("This installation predates the desktop game window. Install the current game package and try again.");
-        }
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.logs().join("game.log"))?;
-        let mut command = Command::new(dir.join(&installed.artifact.entrypoint));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        command
-            .args(args)
-            .current_dir(&dir)
-            .env("ROULETTE_GAME_PROFILE", self.root.join("game-profile"))
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log)
-            .spawn()
-            .context("Could not start the installed game")
+        let executable = dir.join(&installed.artifact.entrypoint);
+        Ok((dir, executable))
     }
 }
 
@@ -453,7 +439,7 @@ fn verify_file(root: &Path, expected: &ArtifactFile) -> Result<()> {
     let path = root.join(&expected.path);
     if let Some(target) = &expected.link_target {
         if fs::read_link(&path)? != Path::new(target)
-            || !path.canonicalize()?.starts_with(root.join("runtime/Electron.app").canonicalize()?)
+            || !path.canonicalize()?.starts_with(root.canonicalize()?)
             || hex::encode(Sha256::digest(target.as_bytes())) != expected.sha256.to_ascii_lowercase()
         { bail!("Framework alias differs from its inventory"); }
         return Ok(());
@@ -523,41 +509,82 @@ mod tests {
             "1.1.0"
         );
 
-        struct RunningServer(Child);
-        impl Drop for RunningServer {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let mut server = RunningServer(store.launch_with_args(&["--serve-only", "--preview"])?);
+        // Runtime: installed from the pinned archive (ROULETTE_RUNTIME_ARCHIVE_DIR avoids the download).
+        assert!(store.runtime_needs_install(&next.manifest));
+        store.install_runtime(&next.manifest, &cancel, |_| {})?;
+        store.verify_runtime()?;
+        assert!(!store.runtime_needs_install(&next.manifest));
+
+        // Damage is detected and repaired from the pinned archive.
+        let installed_runtime = store.runtime_installed()?.context("Runtime missing")?;
+        // Pick a file from the inventory: its location differs by platform (macOS keeps
+        // icudtl.dat inside the framework bundle, not at the runtime root).
+        let victim_entry = installed_runtime
+            .files
+            .iter()
+            .filter(|file| file.link_target.is_none())
+            .find(|file| file.path.ends_with("icudtl.dat"))
+            .or_else(|| installed_runtime.files.iter().find(|file| file.link_target.is_none()))
+            .context("Runtime inventory has no regular files")?;
+        let victim = store.runtime_dir(&installed_runtime)?.join(&victim_entry.path);
+        fs::write(&victim, b"corrupt")?;
+        assert!(store.verify_runtime().is_err());
+        assert!(store.start_session(&Default::default()).is_err(), "Play must refuse a damaged runtime");
+        store.repair_runtime(&cancel, |_| {})?;
+        store.verify_runtime()?;
+
+        // Launch the real session headlessly: no GPU or window is needed to prove the wiring.
+        let mut session = store.start_session(&crate::runtime::SessionOptions {
+            preview: true,
+            extra_browser_args: ["--headless=new", "--no-sandbox", "--disable-gpu"]
+                .map(std::ffi::OsString::from)
+                .to_vec(),
+            desktop_entry_for: None,
+        })?;
         let client = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(1))
+            .timeout(std::time::Duration::from_secs(2))
             .build();
-        let url = format!(
-            "http://{}/wasm/russian_roulette_wasm_bg.wasm",
-            crate::PREVIEW_ADDRESS
-        );
-        let mut endpoint = None;
-        for _ in 0..30 {
-            if let Some(status) = server.0.try_wait()? {
-                bail!("Packaged binary exited with {status}");
-            }
-            let response = client.get(&url).call();
-            if let Ok(response) = response {
-                endpoint = Some(response);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let response = endpoint.context("Packaged server failed to serve the game")?;
+        // The WASM is a content-hashed Vite asset; build-info.json names it.
+        let base = format!("http://{}", crate::PREVIEW_ADDRESS);
+        let info: serde_json::Value =
+            serde_json::from_str(&client.get(&format!("{base}/build-info.json")).call()?.into_string()?)?;
+        let wasm = info["wasm"].as_str().context("build-info.json names no wasm")?;
+        assert!(wasm.starts_with("assets/") && wasm.ends_with(".wasm"), "{wasm}");
+        let response = client.get(&format!("{base}/{wasm}")).call()?;
         assert_eq!(response.header("Content-Type"), Some("application/wasm"));
         let mut header = [0; 4];
         response.into_reader().read_exact(&mut header)?;
         assert_eq!(&header, b"\0asm");
-        drop(server);
-        store.uninstall()?;
+        // A renderer report is accepted from the game's own origin and rejected from elsewhere.
+        let report = r#"{"backend":"webgpu","adapter":"test adapter"}"#;
+        let status = client
+            .post(&format!("{base}/__roulette/renderer"))
+            .set("Origin", &base)
+            .send_string(report)?
+            .status();
+        assert_eq!(status, 204);
+        assert!(client
+            .post(&format!("{base}/__roulette/renderer"))
+            .set("Origin", "https://evil.example")
+            .send_string(report)
+            .is_err());
+        let mut renderer = None;
+        for _ in 0..20 {
+            renderer = session.renderer();
+            if renderer.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert_eq!(renderer.as_deref(), Some("WebGPU (test adapter)"));
+        // Closing the window (here: the browser quitting) must stop the server.
+        assert!(matches!(session.poll(), crate::runtime::SessionState::Running));
+        session.stop();
+        assert!(client.get(&format!("{base}/build-info.json")).call().is_err());
+        drop(session);
+        store.uninstall_all()?;
         assert!(store.installed()?.is_none());
+        assert!(store.runtime_installed()?.is_none());
         Ok(())
     }
 
@@ -648,6 +675,7 @@ mod tests {
                 published_at: "2026-11-26".into(),
                 release_notes_url: None,
                 minimum_launcher_version: None,
+                runtimes: vec![],
                 artifacts: vec![package.clone()],
             };
             store.activate(stage, &manifest, &package, &AtomicBool::new(cancelled))

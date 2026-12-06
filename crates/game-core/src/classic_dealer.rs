@@ -11,6 +11,8 @@ pub struct ClassicDealerInput {
     pub blank_count: u8,
     pub known_current_shell: Option<bool>,
     pub dealer_damage_reduction_active: bool,
+    #[serde(default)]
+    pub dealer_halve_next_hit: bool,
     pub items_used_this_turn: u8,
     pub item_roll: f64,
     pub mirror_roll: f64,
@@ -106,7 +108,13 @@ pub fn decide_classic_dealer_move(input: ClassicDealerInput) -> Result<DealerDec
         ),
         (
             Tourniquet,
-            items.len() >= 7 || (health == max_health && items.contains(&Medkit)),
+            !input.dealer_halve_next_hit
+                && live > 0
+                && known != Some(false)
+                && (items.len() >= 7
+                    || known == Some(true)
+                    || health <= 60
+                    || chance_live >= 0.5),
         ),
     ];
     Ok(priorities
@@ -144,6 +152,7 @@ mod tests {
             blank_count: 2,
             known_current_shell: None,
             dealer_damage_reduction_active: false,
+            dealer_halve_next_hit: false,
             items_used_this_turn: 0,
             item_roll: 0.77,
             mirror_roll: 0.44,
@@ -189,6 +198,29 @@ mod tests {
         assert_eq!(
             decide_classic_dealer_move(scenario).unwrap(),
             DealerDecision::UseItem { item_index: 1 }
+        );
+    }
+
+    #[test]
+    fn tourniquet_is_used_once_when_a_live_hit_is_plausible() {
+        let mut scenario = input();
+        scenario.dealer.health = 90;
+        scenario.dealer.items = vec![ItemType::Tourniquet];
+        scenario.known_current_shell = Some(true);
+        assert_eq!(
+            decide_classic_dealer_move(scenario).unwrap(),
+            DealerDecision::UseItem { item_index: 0 }
+        );
+        let mut scenario = input();
+        scenario.dealer.health = 90;
+        scenario.dealer.items = vec![ItemType::Tourniquet];
+        scenario.known_current_shell = Some(true);
+        scenario.dealer_halve_next_hit = true;
+        assert_eq!(
+            decide_classic_dealer_move(scenario).unwrap(),
+            DealerDecision::Shoot {
+                target: Participant::Dealer
+            }
         );
     }
 }

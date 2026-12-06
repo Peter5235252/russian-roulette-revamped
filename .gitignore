@@ -6,5 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
-/public/wasm/
+/src/wasm/pkg/
+/src/wasm/pkg.tmp/
 /target/

@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "name": "Chrome for Testing",
+  "version": "158.0.8127.107",
+  "targets": {
+    "linux-x86_64": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/linux64/chrome-linux64.zip",
+      "size": 208053173,
+      "sha256": "6cd5523dce2a8fe69e1578f36602afcee2ddda3d89ca8030abe25d60929353f7",
+      "stripPrefix": "chrome-linux64/",
+      "entrypoint": "chrome"
+    },
+    "windows-x86_64": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/win64/chrome-win64.zip",
+      "size": 215816316,
+      "sha256": "d0a7815ae8a34213d3ebf1a212f012b19465d85d2d1518158e3fe27126214337",
+      "stripPrefix": "chrome-win64/",
+      "entrypoint": "chrome.exe"
+    },
+    "macos-aarch64": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/mac-arm64/chrome-mac-arm64.zip",
+      "size": 200359156,
+      "sha256": "e4d6b2ed13ff288fc7500bb6e7398a20c173e74457f8514c0fb930811952f300",
+      "stripPrefix": "chrome-mac-arm64/",
+      "entrypoint": "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+    },
+    "macos-x86_64": {
+      "url": "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/mac-x64/chrome-mac-x64.zip",
+      "size": 213038890,
+      "sha256": "49db2fdd120d18f9ca856ddffd1c99e4308ae839e52898c44e1652b0b65a686e",
+      "stripPrefix": "chrome-mac-x64/",
+      "entrypoint": "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+    }
+  }
+}

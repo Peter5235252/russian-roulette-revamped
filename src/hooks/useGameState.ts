@@ -1,54 +1,44 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { GameState, GameBranch, Chamber, PlayerState, ItemType, Difficulty } from '../types';
-import { DEADLY_QUOTES, getRandomItemsByDifficulty, ROULETTE_DIALOGUE, isRevampedCompleted, markRevampedCompleted } from '../gameData';
+import { isRevampedCompleted, markRevampedCompleted } from '../gameData';
+import { createGameDialogue, reseedGameDialogue } from '../dialogue';
+import type { DialogueContext, DialogueEvent, DialogueEngine, SubtitleCue } from '../dialogue';
+import { getSubtitleDurationScale } from '../settings/accessibility';
 import { playStartAudio, startAmbientDrone, stopAmbientDrone, playGunshot, playEmptyClick, playItemSound, playBloodSplatter } from '../audio';
 import { vibrateGamepad } from '../controller';
 import { decideDealerMove } from '../ai/tacticalEngine';
+import { getStartingSetup } from '../startingSetup';
+import { dropSeed, roundSeed } from '../progress/seeds';
+import { clearSave, loadSave, writeSave } from '../progress/save';
+import type { SavedMatch } from '../progress/save';
+import { createTally, finishRun, recordAndSave, tallyItem, tallyShot } from '../progress/stats';
+import type { RunTally } from '../progress/stats';
+import { markDailyFinished } from '../progress/daily';
+import {
+  GAME_CORE_API_VERSION,
+  GAME_CORE_FINGERPRINT,
+  createCoreRound,
+  decideCoreClassicDealer,
+  loadGameCore,
+  resolveCoreItem,
+  resolveCoreShot,
+  rollCoreFloats,
+  rollCoreItemDrops,
+} from '../wasm/gameCore';
 
 const INITIAL_HEALTH = 100;
-const DAMAGE_PER_SHOT = 35;
-const CYLINDER_SIZE = 6;
 
-const generateChambers = (numLive: number): Chamber[] => {
-  const chambers = Array(CYLINDER_SIZE).fill({ isLive: false, isSpent: false });
-  let placed = 0;
-  while (placed < numLive) {
-    const idx = Math.floor(Math.random() * CYLINDER_SIZE);
-    if (!chambers[idx].isLive) {
-      chambers[idx] = { isLive: true, isSpent: false };
-      placed++;
-    }
-  }
-  return chambers;
-};
-
-
-const getClassicSelfDamage = (difficulty: Difficulty): number => {
-  switch (difficulty) {
-    case 'NORMAL': return 25;
-    case 'HARD': return 20;
-    case 'VERY_HARD': return 15;
-    case 'NIGHTMARE': return 12;
+const randomSeed = (): number => {
+  try {
+    const buffer = new Uint32Array(1);
+    crypto.getRandomValues(buffer);
+    return buffer[0] || 1;
+  } catch {
+    return (Math.floor(Math.random() * 0xffffffff) >>> 0) || 1;
   }
 };
 
-const getClassicLiveCount = (difficulty: Difficulty): number => {
-  switch (difficulty) {
-    case 'NORMAL': return Math.floor(Math.random() * 2) + 1; // 1-2 live rounds
-    case 'HARD': return Math.floor(Math.random() * 3) + 1; // 1-3 live rounds
-    case 'VERY_HARD': return Math.floor(Math.random() * 3) + 2; // 2-4 live rounds
-    case 'NIGHTMARE': return Math.floor(Math.random() * 3) + 2; // 2-4 live rounds
-  }
-};
-
-const getRevampedLiveCount = (difficulty: Difficulty): number => {
-  switch (difficulty) {
-    case 'NORMAL': return Math.floor(Math.random() * 3) + 1; // 1-3 live rounds
-    case 'HARD': return Math.floor(Math.random() * 4) + 1; // 1-4 live rounds
-    case 'VERY_HARD': return Math.floor(Math.random() * 3) + 2; // 2-4 live rounds
-    case 'NIGHTMARE': return Math.floor(Math.random() * 3) + 2; // 2-4 live rounds
-  }
-};
+export type CoreStatus = 'loading' | 'ready' | 'error';
 
 interface CoreState {
   gameState: GameState;
@@ -73,14 +63,31 @@ interface CoreState {
   target: 'player' | 'dealer' | null;
   activeItemType: ItemType | null;
   activeItemUser: 'player' | 'dealer' | null;
+  /** Pending tourniquet: the next live hit on this participant is halved. */
+  playerHalveNextHit: boolean;
+  dealerHalveNextHit: boolean;
+  /** Seed the match started from (reproduce a run by passing it back to startGame). */
+  initialSeed: number;
+  /** Position of the Dealer AI's seed chain; advances with every Rust RNG call the AI makes. */
+  rngSeed: number;
+  /** Cylinders loaded this match (1-based while playing). Cylinder N and its drops derive from initialSeed + N. */
+  matchRound: number;
 }
 
-const pickDialogue = (lines: string[], lastLine?: string): string => {
-  if (lines.length === 0) return '';
-  if (lines.length === 1) return lines[0];
-  const filtered = lastLine ? lines.filter(l => l !== lastLine) : lines;
-  const pool = filtered.length > 0 ? filtered : lines;
-  return pool[Math.floor(Math.random() * pool.length)] || '';
+/** Daily Chamber attempt data for the running match (null = ordinary match). */
+export interface DailyMatchInfo {
+  key: string;
+  /** First attempt of the UTC day (recorded as the daily); later attempts are practice. */
+  official: boolean;
+}
+
+export type StartGameOptions = { daily?: DailyMatchInfo | null };
+
+/** Browser time is not meaningful across reloads: the save keeps the remaining cigarette protection instead. */
+const remainingMs = (end: number | null): number | null => {
+  if (!end) return null;
+  const left = end - Date.now();
+  return left > 0 ? Math.min(left, 60_000) : null;
 };
 
 export const useGameState = (isPaused: boolean = false) => {
@@ -106,8 +113,17 @@ export const useGameState = (isPaused: boolean = false) => {
     shooter: null,
     target: null,
     activeItemType: null,
-    activeItemUser: null
+    activeItemUser: null,
+    playerHalveNextHit: false,
+    dealerHalveNextHit: false,
+    initialSeed: 0,
+    rngSeed: 0,
+    matchRound: 0,
   });
+
+  const [coreStatus, setCoreStatus] = useState<CoreStatus>('loading');
+  const [coreError, setCoreError] = useState<string | null>(null);
+  const cylinderEmptyRef = useRef(false);
 
   const stateRef = useRef<CoreState>(state);
   stateRef.current = state;
@@ -122,13 +138,64 @@ export const useGameState = (isPaused: boolean = false) => {
   const lastSpokenAtRef = useRef(0);
   const lastSpokenTextRef = useRef('');
   const speechClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  
+  /** Bumped by every new speech so queued follow-up cues of an older exchange are dropped. */
+  const speechTokenRef = useRef(0);
+  /** When the player's current turn began (for hesitation lines). */
+  const playerTurnSinceRef = useRef(0);
+  /** Dialogue selector with its own PRNG (separate from the rules seed chain). Shared with Arena3D. */
+  const dialogueRef = useRef<DialogueEngine | null>(null);
+  if (dialogueRef.current === null) dialogueRef.current = createGameDialogue(1);
+  const dialogue = dialogueRef.current;
+  /** Per-match counters for the Records screen (null between matches). */
+  const tallyRef = useRef<RunTally | null>(null);
+  const dailyRef = useRef<DailyMatchInfo | null>(null);
+  const coreVersion = { api: GAME_CORE_API_VERSION, fingerprint: GAME_CORE_FINGERPRINT };
+
+  const initCore = useCallback(() => {
+    setCoreStatus('loading');
+    setCoreError(null);
+    return loadGameCore().then(
+      () => { setCoreStatus('ready'); return true; },
+      (error: unknown) => {
+        setCoreError(error instanceof Error ? error.message : String(error));
+        setCoreStatus('error');
+        return false;
+      }
+    );
+  }, []);
+
+  useEffect(() => { void initCore(); }, [initCore]);
+
+  const reportCoreError = (error: unknown) => {
+    console.error('Rust game core failure', error);
+    setCoreError(error instanceof Error ? error.message : String(error));
+    setCoreStatus('error');
+  };
+
+  /** Records the seed returned by a Rust RNG call without triggering a render. */
+  const advanceSeed = (nextSeed: number) => {
+    stateRef.current = { ...stateRef.current, rngSeed: nextSeed >>> 0 };
+  };
+
+  /** Drops are derived from the match seed and the cylinder number, so they never depend on the Dealer AI's draws. */
+  const rollDrops = (count: number, difficulty: Difficulty, recipient: 'player' | 'dealer', branch: GameBranch, round: number): ItemType[] => {
+    const result = rollCoreItemDrops({ count, difficulty, recipient, branch, seed: dropSeed(stateRef.current.initialSeed, round, recipient) });
+    return result.items;
+  };
+
+  const rollUnitFloats = (count: number): number[] => {
+    const result = rollCoreFloats(count, stateRef.current.rngSeed);
+    advanceSeed(result.nextSeed);
+    return result.values;
+  };
+
   const updateState = useCallback((patch: Partial<CoreState>) => {
     stateRef.current = { ...stateRef.current, ...patch, turnSequence: stateRef.current.turnSequence + 1 };
     setState(stateRef.current);
   }, []);
 
   const clearDialogue = useCallback(() => {
+    speechTokenRef.current += 1;
     if (speechClearTimerRef.current) {
       clearTimeout(speechClearTimerRef.current);
       speechClearTimerRef.current = null;
@@ -144,8 +211,9 @@ export const useGameState = (isPaused: boolean = false) => {
   const speakLine = useCallback((
     speaker: string,
     text: string,
-    options?: { autoClearMs?: number; patch?: Partial<CoreState> }
+    options?: { autoClearMs?: number; patch?: Partial<CoreState>; prescaled?: boolean }
   ) => {
+    speechTokenRef.current += 1;
     if (speechClearTimerRef.current) {
       clearTimeout(speechClearTimerRef.current);
       speechClearTimerRef.current = null;
@@ -158,7 +226,9 @@ export const useGameState = (isPaused: boolean = false) => {
       message: text,
       subMessage: '',
     });
-    const autoClearMs = options?.autoClearMs ?? 4200;
+    // Cue durations from the dialogue system are already scaled by the subtitle-speed setting.
+    const baseClearMs = options?.autoClearMs ?? 4200;
+    const autoClearMs = options?.prescaled ? baseClearMs : baseClearMs * getSubtitleDurationScale();
     if (autoClearMs > 0) {
       speechTextRef.current = text;
       if (isPausedRef.current) {
@@ -182,21 +252,78 @@ export const useGameState = (isPaused: boolean = false) => {
     }
   }, [updateState]);
 
-  const maybeSpeak = useCallback((
-    chance: number,
-    speaker: string,
-    lines: string[],
-    options?: { minCooldownMs?: number; autoClearMs?: number; clearIfSkipped?: boolean; patch?: Partial<CoreState> }
+  /** Snapshot of the game for the dialogue selector. Overrides let callers describe post-action state. */
+  const buildDialogueContext = (
+    over?: { chambers?: Chamber[]; player?: PlayerState; dealer?: PlayerState; hesitationMs?: number }
+  ): DialogueContext => {
+    const cur = stateRef.current;
+    const chambers = over?.chambers ?? cur.chambers;
+    const player = over?.player ?? cur.player;
+    const dealerState = over?.dealer ?? cur.dealer;
+    return {
+      playerHp: player.health,
+      playerMaxHp: player.maxHealth,
+      dealerHp: dealerState.health,
+      dealerMaxHp: dealerState.maxHealth,
+      liveLeft: chambers.filter(c => c.isLive && !c.isSpent).length,
+      blankLeft: chambers.filter(c => !c.isLive && !c.isSpent).length,
+      difficulty: cur.difficulty,
+      branch: cur.branch,
+      hesitationMs: over?.hesitationMs,
+      dealerKnewShell: dealerKnownShellRef.current,
+    };
+  };
+
+  /** Plays cues in order: the first now, the rest after the previous one has been read. */
+  const speakCues = useCallback((
+    cues: SubtitleCue[],
+    options?: { patch?: Partial<CoreState>; sticky?: boolean }
   ) => {
+    if (cues.length === 0) return;
+    const first = cues[0];
+    speakLine(first.speaker, first.text, {
+      autoClearMs: options?.sticky && cues.length === 1 ? 0 : (first.durationMs ?? 3600),
+      patch: options?.patch,
+      prescaled: true,
+    });
+    let token = speechTokenRef.current;
+    const playRest = async (index: number, previous: SubtitleCue) => {
+      if (index >= cues.length) return;
+      await wait((previous.durationMs ?? 3600) + 320);
+      if (speechTokenRef.current !== token) return;
+      const cue = cues[index];
+      speakLine(cue.speaker, cue.text, { autoClearMs: cue.durationMs ?? 3600, prescaled: true });
+      token = speechTokenRef.current;
+      void playRest(index + 1, cue);
+    };
+    if (cues.length > 1) void playRest(1, first);
+  }, [speakLine]);
+
+  /**
+   * Describe a game event to the dialogue system and play whatever it decides to say.
+   * Silence is a valid answer. The optional patch is always applied, spoken or not.
+   */
+  const sayEvent = useCallback((
+    event: DialogueEvent,
+    options?: {
+      minCooldownMs?: number; chance?: number; force?: boolean; sticky?: boolean; skipObserve?: boolean;
+      clearIfSkipped?: boolean; patch?: Partial<CoreState>; ctx?: DialogueContext;
+    }
+  ): boolean => {
     const minCooldown = options?.minCooldownMs ?? 3800;
     const elapsed = Date.now() - lastSpokenAtRef.current;
-    const shouldSpeak = lines.length > 0 && elapsed >= minCooldown && Math.random() < chance;
-    if (shouldSpeak) {
-      const picked = pickDialogue(lines, lastSpokenTextRef.current);
-      speakLine(speaker, picked, { autoClearMs: options?.autoClearMs ?? 4000, patch: options?.patch });
+    const result = dialogue.say(event, options?.ctx ?? buildDialogueContext(), {
+      force: options?.force,
+      chance: options?.chance,
+      blocked: elapsed < minCooldown,
+      skipObserve: options?.skipObserve,
+    });
+    if (result) {
+      speakCues(result.cues, { patch: options?.patch, sticky: options?.sticky });
       return true;
     }
-    if (options?.clearIfSkipped !== false) {
+    if (options?.clearIfSkipped) {
+      speechTokenRef.current += 1;
       if (speechClearTimerRef.current) {
         clearTimeout(speechClearTimerRef.current);
         speechClearTimerRef.current = null;
@@ -211,7 +338,9 @@ export const useGameState = (isPaused: boolean = false) => {
       updateState(options.patch);
     }
     return false;
-  }, [speakLine, updateState]);
+    // buildDialogueContext only reads refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dialogue, speakCues, updateState]);
 
   useEffect(() => {
     return () => {
@@ -236,6 +365,7 @@ export const useGameState = (isPaused: boolean = false) => {
       const pausedDelta = Math.max(0, Date.now() - pauseStartedAtRef.current);
       pauseStartedAtRef.current = null;
       lastSpokenAtRef.current += pausedDelta;
+      if (playerTurnSinceRef.current) playerTurnSinceRef.current += pausedDelta;
 
       const pEnd = stateRef.current.playerDamageReductionEnd;
       const dEnd = stateRef.current.dealerDamageReductionEnd;
@@ -291,21 +421,26 @@ export const useGameState = (isPaused: boolean = false) => {
     dealerKnownShellRef.current = null;
     startAmbientDrone();
     updateState({ gameState: 'LOADING' });
-    const isClassic = stateRef.current.branch === 'CLASSIC';
-    const live = isClassic
-      ? getClassicLiveCount(stateRef.current.difficulty)
-      : getRevampedLiveCount(stateRef.current.difficulty);
-    const newChambers = generateChambers(live);
+    cylinderEmptyRef.current = false;
+    let newChambers: Chamber[];
+    const roundNumber = stateRef.current.matchRound + 1;
+    try {
+      const round = createCoreRound(stateRef.current.difficulty, stateRef.current.branch, roundSeed(stateRef.current.initialSeed, roundNumber));
+      newChambers = round.chambers;
+    } catch (error) {
+      reportCoreError(error);
+      return;
+    }
     
-    maybeSpeak(
-      initialLoading ? 0.68 : 0.38,
-      'THE DEALER',
-      ROULETTE_DIALOGUE.LOAD_CYLINDER,
+    sayEvent(
+      { type: 'ROUND_LOADED' },
       {
         minCooldownMs: 0,
-        autoClearMs: 3600,
+        chance: initialLoading ? 0.75 : undefined,
+        ctx: buildDialogueContext({ chambers: newChambers }),
         patch: {
           chambers: newChambers,
+          matchRound: roundNumber,
           currentChamberIndex: 0,
           retaliationActive: false,
           doubleDamageActive: null,
@@ -322,22 +457,29 @@ export const useGameState = (isPaused: boolean = false) => {
        const branch = stateRef.current.branch;
        const p = stateRef.current.player;
        const d = stateRef.current.dealer;
-       const dealerRefillCount = (diff === 'NORMAL' || (isClassic && diff === 'HARD')) ? 1 : 2;
-       updateState({
-         player: { ...p, items: [...p.items, ...getRandomItemsByDifficulty(2, diff, 'player', branch)].slice(0, 8) },
-         dealer: { ...d, items: [...d.items, ...getRandomItemsByDifficulty(dealerRefillCount, diff, 'dealer', branch)].slice(0, 8) }
-       });
+       const setup = getStartingSetup(diff, branch);
+       try {
+         const playerDrops = rollDrops(setup.playerRefill, diff, 'player', branch, roundNumber);
+         const dealerDrops = rollDrops(setup.dealerRefill, diff, 'dealer', branch, roundNumber);
+         updateState({
+           player: { ...p, items: [...p.items, ...playerDrops].slice(0, 8) },
+           dealer: { ...d, items: [...d.items, ...dealerDrops].slice(0, 8) }
+         });
+       } catch (error) {
+         reportCoreError(error);
+         return;
+       }
     }
+
+    if (tallyRef.current) tallyRef.current.rounds += 1;
 
     await wait(2200);
     if (stateRef.current.gameState !== 'LOADING') return;
-    maybeSpeak(
-      0.28,
-      'THE DEALER',
-      isClassic ? ROULETTE_DIALOGUE.PLAYER_TURN_CLASSIC : ROULETTE_DIALOGUE.PLAYER_TURN,
+    playerTurnSinceRef.current = Date.now();
+    sayEvent(
+      { type: 'PLAYER_TURN', actor: 'player' },
       {
         minCooldownMs: 4200,
-        autoClearMs: 3600,
         patch: { gameState: 'PLAYER_TURN' },
       }
     );
@@ -347,38 +489,41 @@ export const useGameState = (isPaused: boolean = false) => {
     difficulty: Difficulty = 'NORMAL',
     nextRound = false,
     branch: GameBranch = stateRef.current.branch || 'REVAMPED',
-    skipClubWalk = false
+    skipClubWalk = false,
+    seed?: number,
+    options?: StartGameOptions
   ) => {
     playStartAudio();
 
+    // The Rust core owns the rules: nothing can start until it has loaded.
+    if (!(await initCore())) return;
+
     const requestedBranch: GameBranch =
       branch === 'CLASSIC' && !isRevampedCompleted() ? 'REVAMPED' : branch;
-    const isClassic = requestedBranch === 'CLASSIC';
-    let pHealth = 100, pItems = 3, dHealth = 100, dItems = 2;
-    switch(difficulty) {
-      case 'NORMAL':
-        pHealth = 100; pItems = 3;
-        dHealth = 100; dItems = 2;
-        break;
-      case 'HARD':
-        pHealth = 75; pItems = 2;
-        dHealth = 125; dItems = isClassic ? 3 : 4;
-        break;
-      case 'VERY_HARD':
-        pHealth = 50; pItems = 1;
-        dHealth = isClassic ? 140 : 150; dItems = isClassic ? 4 : 5;
-        break;
-      case 'NIGHTMARE':
-        pHealth = 45; pItems = 1;
-        dHealth = isClassic ? 145 : 155; dItems = 4;
-        break;
-    }
+    const setup = getStartingSetup(difficulty, requestedBranch);
+    const pHealth = setup.playerHealth, pItems = setup.playerItems, dHealth = setup.dealerHealth, dItems = setup.dealerItems;
 
     const isNextRound = nextRound || (stateRef.current.gameState === 'GAME_OVER' && stateRef.current.player.health > 0);
-    const currentItems = isNextRound
-      ? stateRef.current.player.items
-      : getRandomItemsByDifficulty(pItems, difficulty, 'player', requestedBranch);
-    const dealerItems = getRandomItemsByDifficulty(dItems, difficulty, 'dealer', requestedBranch);
+    if (!isNextRound) {
+      const startSeed = (seed !== undefined ? seed >>> 0 : randomSeed()) || 1;
+      stateRef.current = { ...stateRef.current, initialSeed: startSeed, rngSeed: startSeed, matchRound: 0 };
+      // Dialogue gets its own PRNG stream derived from the seed, so it never perturbs the rules chain.
+      reseedGameDialogue(dialogue, startSeed);
+      dailyRef.current = options?.daily ?? null;
+      tallyRef.current = createTally();
+      clearSave();
+    }
+    let currentItems: ItemType[];
+    let dealerItems: ItemType[];
+    try {
+      currentItems = isNextRound
+        ? stateRef.current.player.items
+        : rollDrops(pItems, difficulty, 'player', requestedBranch, 0);
+      dealerItems = rollDrops(dItems, difficulty, 'dealer', requestedBranch, 0);
+    } catch (error) {
+      reportCoreError(error);
+      return;
+    }
 
     updateState({
       difficulty,
@@ -389,6 +534,7 @@ export const useGameState = (isPaused: boolean = false) => {
       bloodLevel: 0,
       roundsSurvived: isNextRound ? stateRef.current.roundsSurvived : 0,
       bloodCurrency: isNextRound ? stateRef.current.bloodCurrency : 0,
+      matchRound: isNextRound ? stateRef.current.matchRound : 0,
       turnSequence: 0,
       doubleDamageActive: null,
       retaliationActive: false,
@@ -397,7 +543,9 @@ export const useGameState = (isPaused: boolean = false) => {
       shooter: null,
       target: null,
       activeItemType: null,
-      activeItemUser: null
+      activeItemUser: null,
+      playerHalveNextHit: false,
+      dealerHalveNextHit: false,
     });
 
     if (!isNextRound && !skipClubWalk) {
@@ -417,7 +565,118 @@ export const useGameState = (isPaused: boolean = false) => {
     await startRound(true);
   };
 
+  /** Writes the finished match to the run history (once per match). */
+  const recordMatchEnd = (won: boolean) => {
+    const tally = tallyRef.current;
+    if (!tally) return;
+    tallyRef.current = null;
+    const s = stateRef.current;
+    const daily = dailyRef.current;
+    try {
+      const run = finishRun(tally, {
+        mode: s.branch,
+        difficulty: s.difficulty,
+        seed: s.initialSeed,
+        daily: Boolean(daily?.official),
+        dailyKey: daily?.key ?? null,
+        won,
+      });
+      recordAndSave(run);
+      if (daily?.official) markDailyFinished(daily.key);
+      window.dispatchEvent(new CustomEvent('rr-stats-updated'));
+    } catch (error) {
+      console.warn('Could not record the run', error);
+    }
+  };
+
+  /** Snapshot of the match at a safe checkpoint (start of a turn, after a purchase). Never mid-animation. */
+  const saveCheckpoint = () => {
+    const s = stateRef.current;
+    const tally = tallyRef.current;
+    if (!tally || (s.gameState !== 'PLAYER_TURN' && s.gameState !== 'DEALER_TURN')) return;
+    if (s.player.health <= 0 || s.dealer.health <= 0 || s.chambers.length !== 6) return;
+    if (s.chambers.every((c) => c.isSpent) || s.chambers[s.currentChamberIndex]?.isSpent) return;
+    const match: SavedMatch = {
+      branch: s.branch,
+      difficulty: s.difficulty,
+      daily: dailyRef.current,
+      initialSeed: s.initialSeed,
+      rngSeed: s.rngSeed,
+      roundsSurvived: s.roundsSurvived,
+      bloodCurrency: s.bloodCurrency,
+      player: { health: s.player.health, maxHealth: s.player.maxHealth, items: [...s.player.items] },
+      dealer: { health: s.dealer.health, maxHealth: s.dealer.maxHealth, items: [...s.dealer.items] },
+      chambers: s.chambers.map((c) => ({ ...c })),
+      currentChamberIndex: s.currentChamberIndex,
+      turn: s.gameState === 'DEALER_TURN' ? 'dealer' : 'player',
+      doubleDamageActive: s.doubleDamageActive,
+      playerHalveNextHit: s.playerHalveNextHit,
+      dealerHalveNextHit: s.dealerHalveNextHit,
+      playerDamageReductionMs: remainingMs(s.playerDamageReductionEnd),
+      dealerDamageReductionMs: remainingMs(s.dealerDamageReductionEnd),
+      retaliationActive: s.retaliationActive,
+      dealerKnownShell: dealerKnownShellRef.current,
+      dialogue: dialogue.snapshot(),
+      tally: { ...tally, items: { ...tally.items } },
+    };
+    writeSave(match, coreVersion);
+  };
+
+  /**
+   * Resumes the saved match at the table, at the start of the turn it was saved on (no club walk, nothing
+   * mid-animation). Returns false (and leaves the save discarded) when it is missing or incompatible.
+   */
+  const resumeMatch = async (): Promise<boolean> => {
+    if (!(await initCore())) return false;
+    const loaded = loadSave(coreVersion);
+    if (loaded.status !== 'ok') return false;
+    const m = loaded.save.match;
+    playStartAudio();
+    const now = Date.now();
+    stateRef.current = { ...stateRef.current, initialSeed: m.initialSeed, rngSeed: m.rngSeed };
+    dailyRef.current = m.daily;
+    // Play time continues from where it stopped: shift the start so `now - startedAt` excludes the time away.
+    const elapsed = Math.max(0, loaded.save.savedAt - m.tally.startedAt);
+    tallyRef.current = { ...m.tally, items: { ...m.tally.items }, startedAt: now - elapsed };
+    reseedGameDialogue(dialogue, m.initialSeed);
+    if (m.dialogue) dialogue.restore(m.dialogue as Parameters<typeof dialogue.restore>[0]);
+    dealerItemsUsedThisTurnRef.current = 0;
+    dealerKnownShellRef.current = m.dealerKnownShell;
+    cylinderEmptyRef.current = false;
+    startAmbientDrone();
+    clearDialogue();
+    updateState({
+      difficulty: m.difficulty,
+      branch: m.branch,
+      gameState: 'LOADING',
+      chambers: m.chambers,
+      currentChamberIndex: m.currentChamberIndex,
+      player: m.player,
+      dealer: m.dealer,
+      bloodLevel: 0,
+      roundsSurvived: m.roundsSurvived,
+      bloodCurrency: m.bloodCurrency,
+      matchRound: m.tally.rounds,
+      doubleDamageActive: m.doubleDamageActive,
+      retaliationActive: m.retaliationActive,
+      playerHalveNextHit: m.playerHalveNextHit,
+      dealerHalveNextHit: m.dealerHalveNextHit,
+      playerDamageReductionEnd: m.playerDamageReductionMs ? now + m.playerDamageReductionMs : null,
+      dealerDamageReductionEnd: m.dealerDamageReductionMs ? now + m.dealerDamageReductionMs : null,
+      shooter: null,
+      target: null,
+      activeItemType: null,
+      activeItemUser: null,
+    });
+    await wait(2200);
+    if (stateRef.current.gameState !== 'LOADING') return true;
+    if (m.turn === 'player') playerTurnSinceRef.current = Date.now();
+    updateState({ gameState: m.turn === 'player' ? 'PLAYER_TURN' : 'DEALER_TURN' });
+    return true;
+  };
+
   const completeEscape = useCallback(() => {
+    recordMatchEnd(true);
     stopAmbientDrone();
     clearDialogue();
     if (stateRef.current.branch === 'REVAMPED') {
@@ -434,6 +693,7 @@ export const useGameState = (isPaused: boolean = false) => {
   }, [clearDialogue, updateState]);
 
   const failEscape = useCallback(() => {
+    recordMatchEnd(false);
     stopAmbientDrone();
     clearDialogue();
     updateState({
@@ -459,14 +719,15 @@ export const useGameState = (isPaused: boolean = false) => {
     if (s.player.health <= 0 || s.dealer.health <= 0) {
       stopAmbientDrone();
       const isPlayerWin = s.player.health > 0 && s.dealer.health <= 0;
-      speakLine(
-        'THE DEALER',
-        pickDialogue(
-          isPlayerWin ? ROULETTE_DIALOGUE.DEALER_DYING : ROULETTE_DIALOGUE.PLAYER_DYING,
-          lastSpokenTextRef.current
-        ),
+      // The duel is decided: the checkpoint must not offer it again. A death is a recorded loss now;
+      // a win is recorded when the getaway ends (completeEscape / failEscape).
+      clearSave();
+      if (!isPlayerWin) recordMatchEnd(false);
+      sayEvent(
+        { type: 'DYING', actor: isPlayerWin ? 'dealer' : 'player' },
         {
-          autoClearMs: 0,
+          force: true,
+          sticky: true,
           patch: {
             gameState: 'GAME_OVER',
             roundsSurvived: isPlayerWin ? s.roundsSurvived + 1 : s.roundsSurvived,
@@ -486,19 +747,17 @@ export const useGameState = (isPaused: boolean = false) => {
           updateState({
             gameState: 'ESCAPING',
           });
+          sayEvent({ type: 'VICTORY', actor: 'player' }, { minCooldownMs: 0 });
         }
       }
       return true;
     }
     
-    if (s.chambers.every(c => c.isSpent)) {
-      maybeSpeak(
-        0.52,
-        'THE DEALER',
-        ROULETTE_DIALOGUE.CYLINDER_EMPTY,
+    if (cylinderEmptyRef.current) {
+      sayEvent(
+        { type: 'CYLINDER_EMPTY' },
         {
           minCooldownMs: 2500,
-          autoClearMs: 3200,
           patch: { gameState: 'ROUND_OVER' },
         }
       );
@@ -512,36 +771,26 @@ export const useGameState = (isPaused: boolean = false) => {
   const advanceChamber = () => {
     dealerKnownShellRef.current = null;
     updateState({
-      currentChamberIndex: (stateRef.current.currentChamberIndex + 1) % CYLINDER_SIZE
+      currentChamberIndex: (stateRef.current.currentChamberIndex + 1) % Math.max(1, stateRef.current.chambers.length)
     });
   };
 
   const passTurn = (currentTurn: 'player' | 'dealer') => {
     dealerItemsUsedThisTurnRef.current = 0;
-    const s = stateRef.current;
-    const isClassic = s.branch === 'CLASSIC';
-    const tenseMoment = s.retaliationActive || s.player.health <= 40 || s.dealer.health <= 40;
-    const speakChance = tenseMoment ? 0.38 : 0.22;
-
     if (currentTurn === 'player') {
-      maybeSpeak(
-        speakChance,
-        'THE DEALER',
-        ROULETTE_DIALOGUE.DEALER_TURN,
+      sayEvent(
+        { type: 'DEALER_TURN', actor: 'dealer' },
         {
           minCooldownMs: 4200,
-          autoClearMs: 3500,
           patch: { gameState: 'DEALER_TURN' },
         }
       );
     } else {
-      maybeSpeak(
-        speakChance,
-        'THE DEALER',
-        isClassic ? ROULETTE_DIALOGUE.PLAYER_TURN_CLASSIC : ROULETTE_DIALOGUE.PLAYER_TURN,
+      playerTurnSinceRef.current = Date.now();
+      sayEvent(
+        { type: 'PLAYER_TURN', actor: 'player' },
         {
           minCooldownMs: 4200,
-          autoClearMs: 3600,
           patch: { gameState: 'PLAYER_TURN' },
         }
       );
@@ -550,8 +799,32 @@ export const useGameState = (isPaused: boolean = false) => {
 
   const fireGun = async (target: 'player' | 'dealer', shooter: 'player' | 'dealer') => {
     const sInit = stateRef.current;
-    const isClassic = sInit.branch === 'CLASSIC';
-    const effectiveTarget = isClassic ? shooter : target;
+
+    // The Rust core decides what the shot does; animation, audio and speech
+    // below only play it back on the existing schedule.
+    let result: ReturnType<typeof resolveCoreShot>;
+    try {
+      result = resolveCoreShot({
+        branch: sInit.branch,
+        difficulty: sInit.difficulty,
+        chambers: sInit.chambers,
+        currentChamberIndex: sInit.currentChamberIndex,
+        player: sInit.player,
+        dealer: sInit.dealer,
+        shooter,
+        target,
+        doubleDamageActive: sInit.doubleDamageActive,
+        playerDamageReductionActive: Boolean(sInit.playerDamageReductionEnd && Date.now() < sInit.playerDamageReductionEnd),
+        dealerDamageReductionActive: Boolean(sInit.dealerDamageReductionEnd && Date.now() < sInit.dealerDamageReductionEnd),
+        playerHalveNextHit: sInit.playerHalveNextHit,
+        dealerHalveNextHit: sInit.dealerHalveNextHit,
+        bloodCurrency: sInit.bloodCurrency,
+      });
+    } catch (error) {
+      reportCoreError(error);
+      return;
+    }
+    const effectiveTarget = result.effectiveTarget;
 
     clearDialogue();
     updateState({ 
@@ -560,69 +833,38 @@ export const useGameState = (isPaused: boolean = false) => {
       target: effectiveTarget,
       ...(shooter === 'dealer' ? { retaliationActive: false } : {})
     });
-    const s = stateRef.current;
-    const chamber = s.chambers[s.currentChamberIndex];
-    
+    sayEvent(
+      { type: 'AIM', actor: shooter, target: effectiveTarget },
+      { minCooldownMs: 0, clearIfSkipped: false }
+    );
+
     await wait(1500);
 
-    // Mark spent after the trigger pull delay when the round is actually fired
     const updatedState = stateRef.current;
-    const newChambers = [...updatedState.chambers];
-    newChambers[updatedState.currentChamberIndex] = { ...chamber, isSpent: true, isEjected: false };
-    updateState({ chambers: newChambers });
+    cylinderEmptyRef.current = result.cylinderEmpty;
+    if (tallyRef.current) {
+      tallyShot(tallyRef.current, {
+        shooter,
+        target: effectiveTarget,
+        live: result.chamberWasLive,
+        bloodGain: result.bloodCurrency - sInit.bloodCurrency,
+      });
+    }
+    const shotPatch: Partial<CoreState> = {
+      chambers: result.chambers,
+      player: result.player,
+      dealer: result.dealer,
+      bloodCurrency: result.bloodCurrency,
+      doubleDamageActive: result.doubleDamageActive,
+      playerHalveNextHit: result.playerHalveNextHit,
+      dealerHalveNextHit: result.dealerHalveNextHit,
+    };
 
-    if (chamber.isLive) {
+    if (result.chamberWasLive) {
       playGunshot();
       vibrateGamepad(effectiveTarget === 'player' ? 'strong' : 'burst');
       void wait(150).then(() => playBloodSplatter());
-      updateState({ message: "", bloodLevel: 100 });
-      
-      let damage = isClassic
-        ? (effectiveTarget === 'player' ? getClassicSelfDamage(updatedState.difficulty) : DAMAGE_PER_SHOT)
-        : (effectiveTarget === shooter ? (DAMAGE_PER_SHOT * 2) : DAMAGE_PER_SHOT);
-      
-      const wasDouble = updatedState.doubleDamageActive === shooter;
-      if (updatedState.doubleDamageActive) {
-          if (wasDouble) {
-            damage *= 2;
-          }
-          updateState({ doubleDamageActive: null }); // clear buff
-      }
-      
-      let damageReduction = 0;
-      if (effectiveTarget === 'player' && updatedState.playerDamageReductionEnd && Date.now() < updatedState.playerDamageReductionEnd) {
-          damageReduction = 30;
-      } else if (effectiveTarget === 'dealer' && updatedState.dealerDamageReductionEnd && Date.now() < updatedState.dealerDamageReductionEnd) {
-          damageReduction = 30;
-      }
-      
-      damage = Math.max(0, damage - damageReduction);
-
-      if (effectiveTarget === 'player') {
-        const p = updatedState.player;
-        // On Nightmare, prevent the Dealer from one-shotting an uninjured player (> 35 HP) even with 2x buffs
-        if (
-          updatedState.difficulty === 'NIGHTMARE' &&
-          !isClassic &&
-          shooter === 'dealer' &&
-          p.health > DAMAGE_PER_SHOT &&
-          damage >= p.health
-        ) {
-          damage = p.health - 5;
-        }
-        const remainingHp = Math.max(0, p.health - damage);
-        updateState({
-          player: { ...p, health: remainingHp },
-          bloodCurrency: (isClassic && remainingHp > 0) ? updatedState.bloodCurrency + 10 : updatedState.bloodCurrency
-        });
-      } else {
-        const d = updatedState.dealer;
-        const bloodGain = shooter === 'player' ? (wasDouble ? 40 : 25) : (isClassic ? 25 : 0);
-        updateState({ 
-            dealer: { ...d, health: Math.max(0, d.health - damage) },
-            bloodCurrency: updatedState.bloodCurrency + bloodGain 
-        });
-      }
+      updateState({ ...shotPatch, message: "", bloodLevel: 100 });
       
       void wait(500).then(() => updateState({ bloodLevel: 0 }));
       
@@ -630,20 +872,29 @@ export const useGameState = (isPaused: boolean = false) => {
       const isDeadlyToDealer = effectiveTarget === 'dealer' && stateRef.current.dealer.health <= 0;
 
       if (!isDeadlyToPlayer && !isDeadlyToDealer) {
-        const isLowPlayerHp = effectiveTarget === 'player' && stateRef.current.player.health <= 45;
-        maybeSpeak(
-          isLowPlayerHp ? 0.85 : 0.65,
-          'THE DEALER',
-          effectiveTarget === 'dealer'
-            ? ROULETTE_DIALOGUE.LIVE_HIT_DEALER_SURVIVES
-            : (isLowPlayerHp
-                ? ROULETTE_DIALOGUE.PLAYER_LOW_HP_MOCK
-                : ROULETTE_DIALOGUE.LIVE_HIT_PLAYER_SURVIVES),
-          {
-            minCooldownMs: 1400,
-            autoClearMs: 4200,
-          }
-        );
+        const hitCtx = buildDialogueContext({ chambers: result.chambers, player: result.player, dealer: result.dealer });
+        const selfShot = shooter === effectiveTarget;
+        const shotEvent: DialogueEvent = {
+          type: selfShot ? 'LIVE_HIT_SELF' : 'LIVE_HIT_OTHER',
+          actor: shooter,
+          target: effectiveTarget,
+          damage: result.damage,
+        };
+        // Record the shot (streaks, mood), then react to the most specific thing that happened.
+        dialogue.observe(shotEvent, hitCtx);
+        const tourniquetAbsorbed = effectiveTarget === 'player'
+          ? sInit.playerHalveNextHit && !result.playerHalveNextHit
+          : sInit.dealerHalveNextHit && !result.dealerHalveNextHit;
+        const victimState = effectiveTarget === 'player' ? result.player : result.dealer;
+        const victimLow = victimState.health / Math.max(1, victimState.maxHealth) <= 0.35;
+        let reaction: DialogueEvent = shotEvent;
+        if (tourniquetAbsorbed) {
+          reaction = { type: 'TOURNIQUET_ABSORBED', actor: effectiveTarget, target: effectiveTarget, damage: result.damage };
+          dialogue.observe(reaction, hitCtx);
+        } else if (victimLow) {
+          reaction = { type: 'LOW_HP', actor: effectiveTarget, target: effectiveTarget, damage: result.damage };
+        }
+        sayEvent(reaction, { minCooldownMs: 600, skipObserve: true, ctx: hitCtx });
       }
 
       await wait((isDeadlyToPlayer || isDeadlyToDealer) ? 300 : 1200);
@@ -656,69 +907,36 @@ export const useGameState = (isPaused: boolean = false) => {
       playEmptyClick();
       vibrateGamepad('weak');
 
-      if (updatedState.doubleDamageActive) {
-        updateState({ doubleDamageActive: null });
-      }
+      const blankPatch: Partial<CoreState> = {
+        ...shotPatch,
+        retaliationActive: result.retaliationActive || updatedState.retaliationActive,
+      };
 
-      if (!isClassic && shooter === 'player' && effectiveTarget === 'dealer') {
-        maybeSpeak(
-          0.62,
-          'THE DEALER',
-          ROULETTE_DIALOGUE.BLANK_PLAYER_AT_DEALER,
-          {
-            minCooldownMs: 1800,
-            autoClearMs: 3800,
-            patch: { retaliationActive: true },
-          }
-        );
-      } else if (isClassic) {
-        maybeSpeak(
-          0.32,
-          shooter === 'player' ? 'YOU' : 'THE DEALER',
-          shooter === 'player'
-            ? ROULETTE_DIALOGUE.BLANK_SELF_SURVIVED_PLAYER
-            : ROULETTE_DIALOGUE.BLANK_SELF_SURVIVED_DEALER,
-          {
-            minCooldownMs: 2600,
-            autoClearMs: 3400,
-            patch: {
-              bloodCurrency: shooter === 'player' ? updatedState.bloodCurrency + 10 : updatedState.bloodCurrency,
-            },
-          }
-        );
-      } else {
-        maybeSpeak(
-          0.32,
-          shooter === 'player' ? 'YOU' : 'THE DEALER',
-          shooter === 'player'
-            ? ROULETTE_DIALOGUE.BLANK_SELF_SURVIVED_PLAYER
-            : ROULETTE_DIALOGUE.BLANK_SELF_SURVIVED_DEALER,
-          {
-            minCooldownMs: 2600,
-            autoClearMs: 3400,
-            patch: {
-              bloodCurrency: shooter === 'player' ? updatedState.bloodCurrency + 5 : updatedState.bloodCurrency,
-            },
-          }
-        );
-      }
+      const blankSelf = shooter === effectiveTarget;
+      sayEvent(
+        {
+          type: blankSelf ? 'BLANK_ON_SELF' : 'BLANK_ON_OTHER',
+          actor: shooter,
+          target: effectiveTarget,
+        },
+        {
+          minCooldownMs: 600,
+          patch: blankPatch,
+          ctx: buildDialogueContext({ chambers: result.chambers, player: result.player, dealer: result.dealer }),
+        }
+      );
 
       await wait(1150);
       
       advanceChamber();
       if (await checkRoundOver()) return;
       
-      if (!isClassic && effectiveTarget === shooter) {
-        maybeSpeak(
-          0.26,
-          'THE DEALER',
-          shooter === 'player'
-            ? ROULETTE_DIALOGUE.PLAYER_CONTINUE_SELF
-            : ROULETTE_DIALOGUE.DEALER_CONTINUE_SELF,
+      if (result.retainsTurn) {
+        if (shooter === 'player') playerTurnSinceRef.current = Date.now();
+        sayEvent(
+          { type: 'CONTINUE_TURN', actor: shooter },
           {
             minCooldownMs: 4200,
-            autoClearMs: 3500,
-            clearIfSkipped: false,
             patch: { gameState: shooter === 'player' ? 'PLAYER_TURN' : 'DEALER_TURN' },
           }
         );
@@ -735,6 +953,32 @@ export const useGameState = (isPaused: boolean = false) => {
     if (!requestedItem) return;
     if (sInit.branch === 'CLASSIC' && requestedItem === 'SCALPEL') return;
 
+    // The Rust core applies the item (and removes it from the inventory).
+    // Its effects are shown after the use animation delay below.
+    let res: ReturnType<typeof resolveCoreItem>;
+    try {
+      res = resolveCoreItem({
+        branch: sInit.branch,
+        chambers: sInit.chambers,
+        currentChamberIndex: sInit.currentChamberIndex,
+        player: sInit.player,
+        dealer: sInit.dealer,
+        user,
+        itemIndex,
+        doubleDamageActive: sInit.doubleDamageActive,
+        playerDamageReductionEnd: sInit.playerDamageReductionEnd,
+        dealerDamageReductionEnd: sInit.dealerDamageReductionEnd,
+        playerHalveNextHit: sInit.playerHalveNextHit,
+        dealerHalveNextHit: sInit.dealerHalveNextHit,
+        nowMs: Date.now(),
+      });
+    } catch (error) {
+      reportCoreError(error);
+      return;
+    }
+    const item = res.item;
+    if (tallyRef.current) tallyItem(tallyRef.current, user, item);
+
     updateState({
       gameState: 'ITEM_USE',
       activeItemType: requestedItem,
@@ -743,78 +987,19 @@ export const useGameState = (isPaused: boolean = false) => {
     playItemSound();
     
     const s = stateRef.current;
-    const currentState = user === 'player' ? s.player : s.dealer;
-    const item = currentState.items[itemIndex];
-    if (!item) return;
-    
-    // remove item
-    const newItems = [...currentState.items];
-    newItems.splice(itemIndex, 1);
-    
+    const resUser = user === 'player' ? res.player : res.dealer;
     if (user === 'player') {
-      updateState({ player: { ...s.player, items: newItems } });
+      updateState({ player: { ...s.player, items: resUser.items } });
     } else {
-       dealerItemsUsedThisTurnRef.current += 1;
-       updateState({ dealer: { ...s.dealer, items: newItems } });
+      dealerItemsUsedThisTurnRef.current += 1;
+      updateState({ dealer: { ...s.dealer, items: resUser.items } });
     }
 
-    const itemIntroLines: Record<ItemType, { player: string; dealer: string }> = {
-      MIRROR: {
-        player: "Let's see what's sitting under the hammer.",
-        dealer: "Watch close, idiot. Let me check what's hiding in here.",
-      },
-      PLIERS: {
-        player: "Prying this round out by hand.",
-        dealer: "Tossing this junk aside before it wastes my time.",
-      },
-      WHISKEY: {
-        player: "Need a burn to dull the shaking.",
-        dealer: "Top-shelf rotgut. Cheers to your funeral.",
-      },
-      TOURNIQUET: {
-        player: "Cinched tight. Won't bleed out on this chair.",
-        dealer: "Strapping down so I can keep beating you into the floor.",
-      },
-      PENTAGRAM: {
-        player: "If I bleed, we trade what's left.",
-        dealer: "Let's trade pulses, moron. Watch your gauge drop.",
-      },
-      CIGARETTE: {
-        player: "Give me a drag. Keep my wrist steady.",
-        dealer: "Nicotine keeps me sharp while you fall apart.",
-      },
-      SCALPEL: {
-        player: "Shortening the barrel. No missing at this range.",
-        dealer: "Taking off the front end. Twice the hole in your chest.",
-      },
-      DEFIBRILLATOR: {
-        player: "Jolt the heart back into rhythm.",
-        dealer: "A little copper juice. You didn't think I'd drop that easy, did you?",
-      },
-      MEDKIT: {
-        player: "Patching this up. I'm walking out of here.",
-        dealer: "Good as new. Now look at how bloody your side of the table is.",
-      },
-      SYRINGE: {
-        player: "Adrenaline straight into the chest.",
-        dealer: "Quick hit in the ribs—stay tuned, dead man.",
-      },
-      RAZORBLADE: {
-        player: "Steel and blood. Let's turn the odds hot.",
-        dealer: "A little crimson tax to spice up your next chamber.",
-      },
-    };
-
-    const speakerLabel = user === 'player' ? 'YOU' : 'THE DEALER';
-    const intro = itemIntroLines[item];
-    const introChance = (item === 'RAZORBLADE' || item === 'PENTAGRAM') ? 0.42 : 0.18;
-    maybeSpeak(
-      introChance,
-      speakerLabel,
-      [user === 'player' ? intro.player : intro.dealer],
+    sayEvent(
+      { type: 'ITEM_USED', actor: user, item },
       {
         minCooldownMs: 4200,
-        autoClearMs: 2600,
+        chance: (item === 'RAZORBLADE' || item === 'PENTAGRAM') ? 0.45 : undefined,
       }
     );
     
@@ -822,203 +1007,122 @@ export const useGameState = (isPaused: boolean = false) => {
     
     const s2 = stateRef.current;
     const chamber = s2.chambers[s2.currentChamberIndex];
+
+    // Apply the core's outcome. The razorblade's chamber change is revealed
+    // after its blood animation, so it is deferred below.
+    const effectPatch: Partial<CoreState> = {
+      currentChamberIndex: res.currentChamberIndex,
+      player: res.player,
+      dealer: res.dealer,
+      playerDamageReductionEnd: res.playerDamageReductionEnd,
+      dealerDamageReductionEnd: res.dealerDamageReductionEnd,
+      playerHalveNextHit: res.playerHalveNextHit,
+      dealerHalveNextHit: res.dealerHalveNextHit,
+    };
+    if (item === 'RAZORBLADE') {
+      updateState({ ...effectPatch, doubleDamageActive: s2.doubleDamageActive, bloodLevel: user === 'player' ? 180 : s2.bloodLevel });
+    } else {
+      updateState({ ...effectPatch, chambers: res.chambers, doubleDamageActive: res.doubleDamageActive });
+    }
+    cylinderEmptyRef.current = res.cylinderEmpty;
+    if (item === 'PLIERS') dealerKnownShellRef.current = null;
+    if (user === 'dealer' && res.dealerKnownShell !== null) {
+      dealerKnownShellRef.current = res.dealerKnownShell;
+    }
     
     let waitTime = 2200;
-    
-    switch (item) {
-      case 'MIRROR':
-        if (s2.branch === 'CLASSIC') {
-          let upcomingBlankIdx = -1;
-          for (let off = 1; off < CYLINDER_SIZE; off++) {
-            const idx = (s2.currentChamberIndex + off) % CYLINDER_SIZE;
-            if (!s2.chambers[idx].isSpent && !s2.chambers[idx].isLive) {
-              upcomingBlankIdx = idx;
-              break;
-            }
-          }
+    const resultCtx = () => buildDialogueContext({ chambers: res.chambers, player: res.player, dealer: res.dealer });
+    // After-effect remark. Player-side mirror/pliers/razor results carry information, so they always speak.
+    const remark = (
+      variant: string | undefined,
+      options: { chance?: number; force?: boolean; minCooldownMs?: number }
+    ) => {
+      sayEvent(
+        { type: 'ITEM_RESULT', actor: user, item, variant },
+        { clearIfSkipped: false, ctx: resultCtx(), ...options }
+      );
+    };
 
-          if (upcomingBlankIdx !== -1) {
-            const mirroredChambers = [...s2.chambers];
-            mirroredChambers[upcomingBlankIdx] = { ...mirroredChambers[upcomingBlankIdx], isLive: true };
-            if (user === 'dealer') dealerKnownShellRef.current = chamber.isLive;
-            updateState({ chambers: mirroredChambers });
-            if (user === 'player') {
-              speakLine(
-                'YOU',
-                chamber.isLive
-                  ? "Live round under the hammer... glass just turned another chamber hot."
-                  : "Current chamber's blank, and the glass turned an upcoming one live.",
-                { autoClearMs: 5000 }
-              );
+    switch (item) {
+      case 'MIRROR': {
+        // Only the player's own mirror speaks the truth; the Dealer's stays vague.
+        let variant: string | undefined;
+        if (user === 'player') {
+          if (s2.branch === 'CLASSIC') {
+            const flippedIdx = res.chambers.findIndex((c, i) => c.isLive && !s2.chambers[i].isLive);
+            if (flippedIdx !== -1 && flippedIdx !== s2.currentChamberIndex) {
+              variant = chamber.isLive ? 'flipOtherLive' : 'flipOtherBlank';
+            } else if (flippedIdx === s2.currentChamberIndex) {
+              variant = 'flipCurrent';
             } else {
-              maybeSpeak(0.55, 'THE DEALER', ["Glass shifted in my favor. Another blank down the wheel just turned live."], { minCooldownMs: 2500, autoClearMs: 3600, clearIfSkipped: false });
-            }
-          } else if (!chamber.isSpent && !chamber.isLive) {
-            const mirroredChambers = [...s2.chambers];
-            mirroredChambers[s2.currentChamberIndex] = { ...chamber, isLive: true };
-            if (user === 'dealer') dealerKnownShellRef.current = true;
-            updateState({ chambers: mirroredChambers });
-            if (user === 'player') {
-              speakLine('YOU', "Damn glass warped the last blank into a live round.", { autoClearMs: 5000 });
-            } else {
-              maybeSpeak(0.55, 'THE DEALER', ["Final blank just turned hot in the glass."], { minCooldownMs: 2500, autoClearMs: 3600, clearIfSkipped: false });
+              variant = 'allLive';
             }
           } else {
-            if (user === 'dealer') dealerKnownShellRef.current = chamber.isLive;
-            if (user === 'player') {
-              speakLine('YOU', "Every round left in this cylinder is already live.", { autoClearMs: 5000 });
-            } else {
-              maybeSpeak(0.5, 'THE DEALER', ["All brass left inside. Just how I like it."], { minCooldownMs: 2500, autoClearMs: 3400, clearIfSkipped: false });
-            }
+            variant = chamber.isLive ? 'live' : 'blank';
           }
-        } else if (user === 'player') {
-            speakLine(
-              'YOU',
-              chamber.isLive
-                ? "Crimson primer staring back. Next round is live."
-                : "Empty air under the pin. This one's a blank.",
-              { autoClearMs: 5000 }
-            );
-        } else {
-            dealerKnownShellRef.current = chamber.isLive;
-            maybeSpeak(0.55, 'THE DEALER', ["Interesting... now I know exactly what's waiting."], { minCooldownMs: 2500, autoClearMs: 3400, clearIfSkipped: false });
         }
+        remark(variant, user === 'player'
+          ? { force: true }
+          : { chance: 0.55, minCooldownMs: 2500 });
         break;
+      }
       case 'PLIERS':
-        const newChambers = [...s2.chambers];
-        newChambers[s2.currentChamberIndex] = { ...chamber, isSpent: true, isEjected: true };
-        updateState({ chambers: newChambers });
-        advanceChamber();
-        maybeSpeak(
-          0.35,
-          speakerLabel,
-          [
-            chamber.isLive
-              ? (user === 'player' ? "Live copper hit the wood. That could've ended it." : "Live shell out on the table. Saves a mess.")
-              : (user === 'player' ? "Just a dead blank ejected." : "Wasted brass. Empty blank.")
-          ],
-          { minCooldownMs: 3200, autoClearMs: 3200, clearIfSkipped: false }
-        );
-        
-        if (user === 'player') {
-             updateState({ player: { ...s2.player, health: Math.max(1, s2.player.health - 5) } });
-        } else {
-             updateState({ dealer: { ...s2.dealer, health: Math.max(1, s2.dealer.health - 5) } });
-        }
+        remark(chamber.isLive ? 'live' : 'blank', { chance: 0.45, minCooldownMs: 3200 });
         break;
       case 'WHISKEY':
-        if (user === 'player') {
-             updateState({ player: { ...s2.player, health: Math.min(s2.player.maxHealth, s2.player.health + 20) } });
-        } else {
-             updateState({ dealer: { ...s2.dealer, health: Math.min(s2.dealer.maxHealth, s2.dealer.health + 20) } });
-        }
-        maybeSpeak(0.24, speakerLabel, [user === 'player' ? "Burns going down, steadies the ribs." : "Takes the sting right out."], { minCooldownMs: 3600, autoClearMs: 2800, clearIfSkipped: false });
-        break;
       case 'TOURNIQUET':
-         if (user === 'player') {
-             updateState({ player: { ...s2.player, maxHealth: s2.player.maxHealth + 1 } });
-         } else {
-             updateState({ dealer: { ...s2.dealer, maxHealth: s2.dealer.maxHealth + 1 } });
-         }
-         maybeSpeak(0.24, speakerLabel, [user === 'player' ? "Locked tight. Ready for the kick." : "Strapped and braced."], { minCooldownMs: 3600, autoClearMs: 2800, clearIfSkipped: false });
-         break;
+        remark(undefined, { chance: 0.26, minCooldownMs: 3600 });
+        break;
       case 'PENTAGRAM':
-         updateState({ 
-             player: { ...s2.player, health: s2.dealer.health },
-             dealer: { ...s2.dealer, health: s2.player.health },
-         });
-         maybeSpeak(0.55, speakerLabel, [user === 'player' ? "What's yours is mine now. Check the gauge." : "Our blood just changed hands."], { minCooldownMs: 2400, autoClearMs: 3400, clearIfSkipped: false });
-         break;
+        remark(undefined, { chance: 0.55, minCooldownMs: 2400 });
+        break;
       case 'CIGARETTE':
-         const reductionEnd = Date.now() + 20000;
-         if (user === 'player') {
-             updateState({ playerDamageReductionEnd: reductionEnd });
-             maybeSpeak(0.26, 'YOU', ["Smoke hits deep. Nerves aren't shaking anymore."], { minCooldownMs: 3600, autoClearMs: 3200, clearIfSkipped: false });
-         } else {
-             updateState({ dealerDamageReductionEnd: reductionEnd });
-             maybeSpeak(0.26, 'THE DEALER', ["Breathe it in. Won't flinch on the next shot."], { minCooldownMs: 3600, autoClearMs: 3200, clearIfSkipped: false });
-         }
-         waitTime = 3600;
-         break;
+        remark(undefined, { chance: 0.28, minCooldownMs: 3600 });
+        waitTime = 3600;
+        break;
       case 'SCALPEL':
-         updateState({ doubleDamageActive: user });
-         maybeSpeak(0.36, speakerLabel, [user === 'player' ? "Sawn flush. Next live round tears double." : "Shorter barrel. Nowhere for you to duck."], { minCooldownMs: 3200, autoClearMs: 3200, clearIfSkipped: false });
-         waitTime = 3800;
-         break;
+        remark(undefined, { chance: 0.38, minCooldownMs: 3200 });
+        waitTime = 3800;
+        break;
       case 'DEFIBRILLATOR':
-         if (user === 'player') {
-             updateState({ player: { ...s2.player, health: Math.min(s2.player.maxHealth - 10, s2.player.health + 40), maxHealth: Math.max(10, s2.player.maxHealth - 10) } });
-         } else {
-             updateState({ dealer: { ...s2.dealer, health: Math.min(s2.dealer.maxHealth - 10, s2.dealer.health + 40), maxHealth: Math.max(10, s2.dealer.maxHealth - 10) } });
-         }
-         maybeSpeak(0.32, speakerLabel, [user === 'player' ? "Chest feels scorched, but I'm still awake." : "Burns like wire, keeps the pulse running."], { minCooldownMs: 3200, autoClearMs: 3000, clearIfSkipped: false });
-         break;
-      case 'MEDKIT':
-         if (user === 'player') {
-             updateState({ player: { ...s2.player, health: s2.player.maxHealth } });
-         } else {
-             updateState({ dealer: { ...s2.dealer, health: s2.dealer.maxHealth } });
-         }
-         maybeSpeak(0.34, speakerLabel, [user === 'player' ? "Wounds sealed. Back on even footing." : "Cleaned up. Ready to finish this."], { minCooldownMs: 3200, autoClearMs: 3400, clearIfSkipped: false });
-         waitTime = 5650;
-         break;
       case 'SYRINGE':
-         if (user === 'player') {
-             updateState({ player: { ...s2.player, health: Math.min(s2.player.maxHealth, s2.player.health + 50) } });
-         } else {
-             updateState({ dealer: { ...s2.dealer, health: Math.min(s2.dealer.maxHealth, s2.dealer.health + 50) } });
-         }
-         maybeSpeak(0.32, speakerLabel, [user === 'player' ? "Pulse hammering hard. Back in it." : "That woke the blood right back up."], { minCooldownMs: 3200, autoClearMs: 3000, clearIfSkipped: false });
-         break;
-      case 'RAZORBLADE':
-         let newHealth = user === 'player' ? s2.player.health - 10 : s2.dealer.health - 10;
-         newHealth = Math.max(1, newHealth);
-         
-         if (user === 'player') {
-             updateState({
-               player: { ...s2.player, health: newHealth },
-               bloodLevel: 180,
-             });
-             maybeSpeak(0.45, 'YOU', ["Stings like hell... drip it straight onto the brass."], { minCooldownMs: 2600, autoClearMs: 3000, clearIfSkipped: false });
-             vibrateGamepad('jolt', { duration: 400 });
-         } else {
-             updateState({ dealer: { ...s2.dealer, health: newHealth } });
-             maybeSpeak(0.45, 'THE DEALER', ["Let's feed the iron a little red."], { minCooldownMs: 2600, autoClearMs: 3000, clearIfSkipped: false });
-         }
-         
-         const bladeChambers = [...s2.chambers];
-         const rChamber = bladeChambers[s2.currentChamberIndex];
-         
-         void wait(50).then(() => { playBloodSplatter(); if (user === 'player') vibrateGamepad('burst'); });
-         void wait(150).then(() => { playEmptyClick(); if (user === 'player') vibrateGamepad('click'); });
-         void wait(250).then(() => { playBloodSplatter(); if (user === 'player') vibrateGamepad('strong'); });
-         
-         await wait(1000);
-         
-         if (rChamber.isLive) {
-             if (user === 'dealer') dealerKnownShellRef.current = true;
-             updateState({ doubleDamageActive: user });
-             maybeSpeak(0.55, speakerLabel, [user === 'player' ? "Already live—now it'll blow twice as hard." : "Already live. Double damage on this pull."], { minCooldownMs: 2400, autoClearMs: 3400, clearIfSkipped: false });
-         } else {
-             bladeChambers[s2.currentChamberIndex] = { ...rChamber, isLive: true };
-             if (user === 'dealer') dealerKnownShellRef.current = true;
-             updateState({ chambers: bladeChambers });
-             maybeSpeak(0.55, speakerLabel, [user === 'player' ? "Blood sealed the primer. That blank's live now." : "That blank just turned live."], { minCooldownMs: 2400, autoClearMs: 3400, clearIfSkipped: false });
-         }
-         void wait(1500).then(() => updateState({ bloodLevel: 0 }));
-         break;
+        remark(undefined, { chance: 0.34, minCooldownMs: 3200 });
+        break;
+      case 'MEDKIT':
+        remark(undefined, { chance: 0.36, minCooldownMs: 3200 });
+        waitTime = 5650;
+        break;
+      case 'RAZORBLADE': {
+        remark('cut', { chance: 0.45, minCooldownMs: 2600 });
+        if (user === 'player') vibrateGamepad('jolt', { duration: 400 });
+
+        void wait(50).then(() => { playBloodSplatter(); if (user === 'player') vibrateGamepad('burst'); });
+        void wait(150).then(() => { playEmptyClick(); if (user === 'player') vibrateGamepad('click'); });
+        void wait(250).then(() => { playBloodSplatter(); if (user === 'player') vibrateGamepad('strong'); });
+
+        await wait(1000);
+
+        updateState({ chambers: res.chambers, doubleDamageActive: res.doubleDamageActive });
+        remark(chamber.isLive ? 'live' : 'blank', { chance: 0.6, minCooldownMs: 2400 });
+        void wait(1500).then(() => updateState({ bloodLevel: 0 }));
+        break;
+      }
     }
     
     await wait(waitTime);
 
-    maybeSpeak(
-      0.16,
-      'THE DEALER',
-      user === 'player' ? ROULETTE_DIALOGUE.ITEM_FINISH_TAUNT : ROULETTE_DIALOGUE.DEALER_TURN,
+    // Pliers can eject the last shell: the core reports it and the round reloads.
+    if (res.cylinderEmpty) {
+      await checkRoundOver();
+      return;
+    }
+
+    if (user === 'player') playerTurnSinceRef.current = Date.now();
+    sayEvent(
+      { type: 'ITEM_FINISH', actor: user },
       {
         minCooldownMs: 4800,
-        autoClearMs: 3200,
-        clearIfSkipped: !(item === 'MIRROR' && user === 'player'),
+        chance: 0.2,
         patch: {
           gameState: user === 'player' ? 'PLAYER_TURN' : 'DEALER_TURN',
           activeItemType: null,
@@ -1028,6 +1132,13 @@ export const useGameState = (isPaused: boolean = false) => {
     );
   };
 
+  // Checkpoint: the start of every player / Dealer turn (the state is settled, nothing is animating).
+  useEffect(() => {
+    if (state.gameState === 'PLAYER_TURN' || state.gameState === 'DEALER_TURN') saveCheckpoint();
+    // saveCheckpoint only reads refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.gameState]);
+
   // Spontaneous idle hesitation taunt if the player stares at the table too long
   useEffect(() => {
     if (isPaused || state.gameState !== 'PLAYER_TURN') return;
@@ -1035,19 +1146,18 @@ export const useGameState = (isPaused: boolean = false) => {
     const timer = setTimeout(() => {
       if (isPausedRef.current || stateRef.current.gameState !== 'PLAYER_TURN') return;
       if (stateRef.current.message) return;
-      maybeSpeak(
-        0.55,
-        'THE DEALER',
-        ROULETTE_DIALOGUE.PLAYER_IDLE_TAUNT,
+      const since = playerTurnSinceRef.current || Date.now();
+      sayEvent(
+        { type: 'IDLE', actor: 'player' },
         {
           minCooldownMs: 5500,
-          autoClearMs: 4200,
           clearIfSkipped: false,
+          ctx: buildDialogueContext({ hesitationMs: Date.now() - since }),
         }
       );
     }, delayMs);
     return () => clearTimeout(timer);
-  }, [state.gameState, state.turnSequence, isPaused, maybeSpeak]);
+  }, [state.gameState, state.turnSequence, isPaused, sayEvent]);
 
   // Dealer AI effect trigger
   const aiRef = useRef(false);
@@ -1075,13 +1185,10 @@ export const useGameState = (isPaused: boolean = false) => {
         const lCount = currentRef.chambers.filter(c => c.isLive && !c.isSpent).length;
         const bCount = currentRef.chambers.filter(c => !c.isLive && !c.isSpent).length;
 
-        maybeSpeak(
-          0.24,
-          'THE DEALER',
-          ROULETTE_DIALOGUE.DEALER_THINKING,
+        sayEvent(
+          { type: 'DEALER_THINKING', actor: 'dealer' },
           {
             minCooldownMs: 4600,
-            autoClearMs: 2800,
             clearIfSkipped: false,
           }
         );
@@ -1094,24 +1201,52 @@ export const useGameState = (isPaused: boolean = false) => {
         }
 
         const now = Date.now();
-        const decision = decideDealerMove({
-          difficulty: latestRef.difficulty || 'NORMAL',
-          branch: latestRef.branch || 'REVAMPED',
-          dealer: latestRef.dealer,
-          player: latestRef.player,
-          liveCount: lCount,
-          blankCount: bCount,
-          knownCurrentShell: dealerKnownShellRef.current,
-          doubleDamageActive: latestRef.doubleDamageActive,
-          retaliationActive: latestRef.retaliationActive,
-          dealerDamageReductionActive: Boolean(
-            latestRef.dealerDamageReductionEnd && now < latestRef.dealerDamageReductionEnd
-          ),
-          playerDamageReductionActive: Boolean(
-            latestRef.playerDamageReductionEnd && now < latestRef.playerDamageReductionEnd
-          ),
-          itemsUsedThisTurn: dealerItemsUsedThisTurnRef.current,
-        });
+        const dealerReduction = Boolean(latestRef.dealerDamageReductionEnd && now < latestRef.dealerDamageReductionEnd);
+        let decision: { action: 'USE_ITEM'; itemIndex: number } | { action: 'SHOOT'; target: 'player' | 'dealer' };
+        try {
+          if (latestRef.branch === 'CLASSIC') {
+            const [itemRoll, mirrorRoll] = rollUnitFloats(2);
+            decision = decideCoreClassicDealer({
+              difficulty: latestRef.difficulty || 'NORMAL',
+              dealer: latestRef.dealer,
+              player: latestRef.player,
+              liveCount: lCount,
+              blankCount: bCount,
+              knownCurrentShell: dealerKnownShellRef.current,
+              dealerDamageReductionActive: dealerReduction,
+              dealerHalveNextHit: latestRef.dealerHalveNextHit,
+              itemsUsedThisTurn: dealerItemsUsedThisTurnRef.current,
+              itemRoll,
+              mirrorRoll,
+            });
+          } else {
+            const rolls = rollUnitFloats(24);
+            let cursor = 0;
+            decision = decideDealerMove({
+              difficulty: latestRef.difficulty || 'NORMAL',
+              branch: latestRef.branch || 'REVAMPED',
+              dealer: latestRef.dealer,
+              player: latestRef.player,
+              liveCount: lCount,
+              blankCount: bCount,
+              knownCurrentShell: dealerKnownShellRef.current,
+              doubleDamageActive: latestRef.doubleDamageActive,
+              retaliationActive: latestRef.retaliationActive,
+              dealerDamageReductionActive: dealerReduction,
+              playerDamageReductionActive: Boolean(
+                latestRef.playerDamageReductionEnd && now < latestRef.playerDamageReductionEnd
+              ),
+              dealerHalveNextHit: latestRef.dealerHalveNextHit,
+              playerHalveNextHit: latestRef.playerHalveNextHit,
+              itemsUsedThisTurn: dealerItemsUsedThisTurnRef.current,
+              rng: () => (cursor < rolls.length ? rolls[cursor++] : Math.random()),
+            });
+          }
+        } catch (error) {
+          aiRef.current = false;
+          reportCoreError(error);
+          return;
+        }
 
         aiRef.current = false;
         if (
@@ -1140,6 +1275,12 @@ export const useGameState = (isPaused: boolean = false) => {
               bloodCurrency: stateRef.current.bloodCurrency - cost,
               player: { ...p, items: [...p.items, itemType] }
           });
+          sayEvent(
+            { type: 'SHOP', actor: 'player', item: itemType, cost },
+            { minCooldownMs: 3000, clearIfSkipped: false }
+          );
+          // A purchase is a checkpoint too (the shop is only reachable on the player's turn).
+          saveCheckpoint();
       }
   };
 
@@ -1148,12 +1289,17 @@ export const useGameState = (isPaused: boolean = false) => {
     liveCount,
     blankCount,
     startGame,
+    resumeMatch,
     enterTableFromExploration,
     completeEscape,
     failEscape,
     returnToMenu,
+    coreStatus,
+    coreError,
+    retryCore: initCore,
     fireGun,
     useItem,
-    buyItem
+    buyItem,
+    dialogue,
   };
 };

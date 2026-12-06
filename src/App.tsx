@@ -1,10 +1,17 @@
-import React, { useEffect, useState, useCallback, useRef } from "react";
+import React, { useEffect, useState, useCallback, useRef, lazy, Suspense } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Cylinder } from "./components/Cylinder";
 import { ItemRack } from "./components/ItemRack";
-import { SettingsPanel } from "./components/SettingsPanel";
-import { Arena3D, ShaderCompileProgress } from "./components/Arena3D";
+import type { ShaderCompileProgress } from "./components/Arena3D";
 import { SubtitleDisplay } from "./components/SubtitleDisplay";
+import {
+  useAccessibility,
+  getLiveBlankPalette,
+  getGoreScale,
+  getShakeScale,
+  LIVE_GLYPH,
+  BLANK_GLYPH,
+} from "./settings/accessibility";
 import { CustomCursor } from "./components/CustomCursor";
 import { useGameState } from "./hooks/useGameState";
 import { playHeartbeat, setHeartbeatStatus, playTapSound, playUIHover, playUISliderTick, playUIClick, stopAmbientDrone, setGameAudioPaused } from "./audio";
@@ -13,6 +20,14 @@ import { ControllerGlyph } from "./components/ControllerGlyph";
 import { Lock } from "lucide-react";
 import { Difficulty, GameBranch } from "./types";
 import { isRevampedCompleted } from "./gameData";
+import { CoachMarks } from "./components/CoachMarks";
+import { ConfirmDialog } from "./components/ConfirmDialog";
+import { loadSave, summarize, clearSave } from "./progress/save";
+import type { SaveSummary } from "./progress/save";
+import { claimDailyAttempt, DAILY_BRANCH, DAILY_DIFFICULTY } from "./progress/daily";
+import { loadTutorial, saveTutorial, skipTutorial, TUTORIAL_KEY } from "./progress/tutorial";
+import { replayTutorial } from "./progress/useTutorial";
+import { GAME_CORE_API_VERSION, GAME_CORE_FINGERPRINT } from "./wasm/gameCore";
 import {
   ControllerLayout,
   InputType,
@@ -22,7 +37,20 @@ import {
   readSemanticGamepad,
   vibrateGamepad,
 } from "./controller";
-import { isWebGPUSupported } from "./renderers/RendererManager";
+import { isWebGPUSupported } from "./renderers/webgpuSupport";
+import { RENDERER_NOTICE_EVENT } from "./renderers/sessionFallback";
+
+// Heavy screens are split out of the entry chunk: the menu paints first and the
+// 3D arena (three.js, club, audio synths) streams in while the player reads it.
+const loadArena3D = () => import("./components/Arena3D");
+const Arena3D = lazy(() => loadArena3D().then((m) => ({ default: m.Arena3D })));
+const SettingsPanel = lazy(() => import("./components/SettingsPanel").then((m) => ({ default: m.SettingsPanel })));
+const RecordsScreen = lazy(() => import("./components/RecordsScreen").then((m) => ({ default: m.RecordsScreen })));
+const DailyPanel = lazy(() => import("./components/DailyPanel").then((m) => ({ default: m.DailyPanel })));
+
+type StartRequest =
+  | { kind: "new"; difficulty: Difficulty; branch: GameBranch; seed?: number; daily?: { key: string } }
+  | { kind: "resume" };
 
 export const getDifficultyConfig = (diff: Difficulty, branch: GameBranch = 'REVAMPED') => {
   const isClassic = branch === 'CLASSIC';
@@ -36,8 +64,8 @@ export const getDifficultyConfig = (diff: Difficulty, branch: GameBranch = 'REVA
         glowShadow: '',
         badgeBg: 'bg-[#16161a] text-neutral-200 border-[#2e2e34]',
         desc: isClassic
-          ? '100 HP · 3 Items · No Scalpel · 25 Self-Live DMG · Dealer 100 HP'
-          : '100 HP · 3 Items · 70 Self-Live DMG · Full Chamber HUD · Dealer 100 HP',
+          ? '100 HP · 3 Items · No Scalpel · 25 Self-Live DMG · Dealer 150 HP'
+          : '85 HP · 3 Items · 70 Self-Live DMG · Full Chamber HUD · Dealer 120 HP',
         intensity: 'NORMAL',
       };
     case 'HARD':
@@ -49,8 +77,8 @@ export const getDifficultyConfig = (diff: Difficulty, branch: GameBranch = 'REVA
         glowShadow: '',
         badgeBg: 'bg-[#1a140e] text-amber-500 border-amber-900/70',
         desc: isClassic
-          ? '75 HP · 2 Items · No Scalpel · 20 Self-Live DMG · Dealer 125 HP'
-          : '75 HP · 2 Items · 70 Self-Live DMG · Shot Count Only · Dealer 125 HP',
+          ? '90 HP · 2 Items · No Scalpel · 20 Self-Live DMG · Dealer 160 HP'
+          : '85 HP · 2 Items · 70 Self-Live DMG · Shot Count Only · Dealer 100 HP',
         intensity: 'HARD',
       };
     case 'VERY_HARD':
@@ -62,8 +90,8 @@ export const getDifficultyConfig = (diff: Difficulty, branch: GameBranch = 'REVA
         glowShadow: '',
         badgeBg: 'bg-[#1a0d0d] text-red-500 border-red-900/80',
         desc: isClassic
-          ? '50 HP · 1 Item · No Scalpel · 15 Self-Live DMG · Dealer 140 HP'
-          : '50 HP · 1 Item · 70 Self-Live DMG · No HUD · Dealer 150 HP',
+          ? '75 HP · 1 Item · No Scalpel · 15 Self-Live DMG · Dealer 160 HP'
+          : '75 HP · 1 Item · 70 Self-Live DMG · No HUD · Dealer 90 HP',
         intensity: 'VERY HARD',
       };
     case 'NIGHTMARE':
@@ -75,8 +103,8 @@ export const getDifficultyConfig = (diff: Difficulty, branch: GameBranch = 'REVA
         glowShadow: '',
         badgeBg: 'bg-[#22090b] text-red-400 border-red-800',
         desc: isClassic
-          ? '45 HP · 1 Item · No Scalpel · 12 Self-Live DMG · Dealer 145 HP'
-          : '45 HP · 1 Item · No One-Shots · Deceptive HUD · Dealer 155 HP',
+          ? '65 HP · 1 Item · No Scalpel · 12 Self-Live DMG · Dealer 170 HP'
+          : '70 HP · 1 Item · No One-Shots · Deceptive HUD · Dealer 90 HP',
         intensity: 'NIGHTMARE',
       };
   }
@@ -133,13 +161,62 @@ export default function App() {
     activeItemUser,
     buyItem,
     startGame,
+    resumeMatch,
     enterTableFromExploration,
     completeEscape,
     failEscape,
     returnToMenu,
     fireGun,
     useItem,
+    coreStatus,
+    coreError,
+    retryCore,
+    playerHalveNextHit,
+    dealerHalveNextHit,
+    dialogue,
   } = useGameState(isSettingsOpen);
+  const a11y = useAccessibility();
+  const palette = getLiveBlankPalette(a11y.colorblind);
+  const goreScale = getGoreScale();
+  const shakeScale = getShakeScale();
+  const goreOff = a11y.gore === "off" || goreScale <= 0;
+  const coreReady = coreStatus === "ready";
+
+  // Automated smoke tests (`?e2e`) cannot walk the 3D club to the table, so they
+  // sit down through this hook. It is only registered when the URL asks for it.
+  useEffect(() => {
+    if (!new URLSearchParams(window.location.search).has("e2e")) return;
+    type RendererHook = { loseDevice: () => void; info: () => Record<string, unknown> };
+    const renderer = () => (window as unknown as { __rrE2ERenderer?: RendererHook }).__rrE2ERenderer;
+    const hook = {
+      enterTable: () => enterTableFromExploration(),
+      /** Simulates a GPU device / GL context loss on the live renderer. */
+      loseDevice: () => renderer()?.loseDevice(),
+      rendererInfo: () => renderer()?.info() ?? null,
+    };
+    (window as unknown as { __rrE2E?: typeof hook }).__rrE2E = hook;
+    return () => {
+      delete (window as unknown as { __rrE2E?: typeof hook }).__rrE2E;
+    };
+  }, [enterTableFromExploration]);
+
+  // Small non-blocking notice when the renderer was rebuilt or fell back after a GPU loss.
+  const [rendererNotice, setRendererNotice] = useState<string | null>(null);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onNotice = (event: Event) => {
+      const message = (event as CustomEvent<{ message?: string }>).detail?.message;
+      if (!message) return;
+      setRendererNotice(message);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => setRendererNotice(null), 7000);
+    };
+    window.addEventListener(RENDERER_NOTICE_EVENT, onNotice);
+    return () => {
+      window.removeEventListener(RENDERER_NOTICE_EVENT, onNotice);
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
 
   const [showDeathScreen, setShowDeathScreen] = useState(false);
   const [selectedItemIndex, setSelectedItemIndex] = useState(0);
@@ -169,13 +246,49 @@ export default function App() {
   });
   const [inputType, setInputType] = useState<InputType>(() => getControllerSettings().inputType || "kbm");
   const [controllerLayout, setControllerLayout] = useState<ControllerLayout>(() => getControllerSettings().controllerLayout || "xbox");
-  const [bloodEffectsEnabled, setBloodEffectsEnabled] = useState(() => getControllerSettings().bloodEffectsEnabled !== false);
   const [graphicsBackend, setGraphicsBackend] = useState<'webgpu' | 'webgl'>(() => getControllerSettings().graphicsBackend || "webgpu");
   const [webGpuSupported, setWebGpuSupported] = useState<boolean>(true);
   const [arenaMounted, setArenaMounted] = useState(false);
   const [shadersCompiled, setShadersCompiled] = useState(false);
   const [shaderCompileState, setShaderCompileState] = useState<(ShaderCompileProgress & { active: boolean }) | null>(null);
-  const pendingStartRef = useRef<{ difficulty: Difficulty; branch: GameBranch } | null>(null);
+  const pendingStartRef = useRef<StartRequest | null>(null);
+  const [menuView, setMenuView] = useState<"main" | "records" | "daily">("main");
+  const menuViewRef = useRef(menuView);
+  menuViewRef.current = menuView;
+  const [saveInfo, setSaveInfo] = useState<SaveSummary | null>(null);
+  const [confirmRequest, setConfirmRequest] = useState<StartRequest | null>(null);
+
+  // Warm the lazy chunks once the menu has painted so Enter Club / Settings feel instant.
+  useEffect(() => {
+    const warm = () => {
+      void loadArena3D();
+      void import("./components/SettingsPanel");
+    };
+    const idle = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
+    if (idle) {
+      idle(warm, { timeout: 4000 });
+      return;
+    }
+    const t = window.setTimeout(warm, 1500);
+    return () => window.clearTimeout(t);
+  }, []);
+
+  const refreshSave = useCallback(() => {
+    const loaded = loadSave({ api: GAME_CORE_API_VERSION, fingerprint: GAME_CORE_FINGERPRINT });
+    setSaveInfo(loaded.status === "ok" ? summarize(loaded.save) : null);
+  }, []);
+
+  // The menu offers CONTINUE whenever a compatible checkpoint exists; re-read it whenever the menu is shown.
+  useEffect(() => {
+    if (gameState === "MENU") refreshSave();
+  }, [gameState, refreshSave]);
+
+  // Players who already beat Revamped do not need the first-match tutorial.
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(TUTORIAL_KEY) === null && isRevampedCompleted()) saveTutorial(skipTutorial(loadTutorial()));
+    } catch {}
+  }, []);
   const showShaderScreen = Boolean(shaderCompileState?.active);
   const shaderCompileActiveRef = useRef(false);
   shaderCompileActiveRef.current = showShaderScreen;
@@ -213,6 +326,47 @@ export default function App() {
 
   const diffConfig = getDifficultyConfig(difficulty, branch);
 
+  /** Starts (or resumes) a match once the arena is ready. */
+  const runStartRequest = (request: StartRequest) => {
+    if (request.kind === "resume") {
+      void resumeMatch().then((ok) => {
+        if (!ok) refreshSave();
+      });
+      return;
+    }
+    // The first Daily Chamber run of a UTC day is the official one; later runs are practice on the same seed.
+    const daily = request.daily ? { key: request.daily.key, official: claimDailyAttempt(request.daily.key) } : null;
+    void startGame(request.difficulty, false, request.branch, false, request.seed, { daily });
+  };
+
+  /** Launches a match, compiling shaders first when this is the first start of the session. */
+  const launchMatch = (request: StartRequest) => {
+    if (!coreReady) return;
+    setConfirmRequest(null);
+    if (arenaMounted && shadersCompiled) {
+      runStartRequest(request);
+      return;
+    }
+    const initialBackend = (webGpuSupported && graphicsBackend !== "webgl") ? "WEBGPU · WGSL" : "WEBGL 2.0 · GLSL";
+    pendingStartRef.current = request;
+    setArenaMounted(true);
+    setShaderCompileState({
+      active: true,
+      backend: initialBackend,
+      stage: "INITIALIZING RENDER BACKEND",
+      progress: 2,
+      compiled: 0,
+      total: 0,
+      elapsedMs: 0,
+    });
+  };
+
+  /** A new match replaces the saved one, so ask first when there is something to lose. */
+  const requestNewMatch = (request: StartRequest) => {
+    if (saveInfo) setConfirmRequest(request);
+    else launchMatch(request);
+  };
+
   const activeDifficulty = gameDifficulty || difficulty;
   const activeBranch = gameBranch || branch;
   const unspentChambers = chambers ? chambers.filter((c) => !c.isSpent) : [];
@@ -247,12 +401,10 @@ export default function App() {
     const s = getControllerSettings();
     setInputType(s.inputType || "kbm");
     setControllerLayout(s.controllerLayout || "xbox");
-    setBloodEffectsEnabled(s.bloodEffectsEnabled !== false);
     setGraphicsBackend(s.graphicsBackend || "webgpu");
     return subscribeControllerSettings((updated) => {
       setInputType(updated.inputType);
       setControllerLayout(updated.controllerLayout || "xbox");
-      setBloodEffectsEnabled(updated.bloodEffectsEnabled !== false);
       setGraphicsBackend(updated.graphicsBackend || "webgpu");
     });
   }, []);
@@ -397,6 +549,8 @@ export default function App() {
       if (isSettingsOpen) {
         return;
       }
+      // A confirm box owns the keyboard (its own buttons handle Enter / Space natively).
+      if (document.querySelector('[role="alertdialog"][aria-modal="true"]')) return;
 
       if (
         gameState === "MENU" ||
@@ -414,7 +568,7 @@ export default function App() {
           return;
         }
 
-        if (gameState === "MENU") {
+        if (gameState === "MENU" && menuViewRef.current === "main") {
           if (e.key === "ArrowUp" || e.code === "KeyW" || e.key === "ArrowDown" || e.code === "KeyS") {
             e.preventDefault();
             if (revampedCompleted) {
@@ -474,7 +628,14 @@ export default function App() {
         }
       }
 
-      if (!isSettingsOpen) {
+      const modal = document.querySelector('[role="alertdialog"][aria-modal="true"]');
+      if (!isSettingsOpen && modal) {
+        // Confirm presses the dialog's first (safe) button; nothing behind it reacts.
+        if (sem.confirm && !wasConfirmPressed) {
+          (modal.querySelector(".btn-rusty") as HTMLButtonElement | null)?.click();
+          vibrateGamepad("click");
+        }
+      } else if (!isSettingsOpen) {
         if (sem.confirm && !wasConfirmPressed) {
           if (
             gameState === "MENU" ||
@@ -493,7 +654,7 @@ export default function App() {
           }
         }
 
-        if (gameState === "MENU") {
+        if (gameState === "MENU" && menuViewRef.current === "main") {
           if (sem.select && !wasSelectPressed) {
             setIsSettingsOpen(true);
             vibrateGamepad("click");
@@ -554,16 +715,46 @@ export default function App() {
   }, [gameState, isSettingsOpen, player.health]);
 
   return (
-    <div className={`min-h-screen w-full relative flex flex-col crt ${bloodLevel > 150 ? 'shake-intense' : ''}`}>
+    <div className={`min-h-screen w-full relative flex flex-col crt ${bloodLevel > 150 && shakeScale > 0 ? 'shake-intense' : ''}`}>
       <CustomCursor />
-      {/* Blood Overlay */}
-      {bloodLevel > 0 && bloodEffectsEnabled && (
+      {coreStatus === "error" && (
+        <div
+          role="alertdialog"
+          aria-live="assertive"
+          className="fixed inset-0 z-[400] bg-[#050507] flex flex-col items-center justify-center gap-6 p-6 text-center"
+        >
+          <h2 className="text-3xl sm:text-4xl font-black text-red-600 font-serif tracking-[0.18em] uppercase select-none">
+            RULES ENGINE FAILED
+          </h2>
+          <p className="max-w-lg text-neutral-400 font-mono text-xs uppercase tracking-widest leading-relaxed break-words">
+            {coreError || "The game core could not be loaded."}
+          </p>
+          <button
+            type="button"
+            onClick={() => retryCore()}
+            className="btn-rusty px-10 py-3.5 min-h-[48px] text-sm font-bold tracking-[0.25em] uppercase cursor-pointer"
+          >
+            RETRY
+          </button>
+        </div>
+      )}
+      {/* Hit overlay: blood tint, or a neutral dark vignette when gore is Off */}
+      {bloodLevel > 0 && !goreOff && (
         <div
           className={`absolute inset-0 pointer-events-none z-50 ${bloodLevel > 150 ? 'duration-75 scale-105' : 'duration-300'} transition-all`}
           style={{
             backgroundColor: bloodLevel > 150 ? "rgba(42, 0, 0, 0.95)" : "var(--color-blood)",
-            opacity: bloodLevel > 150 ? 0.9 : Math.min(0.8, bloodLevel / 200),
+            opacity: Math.min(0.95, (bloodLevel > 150 ? 0.9 : Math.min(0.8, bloodLevel / 200)) * Math.min(1, goreScale)),
             mixBlendMode: "multiply"
+          }}
+        />
+      )}
+      {bloodLevel > 0 && goreOff && (
+        <div
+          className="absolute inset-0 pointer-events-none z-50 duration-300 transition-opacity"
+          style={{
+            background: "radial-gradient(ellipse at center, rgba(0,0,0,0) 35%, rgba(0,0,0,0.88) 100%)",
+            opacity: bloodLevel > 150 ? 0.95 : Math.min(0.7, bloodLevel / 160),
           }}
         />
       )}
@@ -580,17 +771,31 @@ export default function App() {
       {player.health > 0 &&
         player.health <= getLowHealthThreshold(activeDifficulty, activeBranch) &&
         gameState !== "GAME_OVER" && (
-          <div className="absolute inset-0 z-40 heartbeat-overlay mix-blend-multiply pointer-events-none" />
+          <div className={`absolute inset-0 z-40 heartbeat-overlay ${goreOff ? "heartbeat-neutral " : ""}mix-blend-multiply pointer-events-none`} />
         )}
-      <AnimatePresence>
-        {isSettingsOpen && (
-          <SettingsPanel difficulty={difficulty} onClose={() => setIsSettingsOpen(false)} />
-        )}
-      </AnimatePresence>
+      <Suspense fallback={null}>
+        <AnimatePresence>
+          {isSettingsOpen && (
+            <SettingsPanel difficulty={difficulty} onClose={() => setIsSettingsOpen(false)} />
+          )}
+        </AnimatePresence>
+      </Suspense>
+
+      {rendererNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="renderer-notice"
+          className="fixed bottom-3 left-3 z-[90] max-w-xs pointer-events-none border border-red-900/70 bg-black/80 px-3 py-2 font-mono text-[10px] uppercase tracking-wider text-neutral-300"
+        >
+          {rendererNotice}
+        </div>
+      )}
 
       {/* Persistently mounted 3D Arena World — compiled once per session so Menu/Death never recompile WGSL or GLSL shaders */}
       {arenaMounted && (
         <div
+          data-gamestate={gameState}
           className={`fixed inset-0 w-full h-full z-0 overflow-hidden ${
             gameState === "MENU" && !showShaderScreen
               ? "invisible pointer-events-none"
@@ -598,6 +803,7 @@ export default function App() {
           }`}
           aria-hidden={gameState === "MENU" && !showShaderScreen}
         >
+          <Suspense fallback={null}>
           <Arena3D
             gameState={gameState}
             chambers={chambers}
@@ -625,6 +831,7 @@ export default function App() {
             activeItemType={activeItemType}
             activeItemUser={activeItemUser}
             enterTableFromExploration={enterTableFromExploration}
+            dialogue={dialogue}
             onEscapeComplete={completeEscape}
             onEscapeFailed={failEscape}
             onShaderCompileProgress={(info) => {
@@ -635,9 +842,7 @@ export default function App() {
               setShaderCompileState(null);
               const pending = pendingStartRef.current;
               pendingStartRef.current = null;
-              if (pending) {
-                startGame(pending.difficulty, false, pending.branch);
-              }
+              if (pending) runStartRequest(pending);
             }}
             onShaderCompileError={() => {
               setShadersCompiled(false);
@@ -646,6 +851,7 @@ export default function App() {
               pendingStartRef.current = null;
             }}
           />
+          </Suspense>
         </div>
       )}
 
@@ -694,18 +900,33 @@ export default function App() {
         </div>
       )}
 
-      {gameState === "MENU" && !showShaderScreen ? (
-        <div className="flex-1 flex flex-col items-center justify-center p-8 z-10 text-center">
+      {gameState === "MENU" && !showShaderScreen && menuView === "records" ? (
+        <Suspense fallback={null}>
+          <RecordsScreen onBack={() => setMenuView("main")} inputType={inputType} controllerLayout={controllerLayout} />
+        </Suspense>
+      ) : gameState === "MENU" && !showShaderScreen && menuView === "daily" ? (
+        <Suspense fallback={null}>
+        <DailyPanel
+          coreReady={coreReady}
+          hasSave={saveInfo !== null}
+          onBack={() => setMenuView("main")}
+          onPlay={({ key, seed }) => requestNewMatch({ kind: "new", difficulty: DAILY_DIFFICULTY, branch: DAILY_BRANCH, seed, daily: { key } })}
+          inputType={inputType}
+          controllerLayout={controllerLayout}
+        />
+        </Suspense>
+      ) : gameState === "MENU" && !showShaderScreen ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-8 [@media(max-height:760px)]:p-4 z-10 text-center">
           <h1
-            className="text-5xl sm:text-6xl font-sans font-bold text-red-700 tracking-tighter mb-3 uppercase"
+            className="text-5xl sm:text-6xl [@media(max-height:760px)]:text-4xl [@media(max-height:760px)]:sm:text-4xl font-sans font-bold text-red-700 tracking-tighter mb-3 uppercase"
           >
             RUSSIAN <br /> ROULETTE
           </h1>
-          <p className="text-neutral-500 font-mono tracking-[0.22em] uppercase mb-10 text-xs max-w-md leading-relaxed">
+          <p className="text-neutral-500 font-mono tracking-[0.22em] uppercase mb-10 [@media(max-height:760px)]:mb-4 text-xs max-w-md leading-relaxed">
             THE DEAL WENT SOUTH. PROVE YOU&apos;RE WORTHY. WALK OUT WITH THE CASH.
           </p>
 
-          <div className="flex flex-col items-center gap-4 mb-8 max-w-md w-full mx-auto px-2">
+          <div className="flex flex-col items-center gap-4 [@media(max-height:760px)]:gap-2.5 mb-8 [@media(max-height:760px)]:mb-4 max-w-md w-full mx-auto px-2">
             {/* Minimalist Branch Selector: Classic vs Revamped */}
             <div className="flex items-center justify-center gap-2">
               {inputType === "gamepad" && (
@@ -775,42 +996,85 @@ export default function App() {
               {diffConfig.desc}
             </div>
 
-            <button
-              onClick={() => setIsSettingsOpen(true)}
-              className="text-neutral-400 font-mono text-xs uppercase tracking-[0.2em] hover:text-neutral-200 transition-colors py-2 px-3 flex items-center gap-2 mx-auto justify-center cursor-pointer min-h-[40px]"
-            >
-              {inputType === "gamepad" && (
-                <ControllerGlyph role="start" layout={controllerLayout} size="xs" />
-              )}
-              <span>SETTINGS</span>
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-x-1 gap-y-0.5 font-mono text-xs uppercase tracking-[0.2em]">
+              <button
+                type="button"
+                onClick={() => setMenuView("daily")}
+                className="text-amber-500/90 hover:text-amber-300 transition-colors py-2 px-3 cursor-pointer min-h-[40px]"
+              >
+                DAILY CHAMBER
+              </button>
+              <button
+                type="button"
+                onClick={() => setMenuView("records")}
+                className="text-neutral-400 hover:text-neutral-200 transition-colors py-2 px-3 cursor-pointer min-h-[40px]"
+              >
+                RECORDS
+              </button>
+              <button
+                type="button"
+                disabled={!coreReady}
+                onClick={() => {
+                  replayTutorial();
+                  requestNewMatch({ kind: "new", difficulty: "NORMAL", branch: "REVAMPED" });
+                }}
+                className="text-neutral-400 hover:text-neutral-200 transition-colors py-2 px-3 cursor-pointer min-h-[40px] disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                TUTORIAL
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsSettingsOpen(true)}
+                className="text-neutral-400 hover:text-neutral-200 transition-colors py-2 px-3 flex items-center gap-2 cursor-pointer min-h-[40px]"
+              >
+                {inputType === "gamepad" && (
+                  <ControllerGlyph role="start" layout={controllerLayout} size="xs" />
+                )}
+                <span>SETTINGS</span>
+              </button>
+            </div>
           </div>
 
+          {saveInfo && (
+            <div className="flex flex-col items-center gap-1.5 mb-3 [@media(max-height:760px)]:mb-2 w-full max-w-sm">
+              <button
+                type="button"
+                disabled={!coreReady}
+                aria-busy={coreStatus === "loading"}
+                onClick={() => launchMatch({ kind: "resume" })}
+                className="btn-rusty w-full px-10 py-3.5 min-h-[48px] text-base font-bold tracking-[0.25em] flex items-center justify-center gap-3 cursor-pointer disabled:cursor-wait"
+              >
+                {inputType === "gamepad" && coreReady && (
+                  <ControllerGlyph role="confirm" layout={controllerLayout} size="lg" />
+                )}
+                CONTINUE
+              </button>
+              <span data-testid="save-summary" className="font-mono text-[10px] uppercase tracking-[0.14em] text-neutral-500 tabular-nums">
+                {saveInfo.daily ? "DAILY · " : ""}{saveInfo.branch} · {saveInfo.difficulty.replace("_", " ")} · YOU {saveInfo.playerHealth}/{saveInfo.playerMaxHealth} · DEALER {saveInfo.dealerHealth}/{saveInfo.dealerMaxHealth} · CYL {saveInfo.round}
+              </span>
+              <button
+                type="button"
+                onClick={() => { clearSave(); refreshSave(); }}
+                className="font-mono text-[10px] uppercase tracking-[0.18em] text-neutral-600 hover:text-red-400 cursor-pointer"
+              >
+                DISCARD SAVE
+              </button>
+            </div>
+          )}
+
           <button
+            disabled={!coreReady}
+            aria-busy={coreStatus === "loading"}
             onClick={() => {
-              if (arenaMounted && shadersCompiled) {
-                startGame(difficulty, false, branch);
-                return;
-              }
-              const initialBackend = (webGpuSupported && graphicsBackend !== "webgl") ? "WEBGPU · WGSL" : "WEBGL 2.0 · GLSL";
-              pendingStartRef.current = { difficulty, branch };
-              setArenaMounted(true);
-              setShaderCompileState({
-                active: true,
-                backend: initialBackend,
-                stage: "INITIALIZING RENDER BACKEND",
-                progress: 2,
-                compiled: 0,
-                total: 0,
-                elapsedMs: 0,
-              });
+              if (!coreReady) return;
+              requestNewMatch({ kind: "new", difficulty, branch });
             }}
-            className="btn-rusty px-10 py-3.5 min-h-[48px] text-base font-bold tracking-[0.25em] flex items-center justify-center gap-3 cursor-pointer"
+            className={`${saveInfo ? "px-8 py-2.5 text-sm" : "px-10 py-3.5 text-base"} btn-rusty min-h-[48px] font-bold tracking-[0.25em] flex items-center justify-center gap-3 cursor-pointer disabled:cursor-wait`}
           >
-            {inputType === "gamepad" && (
+            {inputType === "gamepad" && coreReady && !saveInfo && (
               <ControllerGlyph role="confirm" layout={controllerLayout} size="lg" />
             )}
-            ENTER CLUB
+            {coreReady ? (saveInfo ? "NEW GAME" : "ENTER CLUB") : "Loading rules engine…"}
           </button>
         </div>
       ) : (
@@ -849,8 +1113,8 @@ export default function App() {
 
                     <div className="flex items-center justify-between gap-3 pt-0.5">
                       <div className="flex items-center gap-1.5">
-                        <span className="text-neutral-500 text-[9px]">LIVE</span>
-                        <span className="text-red-500 font-bold text-xs">
+                        <span className="text-[9px]" style={{ color: palette.live }}>{LIVE_GLYPH} LIVE</span>
+                        <span className="font-bold text-xs" style={{ color: palette.live }}>
                           {activeLiveCount}
                         </span>
                       </div>
@@ -858,8 +1122,8 @@ export default function App() {
                       <span className="text-neutral-800">·</span>
 
                       <div className="flex items-center gap-1.5">
-                        <span className="text-neutral-500 text-[9px]">BLANK</span>
-                        <span className="text-neutral-200 font-bold text-xs">
+                        <span className="text-[9px]" style={{ color: palette.blank }}>{BLANK_GLYPH} BLANK</span>
+                        <span className="font-bold text-xs" style={{ color: palette.blank }}>
                           {activeBlankCount}
                         </span>
                       </div>
@@ -893,8 +1157,8 @@ export default function App() {
 
                     <div className="flex items-center justify-between gap-3 pt-0.5">
                       <div className="flex items-center gap-1.5">
-                        <span className="text-neutral-500 text-[9px]">LIVE</span>
-                        <span className="text-red-500 font-bold text-xs">
+                        <span className="text-[9px]" style={{ color: palette.live }}>{LIVE_GLYPH} LIVE</span>
+                        <span className="font-bold text-xs" style={{ color: palette.live }}>
                           {nightmareLiveCount}
                         </span>
                       </div>
@@ -902,8 +1166,8 @@ export default function App() {
                       <span className="text-neutral-800">·</span>
 
                       <div className="flex items-center gap-1.5">
-                        <span className="text-neutral-500 text-[9px]">BLANK</span>
-                        <span className="text-neutral-200 font-bold text-xs">
+                        <span className="text-[9px]" style={{ color: palette.blank }}>{BLANK_GLYPH} BLANK</span>
+                        <span className="font-bold text-xs" style={{ color: palette.blank }}>
                           {nightmareBlankCount}
                         </span>
                       </div>
@@ -956,8 +1220,11 @@ export default function App() {
               <div className="flex justify-between items-start w-full mt-1 sm:mt-0">
                 <div className="flex items-center gap-3 pointer-events-auto">
                 </div>
-                <div className="text-[10px] font-mono text-neutral-400 frosted-glass-ui px-2.5 py-1 select-none tabular-nums">
-                  DEALER {dealer.items.length}/8
+                <div className="text-[10px] font-mono text-neutral-400 frosted-glass-ui px-2.5 py-1 select-none tabular-nums flex items-center gap-2">
+                  {dealerHalveNextHit && (
+                    <span title="Next live hit halved" aria-label="Dealer: next live hit halved" className="cursor-help pointer-events-auto">🩸 ½</span>
+                  )}
+                  <span>DEALER {dealer.items.length}/8</span>
                 </div>
               </div>
             )}
@@ -970,13 +1237,26 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-col items-end">
-                    <span className="text-[10px] font-mono text-neutral-400 uppercase frosted-glass-ui px-2.5 py-1 tracking-wider tabular-nums mb-14 sm:mb-0">
-                      ITEMS {player.items.length}/8
+                    <span className="text-[10px] font-mono text-neutral-400 uppercase frosted-glass-ui px-2.5 py-1 tracking-wider tabular-nums mb-14 sm:mb-0 flex items-center gap-2">
+                      {playerHalveNextHit && (
+                        <span title="Next live hit halved" aria-label="You: next live hit halved" className="cursor-help pointer-events-auto">🩸 ½</span>
+                      )}
+                      <span>ITEMS {player.items.length}/8</span>
                     </span>
                   </div>
                 </div>
               </div>
             )}
+
+            <CoachMarks
+              gameState={gameState}
+              branch={activeBranch}
+              difficulty={activeDifficulty}
+              playerItems={player.items}
+              bloodCurrency={bloodCurrency}
+              paused={isSettingsOpen}
+              inputType={inputType}
+            />
 
             {/* Spoken Character Dialogue Subtitles during Russian Roulette */}
             {gameState !== "EXPLORING" &&
@@ -995,6 +1275,21 @@ export default function App() {
           </div>
         )}
         </>
+      )}
+
+      {confirmRequest && (
+        <ConfirmDialog
+          title="Start over?"
+          body={
+            saveInfo
+              ? `You have a saved match (${saveInfo.branch} ${saveInfo.difficulty.replace("_", " ")}, cylinder ${saveInfo.round}). Starting a new one discards it.`
+              : "Starting a new match discards your saved match."
+          }
+          confirmLabel="DISCARD & START"
+          cancelLabel="KEEP SAVE"
+          onCancel={() => setConfirmRequest(null)}
+          onConfirm={() => launchMatch(confirmRequest)}
+        />
       )}
 
       {/* Cinematic overlay for 3D Mode during falling animation */}

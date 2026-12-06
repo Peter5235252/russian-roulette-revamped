@@ -16,7 +16,8 @@ import { createDetailedRevolverModel, createDetailedSeveredBarrelPiece, Revolver
 import { createGoreGeometries, createDealerWoundsSystem, createWristSlashWoundGroup, createMedkitForearmSystem } from '../graphics/LowPolyGore';
 import { motion } from 'motion/react';
 import { GameState, Chamber, PlayerState, ItemType, Difficulty, GameBranch } from '../types';
-import { getItemPrice, ITEM_METADATA, getRarityTagHtml, EXPLORATION_LORE_CUES, CLUB_NPC_LINES, SubtitleCue } from '../gameData';
+import { getItemPrice, ITEM_METADATA, getRarityTagHtml } from '../gameData';
+import type { DialogueEngine, DialogueEvent, SubtitleCue } from '../dialogue';
 import {
   playBulletLoad,
   playCockSound,
@@ -73,6 +74,7 @@ import {
   playShellCasingClatterSound,
 } from '../audio';
 import { SubtitleDisplay } from './SubtitleDisplay';
+import { getAccessibility, getGoreScale, getShakeScale, getSubtitleDurationScale, getLiveBlankPalette, useAccessibility, LIVE_GLYPH, BLANK_GLYPH } from '../settings/accessibility';
 import {
   getControllerSettings,
   subscribeControllerSettings,
@@ -89,6 +91,10 @@ import { ControllerGlyph, getControllerGlyphHtml } from './ControllerGlyph';
 import {
   createWebGPURenderer,
   isWebGPUSupported,
+  isSessionWebGLFallback,
+  fallbackToWebGLForSession,
+  registerDeviceLoss,
+  type RendererLossInfo,
 } from '../renderers/RendererManager';
 import {
   estimateRoughHardwareProfile,
@@ -132,6 +138,8 @@ interface Arena3DProps {
   activeItemType?: ItemType | null;
   activeItemUser?: 'player' | 'dealer' | null;
   enterTableFromExploration?: () => void;
+  /** Shared dialogue selector (seeded per match) used for exploration cues and NPC chatter. */
+  dialogue?: DialogueEngine;
   onEscapeComplete?: () => void;
   onEscapeFailed?: () => void;
   onShaderCompileProgress?: (info: ShaderCompileProgress) => void;
@@ -143,7 +151,7 @@ const ITEM_DESCS: Record<string, string> = {
   MIRROR: 'PEEK AT THE CURRENT CYLINDER CHAMBER IN THE REVOLVER.',
   PLIERS: 'DISCHARGE THE NEXT ROUND SAFELY OUTSIDE THE CYLINDER.',
   WHISKEY: 'RESTORES A PORTION OF YOUR HEALTH AT THE EXPENSE OF TEMPORARY BLURRY SENSES.',
-  TOURNIQUET: 'BLOOD TRANSFUSION INSULATION. BUFFER HARMFUL BLOWS AND NEXT INCOMING PROJECTILES.',
+  TOURNIQUET: 'BLOOD TRANSFUSION INSULATION. HALVES THE DAMAGE OF THE NEXT LIVE ROUND THAT HITS YOU.',
   PENTAGRAM: 'BLOOD SACRIFICE. RELOADS REVOLVER CYLINDER DIRECTLY WITH A STRENGTHENED BARREL.',
   CIGARETTE: 'NICOTINE DRAG. STEADIES TREMBLING NERVES, BLOCKING 30 HP DAMAGE FOR 20 SECONDS.',
   SCALPEL: 'CUTS THE BARREL TOP. THE NEXT DISCHARGED LIVE SHELL DEALS DOUBLE THE AGONY.',
@@ -188,6 +196,7 @@ export function Arena3D({
   activeItemType = null,
   activeItemUser = null,
   enterTableFromExploration,
+  dialogue,
   onEscapeComplete,
   onEscapeFailed,
   onShaderCompileProgress,
@@ -198,6 +207,8 @@ export function Arena3D({
   const onCompileCompleteRef = useRef(onShaderCompileComplete);
   const onCompileErrorRef = useRef(onShaderCompileError);
   const enterTableRef = useRef(enterTableFromExploration);
+  const dialogueRef = useRef(dialogue);
+  dialogueRef.current = dialogue;
   const onEscapeCompleteRef = useRef(onEscapeComplete);
   const onEscapeFailedRef = useRef(onEscapeFailed);
   const escapeFadeRef = useRef<HTMLDivElement>(null);
@@ -279,10 +290,14 @@ export function Arena3D({
 
   const [screenSplats, setScreenSplats] = useState<ScreenSplat[]>([]);
   const splatIdCounter = useRef(0);
+  const a11ySettings = useAccessibility();
+  const a11yPalette = getLiveBlankPalette(a11ySettings.colorblind);
+  const a11yGoreOff = a11ySettings.gore === 'off' || getGoreScale() <= 0;
 
     const spawnScreenSplat = () => {
     const s = getControllerSettings();
-    if (s.bloodEffectsEnabled === false) return;
+    const goreScale = getGoreScale();
+    if (s.bloodEffectsEnabled === false || goreScale <= 0) return;
     const id = splatIdCounter.current++;
     const pQuality = s.particleQuality || 'low';
     const isLow = pQuality === 'low';
@@ -290,7 +305,7 @@ export function Arena3D({
       id,
       x: Math.random() * 80 + 10,
       y: Math.random() * 80 + 10,
-      scale: isLow ? (0.65 + Math.random() * 0.75) : (0.85 + Math.random() * 1.65),
+      scale: (isLow ? (0.65 + Math.random() * 0.75) : (0.85 + Math.random() * 1.65)) * Math.min(1.35, 0.55 + 0.45 * goreScale),
       rotation: Math.random() * 360,
       variant: Math.floor(Math.random() * 3),
     };
@@ -307,9 +322,16 @@ export function Arena3D({
       const isDamaged = player.health < lastProcessedHealth.current.player || dealer.health < lastProcessedHealth.current.dealer;
       if (isDamaged) {
           // Intense screen splatter
-          spawnScreenSplat();
-          setTimeout(spawnScreenSplat, 150);
-          setTimeout(spawnScreenSplat, 350);
+          const splatGore = getGoreScale();
+          if (splatGore > 0) {
+            spawnScreenSplat();
+            if (splatGore >= 0.8) setTimeout(spawnScreenSplat, 150);
+            if (splatGore >= 0.8) setTimeout(spawnScreenSplat, 350);
+            if (splatGore > 1.2) {
+              setTimeout(spawnScreenSplat, 520);
+              setTimeout(spawnScreenSplat, 700);
+            }
+          }
           
           if (dealer.health < lastProcessedHealth.current.dealer) {
             stateRef.current.dealerFlinchTime = Date.now();
@@ -2483,11 +2505,16 @@ export function Arena3D({
     // Visual chamber cartridge indicator sockets
     const cartridges: THREE.Mesh[] = [];
     const cartridgeShellGeo = new THREE.CylinderGeometry(0.075, 0.075, 0.32, 5);
+    const liveTipGeo = new THREE.ConeGeometry(0.06, 0.12, 5);
 
     const updateCylinderShells = () => {
       cartridges.forEach((c) => revolvingChamberGroup.remove(c));
       cartridges.length = 0;
 
+      const cbPalette = getLiveBlankPalette();
+      const cbOn = getAccessibility().colorblind !== 'off';
+      liveShellMat.color.set(cbOn ? cbPalette.live : 0xd91e18);
+      blankShellMat.color.set(cbOn ? cbPalette.blank : 0x1e8bc3);
       const currentChambers = stateRef.current.chambers;
       for (let i = 0; i < 6; i++) {
         const chamber = currentChambers[i];
@@ -2510,6 +2537,12 @@ export function Arena3D({
           0
         );
         cartridge.castShadow = true;
+        // Non-colour cue: live rounds carry a bullet-tip cone; blanks stay flat-crimped
+        if (chamber.isLive && !chamber.isSpent) {
+          const tip = new THREE.Mesh(liveTipGeo, mat);
+          tip.position.y = 0.22;
+          cartridge.add(tip);
+        }
         revolvingChamberGroup.add(cartridge);
         cartridges.push(cartridge);
       }
@@ -3288,6 +3321,13 @@ export function Arena3D({
       scale: THREE.Vector3,
       colorHex: number = 0x2a0000
     ): number => {
+      const isAmberStain = colorHex === 0x8c3409 || colorHex === 0x6e2806 || colorHex === 0xb85214;
+      if (!isAmberStain) {
+        const goreScale = getGoreScale();
+        if (goreScale <= 0) return -1;
+        const sizeMult = Math.min(1.35, 0.55 + 0.45 * goreScale);
+        scale = new THREE.Vector3(scale.x * sizeMult, scale.y, scale.z * sizeMult);
+      }
       dummyEuler.set(0, rotY, 0);
       dummyQuat.setFromEuler(dummyEuler);
       // Scale organic starburst plane across XZ without exaggerating degenerate polygon bounds
@@ -3385,6 +3425,11 @@ export function Arena3D({
       rollAngle = 0
     ): number => {
       if (landedWallCount >= MAX_WALL_BLOOD) return -1;
+      const wallGore = getGoreScale();
+      if (wallGore <= 0) return -1;
+      const wallSizeMult = Math.min(1.35, 0.55 + 0.45 * wallGore);
+      width *= wallSizeMult;
+      height *= wallSizeMult;
       const n = wallNormal.clone().normalize();
       dummyQuat.setFromUnitVectors(UNIT_Z, n);
       if (Math.abs(rollAngle) > 0.001) {
@@ -3576,7 +3621,9 @@ export function Arena3D({
       attachToGun: boolean = false
     ) => {
       const ctrl = getControllerSettings();
-      if (ctrl.bloodEffectsEnabled === false) return;
+      const dripGore = getGoreScale();
+      if (ctrl.bloodEffectsEnabled === false || dripGore <= 0) return;
+      remainingDrips = Math.max(1, Math.round(remainingDrips * Math.min(1.5, dripGore)));
       const q = ctrl.particleQuality || 'low';
       const maxEmitters = q === 'ultra' ? 8 : q === 'high' ? 7 : q === 'medium' ? 6 : 5;
       if (bloodDripEmitters.length >= maxEmitters) {
@@ -3780,7 +3827,8 @@ export function Arena3D({
       customDirection?: THREE.Vector3
     ) => {
       const ctrlSettings = getControllerSettings();
-      const isBloodEnabled = ctrlSettings.bloodEffectsEnabled !== false;
+      const bloodGoreScale = getGoreScale();
+      const isBloodEnabled = ctrlSettings.bloodEffectsEnabled !== false && bloodGoreScale > 0;
 
       // Particle Quality Density Multiplier
       const pQuality = ctrlSettings.particleQuality || 'low';
@@ -3800,6 +3848,8 @@ export function Arena3D({
         } else if (pQuality === 'medium' && count > 40) {
           count = Math.max(24, Math.min(90, Math.round(count * 0.78)));
         }
+        // Gore intensity (Off handled above): Low 0.4x ... High 1.7x particles
+        count = Math.max(1, Math.round(count * bloodGoreScale));
         if (count <= 0) count = 1;
       } else if (type === 'SMOKE') {
         count = Math.max(1, Math.min(18, Math.round(count * Math.min(1.25, pMult))));
@@ -3875,10 +3925,10 @@ export function Arena3D({
       }
 
       // 1. Psychological horror camera lens low-poly crimson droplet splash on heavy hits
-      if (type === 'BLOOD' && count >= (pQuality === 'low' ? 38 : 125)) {
-        const splatCount = pQuality === 'low'
+      if (type === 'BLOOD' && count >= (pQuality === 'low' ? 38 : 125) * Math.min(1, bloodGoreScale)) {
+        const splatCount = Math.max(1, Math.round((pQuality === 'low'
           ? 6 + Math.floor(Math.random() * 4)
-          : 16 + Math.floor(Math.random() * 12);
+          : 16 + Math.floor(Math.random() * 12)) * bloodGoreScale));
         for (let s = 0; s < splatCount; s++) {
           const pxSize = 0.005 + Math.random() * 0.011;
           const splatMesh = new THREE.Mesh(goreGeos.lensStreakGeo, sharedSplatMat);
@@ -4434,10 +4484,12 @@ export function Arena3D({
 
     // Subscribe to settings changes synchronously so cleanup can unsubscribe without leaks
     const unsubscribeSettings = subscribeControllerSettings((updatedSettings) => {
-      const nextTargetWebGL = !checkWebGpuSupported || updatedSettings.graphicsBackend === 'webgl';
-      if (hasCompletedInitialInit && nextTargetWebGL !== desiredWebGL) {
+      const nextTargetWebGL = !checkWebGpuSupported || updatedSettings.graphicsBackend === 'webgl' || isSessionWebGLFallback();
+      // A missing renderer (lost, rebuild failed) always needs a rebuild, even when the chosen backend did not change.
+      const rendererMissing = !renderer && !isBackendSwitching;
+      if (hasCompletedInitialInit && (nextTargetWebGL !== desiredWebGL || rendererMissing)) {
         desiredWebGL = nextTargetWebGL;
-        void switchRenderingBackend(nextTargetWebGL);
+        void switchRenderingBackend(nextTargetWebGL, rendererMissing);
       }
 
       const nextGKey = computeGraphicsSettingsKey(updatedSettings);
@@ -4619,6 +4671,7 @@ export function Arena3D({
       if (!cues || cues.length === 0) return;
       let offset = 0;
       cues.forEach((cue, idx) => {
+        // Dialogue cues arrive with durationMs already scaled by the subtitle-speed setting.
         const dur = cue.durationMs ?? 4200;
         subtitleSchedule.push({
           atMs: offset,
@@ -4638,6 +4691,28 @@ export function Arena3D({
       if (subtitleSchedule.length > 0) {
         subtitleIntervalId = setInterval(stepSubtitles, 40);
       }
+    };
+
+    /** Ask the dialogue system what to say for an exploration event and queue the resulting cues. */
+    const sayExplore = (event: DialogueEvent) => {
+      const dlg = dialogueRef.current;
+      if (!dlg) return;
+      const st = stateRef.current;
+      const result = dlg.say(
+        event,
+        {
+          playerHp: st.player.health,
+          playerMaxHp: st.player.maxHealth,
+          dealerHp: st.dealer.health,
+          dealerMaxHp: st.dealer.maxHealth,
+          liveLeft: 0,
+          blankLeft: 0,
+          difficulty: st.difficulty,
+          branch: st.branch,
+        },
+        { force: true },
+      );
+      if (result) queueSubtitleSequence(result.cues);
     };
 
     // --- POST-WIN TACTILE ESCAPE STATE ---
@@ -4917,7 +4992,7 @@ export function Arena3D({
           queueSubtitleSequence([
             {
               speaker: 'YOU',
-              text: "Pockets are dry. Loot a dropped revolver off the floor.",
+              text: "Pockets are empty. Find a dropped revolver.",
               durationMs: 2600,
             },
           ]);
@@ -4970,7 +5045,7 @@ export function Arena3D({
           queueSubtitleSequence([
             {
               speaker: 'YOU',
-              text: "Click—dry cylinder. Grab spare rounds from a dropped revolver!",
+              text: "Click. Dry. Grab rounds off a dropped revolver!",
               durationMs: 2600,
             },
           ]);
@@ -4990,7 +5065,7 @@ export function Arena3D({
       const isAimingNow = escIsAdsMouse || touchAdsActiveRef.current || escAdsAlpha > 0.55;
       escRecoilPitch = Math.min(0.20, escRecoilPitch + (isAimingNow ? 0.065 : 0.095));
       escRecoilZ = 0.048;
-      applyFpLookDelta((Math.random() - 0.5) * (isAimingNow ? 0.008 : 0.015), isAimingNow ? 0.014 : 0.022);
+      { const recoilScale = getShakeScale(); applyFpLookDelta((Math.random() - 0.5) * (isAimingNow ? 0.008 : 0.015) * recoilScale, (isAimingNow ? 0.014 : 0.022) * recoilScale); }
       vibrateGamepad('jolt', { duration: 130, weak: 0.65, strong: 0.95 });
 
       camera.updateMatrixWorld(true);
@@ -5156,7 +5231,7 @@ export function Arena3D({
         const remaining = clubEnv.hostiles.filter((x) => x.alive).length;
         if (remaining === 0 && !escAllClearSubShown) {
           escAllClearSubShown = true;
-          queueSubtitleSequence([{ speaker: 'YOU', text: "Last one's down. Out the loading exit—now.", durationMs: 3400 }]);
+          queueSubtitleSequence([{ speaker: 'YOU', text: "That's the last one. Out the loading exit. Now!", durationMs: 3400 }]);
         }
       }
     };
@@ -5175,7 +5250,7 @@ export function Arena3D({
           vibrateGamepad('click');
           if (doorOpenTarget > 0.5 && !triggeredDoorLore) {
             triggeredDoorLore = true;
-            queueSubtitleSequence(EXPLORATION_LORE_CUES.DOOR_OPENED);
+            sayExplore({ type: 'EXPLORE_DOOR' });
           }
         } else if (target.interactType === 'SIT_TABLE') {
           isSittingAnim = true;
@@ -5187,17 +5262,14 @@ export function Arena3D({
           setExplorePrompt(null);
           playChairSitSound();
           vibrateGamepad('click');
-          queueSubtitleSequence(EXPLORATION_LORE_CUES.SEATED_INTRO);
+          sayExplore({ type: 'EXPLORE_SEATED' });
           if (document.pointerLockElement === activeCanvas) {
             try { document.exitPointerLock?.(); } catch {}
           }
         } else if (target.interactType === 'NPC' && target.npc) {
           const npc = target.npc;
-          const pool = CLUB_NPC_LINES[npc.role] || CLUB_NPC_LINES.PATRON;
-          const cue = pool[npc.lineCursor % pool.length];
-          npc.lineCursor = (npc.lineCursor + 1) % pool.length;
           playTapSound();
-          queueSubtitleSequence([{ ...cue, durationMs: 4200 }]);
+          sayExplore({ type: 'NPC_CHATTER', role: npc.role, npcId: npc.id });
         }
         return;
       }
@@ -5235,8 +5307,8 @@ export function Arena3D({
               {
                 speaker: 'YOU',
                 text: escCasePicked
-                  ? "Six in the wheel, twelve loose rounds in my coat. Make every shot count."
-                  : "Six in the cylinder, twelve spare rounds. Grab the sixty grand off the crate.",
+                  ? "Six in the wheel, twelve loose in my coat. Make 'em count."
+                  : "Six in the cylinder, twelve spare. Now the sixty grand off the crate.",
                 durationMs: 3200,
               },
             ]);
@@ -5255,7 +5327,7 @@ export function Arena3D({
             queueSubtitleSequence([
               {
                 speaker: 'YOU',
-                text: `Stripped +${gained} live rounds from his revolver.`,
+                text: `Got +${gained} live rounds off his revolver.`,
                 durationMs: 2200,
               },
             ]);
@@ -5283,10 +5355,10 @@ export function Arena3D({
                 {
                   speaker: 'YOU',
                   text: !escGunPicked && !escCasePicked
-                    ? "Grab the revolver and the sixty grand before stepping out."
+                    ? "Revolver and the sixty grand. Then out."
                     : !escGunPicked
-                      ? "Not walking out there unarmed. Grab the revolver."
-                      : "Not leaving sixty grand behind. Grab the briefcase.",
+                      ? "Not going out there unarmed. Get the revolver."
+                      : "Not leaving sixty grand behind. Get the briefcase.",
                   durationMs: 2800,
                 },
               ]);
@@ -5301,7 +5373,7 @@ export function Arena3D({
           if (target.interactType === 'EXIT_DOORS') {
             if (!escCasePicked || !escGunPicked) {
               playTapSound();
-              queueSubtitleSequence([{ speaker: 'YOU', text: "Grab the revolver and the cash first.", durationMs: 2600 }]);
+              queueSubtitleSequence([{ speaker: 'YOU', text: "Revolver and cash first. Move.", durationMs: 2600 }]);
               return;
             }
             const aliveLeft = clubEnv.hostiles.filter((h) => h.alive).length;
@@ -5310,7 +5382,7 @@ export function Arena3D({
               queueSubtitleSequence([
                 {
                   speaker: 'YOU',
-                  text: `Can't turn my back on them—${aliveLeft} ${aliveLeft === 1 ? 'gunman' : 'gunmen'} still standing.`,
+                  text: `Can't turn my back. ${aliveLeft} ${aliveLeft === 1 ? 'gunman' : 'gunmen'} still standing.`,
                   durationMs: 2600,
                 },
               ]);
@@ -5327,13 +5399,13 @@ export function Arena3D({
           if (target.interactType === 'CAR_DOOR') {
             if (!escCasePicked || !escGunPicked) {
               playTapSound();
-              queueSubtitleSequence([{ speaker: 'YOU', text: "Grab the revolver and the briefcase first.", durationMs: 2600 }]);
+              queueSubtitleSequence([{ speaker: 'YOU', text: "Revolver and briefcase first. Move.", durationMs: 2600 }]);
               return;
             }
             const aliveLeft = clubEnv.hostiles.filter((h) => h.alive).length;
             if (aliveLeft > 0) {
               playTapSound();
-              queueSubtitleSequence([{ speaker: 'YOU', text: "Clear everyone inside first.", durationMs: 2400 }]);
+              queueSubtitleSequence([{ speaker: 'YOU', text: "Gotta clear the room first.", durationMs: 2400 }]);
               return;
             }
             escapeStage = 'ENTERING_CAR';
@@ -5955,6 +6027,11 @@ export function Arena3D({
     let hasCompletedInitialInit = false;
     let isBackendSwitching = false;
     let pendingSwitchTargetWebGL: boolean | null = null;
+    let pendingSwitchForce = false;
+    let abortActiveSwitch: ((reason: Error) => void) | null = null;
+    // Device / context loss that arrived before the first init finished; recovered right after it.
+    let lossBeforeInit: RendererLossInfo | null = null;
+    const e2eRenderer = { frames: 0, recoveries: 0, loseDevice: () => {}, info: () => ({}) as Record<string, unknown> };
     let needsPausedRedraw = false;
     let pausePerfAt: number | null = isPausedRef.current ? performance.now() : null;
     let pauseDateAt: number | null = isPausedRef.current ? Date.now() : null;
@@ -6434,7 +6511,7 @@ export function Arena3D({
           resetExplorationState();
           startClubMusic();
           setClubMusicMuffle(1.0, 0.9);
-          queueSubtitleSequence(EXPLORATION_LORE_CUES.SPAWN);
+          sayExplore({ type: 'EXPLORE_SPAWN' });
         }
         if (latest.gameState === 'ESCAPING') {
           stopAmbientDrone();
@@ -6752,7 +6829,7 @@ export function Arena3D({
 
           if (latest.gameState === 'EXPLORING' && !triggeredCorridorLore && fpPos.z < 16.2 && fpPos.x > 7.6) {
             triggeredCorridorLore = true;
-            queueSubtitleSequence(EXPLORATION_LORE_CUES.CORRIDOR_ENTRY);
+            sayExplore({ type: 'EXPLORE_CORRIDOR' });
           }
 
           // ESCAPE GATE: warn / stop player from walking out corridor unarmed before collecting BOTH revolver + briefcase
@@ -6765,10 +6842,10 @@ export function Arena3D({
                 {
                   speaker: 'YOU',
                   text: !escGunPicked && !escCasePicked
-                    ? "Grab the revolver and the sixty grand before stepping out."
+                    ? "Revolver and the sixty grand. Then out."
                     : !escGunPicked
-                      ? "Not walking out there unarmed. Grab the revolver."
-                      : "Grab the sixty grand off the crate first.",
+                      ? "Not going out there unarmed. Get the revolver."
+                      : "Sixty grand off the crate first.",
                   durationMs: 2600,
                 },
               ]);
@@ -6792,7 +6869,7 @@ export function Arena3D({
             queueSubtitleSequence([
               {
                 speaker: 'RIVAL DEALER',
-                text: "He iced the boss and took the case! Cut the lights—drop this bastard!",
+                text: "He iced the boss and took the case! Kill the lights! Drop him!",
                 durationMs: 4400,
               },
             ]);
@@ -7186,6 +7263,7 @@ export function Arena3D({
       } else {
         dealerWounds.reset();
       }
+      dealerWounds.group.visible = getGoreScale() > 0;
 
       // Hooded Dealer slow idling breathing + smooth smile transitions + flaring eye squints
       if (latest.dealer.health > 0) {
@@ -10159,7 +10237,7 @@ export function Arena3D({
 
             // Position & orient close-up low-poly wrist slash mesh directly beneath blade drag path for player
             if (isPlayerUser) {
-              wristWound.group.visible = elapsedSec >= 0.45 && elapsedSec < 3.10;
+              wristWound.group.visible = getGoreScale() > 0 && elapsedSec >= 0.45 && elapsedSec < 3.10;
               wristWound.group.position.copy(basePos).addScaledVector(up, -0.024);
               wristWound.group.quaternion.copy(
                 makeGunBasisQuat(
@@ -11520,7 +11598,7 @@ export function Arena3D({
         if (escapeStage === 'PUT_GUN_DOWN') {
           if (!escIntroSub && stT >= 0.04) {
             escIntroSub = true;
-            queueSubtitleSequence([{ speaker: 'YOU', text: "He's down. Stand up, take the gun and the cash.", durationMs: 2400 }]);
+            queueSubtitleSequence([{ speaker: 'YOU', text: "He's down. Up. Take the gun and the cash.", durationMs: 2400 }]);
           }
           const p = smooth(0.05, 0.68, stT);
           const fromPos = escapeGunStartPos.y < 0.45
@@ -11589,7 +11667,7 @@ export function Arena3D({
             fpStepIsRight = true;
             escapeStage = 'ON_FOOT';
             setEscapeStageUi('ON_FOOT');
-            queueSubtitleSequence([{ speaker: 'YOU', text: "Grab the revolver and the cash before stepping out.", durationMs: 3200 }]);
+            queueSubtitleSequence([{ speaker: 'YOU', text: "Gun and cash first. Then out.", durationMs: 3200 }]);
           }
         } else if (escapeStage === 'ON_FOOT') {
           if (escCombatDead) {
@@ -11687,8 +11765,8 @@ export function Arena3D({
               {
                 speaker: 'YOU',
                 text: escGunPicked
-                  ? "Briefcase in my left, revolver in my right. Out through the club."
-                  : "Sixty grand secured. Now grab the revolver before stepping out.",
+                  ? "Briefcase left, revolver right. Out through the club."
+                  : "Sixty grand, got it. Revolver next. Then out.",
                 durationMs: 3200,
               },
             ]);
@@ -11742,7 +11820,7 @@ export function Arena3D({
             fpPitch = -0.22;
             escapeStage = 'IN_CAR_OFF';
             setEscapeStageUi('IN_CAR_OFF');
-            queueSubtitleSequence([{ speaker: 'YOU', text: "Turn the key. Let's disappear.", durationMs: 2600 }]);
+            queueSubtitleSequence([{ speaker: 'YOU', text: "Turn the key. Let's get out of here.", durationMs: 2600 }]);
           }
         } else if (escapeStage === 'IN_CAR_OFF') {
           clubEnv.carDriverDoorPivot.rotation.y = 0;
@@ -12232,13 +12310,13 @@ export function Arena3D({
 
           gunGroup.position
             .copy(camera.position)
-            .addScaledVector(cFwd, THREE.MathUtils.lerp(hipFwd, adsFwd, escAdsAlpha) - escRecoilZ + reloadForwardOffset)
+            .addScaledVector(cFwd, THREE.MathUtils.lerp(hipFwd, adsFwd, escAdsAlpha) - escRecoilZ * getShakeScale() + reloadForwardOffset)
             .addScaledVector(cRgt, THREE.MathUtils.lerp(hipRight, adsRight, escAdsAlpha) + walkSwayX + reloadRightOffset)
             .addScaledVector(cUp, THREE.MathUtils.lerp(hipUp, adsUp, escAdsAlpha) + walkBobY + reloadUpOffset);
 
           const gunFwd = cFwd
             .clone()
-            .addScaledVector(cUp, escRecoilPitch)
+            .addScaledVector(cUp, escRecoilPitch * getShakeScale())
             .addScaledVector(cRgt, reloadTiltRight * 0.65)
             .normalize();
           const gunUp = cUp
@@ -12309,9 +12387,10 @@ export function Arena3D({
         ar.lookTargetY = 0.6;
 
         ar.cameraShakeIntensity *= Math.pow(0.88, deltaScale);
-        const shakeX = (Math.random() - 0.5) * ar.cameraShakeIntensity * 0.45;
-        const shakeY = (Math.random() - 0.5) * ar.cameraShakeIntensity * 0.45;
-        const shakeZ = (Math.random() - 0.5) * ar.cameraShakeIntensity * 0.25;
+        const a11yShake = getShakeScale();
+        const shakeX = (Math.random() - 0.5) * ar.cameraShakeIntensity * 0.45 * a11yShake;
+        const shakeY = (Math.random() - 0.5) * ar.cameraShakeIntensity * 0.45 * a11yShake;
+        const shakeZ = (Math.random() - 0.5) * ar.cameraShakeIntensity * 0.25 * a11yShake;
 
         // Exponential decay of camera kickback
         ar.cameraKickZ = (ar.cameraKickZ || 0) * Math.pow(0.83, deltaScale);
@@ -12342,7 +12421,7 @@ export function Arena3D({
         camera.position.copy(stateRef.current.camPosVec);
         camera.position.x += handSwayX + shakeX + parallaxX + ar.actionCamOffset.x;
         camera.position.y += handSwayY + shakeY + parallaxY + ar.actionCamOffset.y;
-        camera.position.z += shakeZ + ar.cameraKickZ + ar.actionCamOffset.z;
+        camera.position.z += shakeZ + ar.cameraKickZ * a11yShake + ar.actionCamOffset.z;
 
         if (stateRef.current.lookTargetVec) {
           stateRef.current.lookTargetVec.x += ar.smoothMouseX * 0.65 * damp(0.12) + ar.actionLookOffset.x * damp(0.2);
@@ -12564,8 +12643,9 @@ export function Arena3D({
 
         // Apply rotational kickback pitch & roll to camera orientation
         if (ar.cameraKickPitch || ar.cameraKickRoll) {
-          camera.rotation.x += ar.cameraKickPitch;
-          camera.rotation.z += ar.cameraKickRoll;
+          const kickScale = getShakeScale();
+          camera.rotation.x += ar.cameraKickPitch * kickScale;
+          camera.rotation.z += ar.cameraKickRoll * kickScale;
         }
       }
 
@@ -12592,14 +12672,15 @@ export function Arena3D({
         } catch {}
       }
 
+      e2eRenderer.frames += 1;
       // Render with Advanced Pipeline (GTAO + SSR + Motion Blur + Spatial Upscaling)
       if (advancedPipeline) {
-        const recoilKick = Math.abs(ar.cameraKickPitch || 0) + Math.abs(ar.cameraKickRoll || 0);
+        const recoilKick = (Math.abs(ar.cameraKickPitch || 0) + Math.abs(ar.cameraKickRoll || 0)) * getShakeScale();
         advancedPipeline.updateFrame(
           rawDt, 
           stateRef.current.gameState, 
           ar.aimProgress || 0, 
-          ar.cameraShakeIntensity || 0, 
+          (ar.cameraShakeIntensity || 0) * getShakeScale(),
           recoilKick
         );
         try {
@@ -12735,7 +12816,17 @@ export function Arena3D({
             });
             mirrorReflectorMesh.material = mirrorReflectorMat;
           }
-        } else if (!mirrorReflectorNode) {
+        } else if (!mirrorReflectorNode || isBackendRecompile) {
+          if (mirrorReflectorNode) {
+            // Rebuild from a clean slate: the old reflector owns a render target on the previous device.
+            try { mirrorReflectorNode.dispose?.(); } catch (e) {}
+            try {
+              if (mirrorReflectorNode.target && mirrorReflectorMesh.children.includes(mirrorReflectorNode.target)) {
+                mirrorReflectorMesh.remove(mirrorReflectorNode.target);
+              }
+            } catch (e) {}
+            mirrorReflectorNode = null;
+          }
           try {
             mirrorReflectorNode = reflector({ resolutionScale: 0.5, bounces: false });
             const reflMat = new MeshBasicNodeMaterial();
@@ -13106,15 +13197,21 @@ export function Arena3D({
       restoreStagedScene();
     };
 
-    const switchRenderingBackend = async (targetWebGL: boolean) => {
+    const switchRenderingBackend = async (targetWebGL: boolean, force = false): Promise<void> => {
       if (isCancelled || !hasCompletedInitialInit) return;
       if (isBackendSwitching) {
         pendingSwitchTargetWebGL = targetWebGL;
+        pendingSwitchForce = pendingSwitchForce || force;
         return;
       }
-      if (targetWebGL === activeIsWebGLSession) return;
+      if (!force && targetWebGL === activeIsWebGLSession) return;
 
       isBackendSwitching = true;
+      // A failed earlier attempt leaves the error latched, which freezes the render loop and blocks queued switches.
+      if (webGpuErrorRef.current) {
+        setWebGpuError(null);
+        webGpuErrorRef.current = null;
+      }
       const switchStart = performance.now();
       const targetLabel = targetWebGL ? 'WEBGL 2.0 · GLSL' : 'WEBGPU · WGSL';
       const reportSwitchProgress = (stage: string, progress: number, compiled = 0, total = 0) => {
@@ -13129,6 +13226,8 @@ export function Arena3D({
         });
       };
 
+      const aborted = new Promise<never>((_, reject) => { abortActiveSwitch = reject; });
+      aborted.catch(() => {});
       try {
         reportSwitchProgress('SWITCHING RENDER BACKEND', 4, 0, 0);
         await yieldToMain();
@@ -13160,7 +13259,13 @@ export function Arena3D({
         container.appendChild(nextCanvas);
 
         try {
-          const r = await createWebGPURenderer(nextCanvas, { forceWebGL: targetWebGL });
+          // After a loss, probe the adapter again instead of trusting the cached pre-crash answer.
+          if (force) {
+            const recheck = await isWebGPUSupported(true);
+            checkWebGpuSupported = recheck.supported;
+            if (!recheck.supported) targetWebGL = true;
+          }
+          const r = await createWebGPURenderer(nextCanvas, { forceWebGL: targetWebGL, recheck: force, onLost: handleRendererLost });
           if (isCancelled) {
             try { r.dispose(); } catch {}
             nextCanvas.remove();
@@ -13175,7 +13280,11 @@ export function Arena3D({
             return;
           }
 
-          await configureRendererAndCompileShaders(r, resolvedWebGL, true, reportSwitchProgress);
+          await Promise.race([
+            configureRendererAndCompileShaders(r, resolvedWebGL, true, reportSwitchProgress),
+            aborted,
+            new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Shader compilation timed out')), 180000)),
+          ]);
           if (isCancelled) {
             disposeActiveRendererStack();
             nextCanvas.remove();
@@ -13186,9 +13295,12 @@ export function Arena3D({
           nextCanvas.style.inset = '';
           nextCanvas.style.opacity = '1';
           nextCanvas.style.pointerEvents = '';
-          if (activeCanvas.parentNode === container) {
-            activeCanvas.replaceWith(nextCanvas);
+          const retiredCanvas = activeCanvas;
+          if (retiredCanvas.parentNode === container) {
+            retiredCanvas.replaceWith(nextCanvas);
           }
+          // Release the old drawing buffer and its GPU context right away.
+          try { retiredCanvas.width = 0; retiredCanvas.height = 0; } catch {}
           activeCanvas = nextCanvas;
           (canvasRef as React.MutableRefObject<HTMLCanvasElement | null>).current = nextCanvas;
 
@@ -13202,25 +13314,77 @@ export function Arena3D({
         } catch (err: any) {
           nextCanvas.remove();
           if (isCancelled) return;
+          if (!targetWebGL && checkWebGpuSupported) {
+            // WebGPU would not come back: pin the session to WebGL 2 and try that instead of staying black.
+            console.warn('WebGPU rebuild failed, falling back to WebGL 2:', err);
+            fallbackToWebGLForSession('WebGPU could not restart. Switched to WebGL 2 for this session.');
+            desiredWebGL = true;
+            pendingSwitchTargetWebGL = true;
+            pendingSwitchForce = true;
+            return;
+          }
           console.error('Backend switch failed:', err);
-          const errMessage = err?.message || 'Failed to switch rendering backend.';
+          const errMessage = force
+            ? 'The GPU crashed and the graphics could not be restarted. Reload the page, or restart the browser if it keeps happening.'
+            : (err?.message || 'Failed to switch rendering backend.');
           setWebGpuError(errMessage);
           webGpuErrorRef.current = errMessage;
           onCompileErrorRef.current?.(errMessage);
         }
       } finally {
         isBackendSwitching = false;
+        abortActiveSwitch = null;
         if (pendingSwitchTargetWebGL !== null && !isCancelled && !webGpuErrorRef.current) {
           const queuedTarget = pendingSwitchTargetWebGL;
+          const queuedForce = pendingSwitchForce;
           pendingSwitchTargetWebGL = null;
-          if (queuedTarget !== activeIsWebGLSession) {
-            void switchRenderingBackend(queuedTarget);
+          pendingSwitchForce = false;
+          if (queuedForce || queuedTarget !== activeIsWebGLSession) {
+            void switchRenderingBackend(queuedTarget, queuedForce);
           }
         } else {
           pendingSwitchTargetWebGL = null;
+          pendingSwitchForce = false;
         }
       }
     };
+
+    // GPU device / GL context lost: tear the renderer and canvas down and rebuild (WebGL 2 after a repeat or unexpected WebGPU loss).
+    // The scene graph and all game state live outside the renderer, so the match carries on after the rebuild.
+    const handleRendererLost = (info: RendererLossInfo, lostRenderer?: any) => {
+      if (isCancelled) return;
+      if (lostRenderer && renderer && lostRenderer !== renderer) return; // stale renderer from an earlier backend
+      if (!hasCompletedInitialInit) {
+        lossBeforeInit = info;
+        return;
+      }
+      if (isBackendSwitching && abortActiveSwitch) {
+        // The replacement renderer died while compiling: unblock the switch, it retries on WebGL 2.
+        registerDeviceLoss(info);
+        abortActiveSwitch(new Error(`Device lost during switch (${info.reason})`));
+        return;
+      }
+      const useWebGL = registerDeviceLoss(info) || !checkWebGpuSupported;
+      e2eRenderer.recoveries += 1;
+      desiredWebGL = useWebGL;
+      void switchRenderingBackend(useWebGL, true);
+    };
+
+    e2eRenderer.loseDevice = () => { try { renderer?.__rrLoseDevice?.(); } catch {} };
+    e2eRenderer.info = () => ({
+      backend: renderer ? (renderer.backend?.isWebGLBackend === true ? 'webgl2' : 'webgpu') : 'none',
+      frames: e2eRenderer.frames,
+      recoveries: e2eRenderer.recoveries,
+      switching: isBackendSwitching,
+      canvasCount: container.querySelectorAll('canvas').length,
+      contextLost: (() => {
+        try { return renderer?.backend?.gl?.isContextLost?.() ?? false; } catch { return false; }
+      })(),
+      gpuErrors: (window as any).__rrGpuErrors ?? [],
+    });
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('e2e')) {
+      (window as any).__rrE2ERenderer = e2eRenderer;
+    }
 
     const runInitAndCompileShaders = async () => {
       const startTime = performance.now();
@@ -13253,11 +13417,11 @@ export function Arena3D({
         if (isCancelled) return;
 
         checkWebGpuSupported = check.supported;
-        const targetWebGL = !check.supported || ctrlSettings.graphicsBackend === 'webgl';
+        const targetWebGL = !check.supported || ctrlSettings.graphicsBackend === 'webgl' || isSessionWebGLFallback();
         desiredWebGL = targetWebGL;
         backendLabel = targetWebGL ? 'WEBGL 2.0 · GLSL' : 'WEBGPU · WGSL';
 
-        const r = await createWebGPURenderer(activeCanvas, { forceWebGL: targetWebGL });
+        const r = await createWebGPURenderer(activeCanvas, { forceWebGL: targetWebGL, onLost: handleRendererLost });
         if (isCancelled) {
           try { r.dispose(); } catch (e) {}
           return;
@@ -13299,7 +13463,11 @@ export function Arena3D({
         lastRawFrameTime = performance.now();
         needsPausedRedraw = isPausedRef.current;
         animate();
-        if (desiredWebGL !== activeIsWebGLSession && !isCancelled) {
+        if (lossBeforeInit && !isCancelled) {
+          const early = lossBeforeInit;
+          lossBeforeInit = null;
+          handleRendererLost(early);
+        } else if (desiredWebGL !== activeIsWebGLSession && !isCancelled) {
           void switchRenderingBackend(desiredWebGL);
         }
       } catch (err: any) {
@@ -13315,6 +13483,7 @@ export function Arena3D({
     runInitAndCompileShaders();
     return () => {
       isCancelled = true;
+      if ((window as any).__rrE2ERenderer === e2eRenderer) delete (window as any).__rrE2ERenderer;
       pauseTransitionCallbackRef.current = null;
       stopAmbientDrone();
       stopClubMusic();
@@ -13389,8 +13558,10 @@ export function Arena3D({
         className="absolute inset-0 pointer-events-none z-[118] transition-opacity duration-200"
         style={{
           opacity: player.health <= 0 || escapeCombatHud.combatDead ? 1 : escapeCombatHud.hurtFlash ? 0.65 : 0,
-          background: 'radial-gradient(circle at center, rgba(160, 0, 0, 0.35) 0%, rgba(90, 0, 0, 0.78) 55%, rgba(10, 0, 0, 0.98) 100%)',
-          mixBlendMode: 'hard-light'
+          background: a11yGoreOff
+            ? 'radial-gradient(circle at center, rgba(0, 0, 0, 0.25) 0%, rgba(0, 0, 0, 0.78) 55%, rgba(0, 0, 0, 0.98) 100%)'
+            : 'radial-gradient(circle at center, rgba(160, 0, 0, 0.35) 0%, rgba(90, 0, 0, 0.78) 55%, rgba(10, 0, 0, 0.98) 100%)',
+          mixBlendMode: a11yGoreOff ? 'normal' : 'hard-light'
         }}
       />
 

@@ -8,12 +8,12 @@ use russian_roulette_launcher::{
     downloader::{fetch_manifest, Progress, ReleaseHttpStatus, MANIFEST_URL},
     installer::{Installed, LocalPackage, Store},
     manifest::{ReleaseManifest, Target},
-    GAME_ADDRESS, LAUNCHER_VERSION, PREVIEW_ADDRESS,
+    runtime::{self, InstalledRuntime, Session, SessionOptions, SessionState},
+    LAUNCHER_VERSION,
 };
 use semver::Version;
 use std::{
     path::{Path, PathBuf},
-    process::Child,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -34,8 +34,9 @@ enum Action {
 
 enum Event {
     Progress(Progress),
+    Phase(String),
     Manifest(Option<ReleaseManifest>),
-    Game(GameProcess),
+    Game(Session),
     Done(anyhow::Result<String>),
 }
 
@@ -45,24 +46,20 @@ struct Operation {
     cancelled: Arc<AtomicBool>,
 }
 
-struct GameProcess(Child);
-
-impl Drop for GameProcess {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-
 struct Launcher {
     focus: FocusHandle,
     store: Store,
     local: Option<LocalPackage>,
     manifest: Option<ReleaseManifest>,
     installed: Option<Installed>,
-    child: Option<GameProcess>,
+    runtime: Option<InstalledRuntime>,
+    /// True when the manifest offers a different Chromium than the installed one.
+    runtime_update: bool,
+    child: Option<Session>,
+    renderer: Option<String>,
+    /// Local preview only: install, then play, without clicking (ROULETTE_PREVIEW_AUTOPLAY=1).
+    autoplay: bool,
+    phase: Option<String>,
     operation: Option<Operation>,
     status: String,
     status_error: bool,
@@ -86,6 +83,7 @@ impl Launcher {
             Ok(installed) => (installed, String::from("Checking for updates…")),
             Err(error) => (None, format!("Could not read installation: {error:#}")),
         };
+        let runtime = store.runtime_installed().ok().flatten();
         let preview_status = if installed.is_some() {
             "Ready to play the installed preview."
         } else {
@@ -97,7 +95,12 @@ impl Launcher {
             manifest: local.as_ref().map(|package| package.manifest.clone()),
             local,
             installed,
+            runtime,
+            runtime_update: false,
             child: None,
+            renderer: None,
+            autoplay: false,
+            phase: None,
             operation: None,
             status,
             status_error: false,
@@ -107,8 +110,13 @@ impl Launcher {
             show_settings: false,
             stopping: false,
         };
+        launcher.refresh_runtime_state();
         if launcher.local.is_some() {
             launcher.status = preview_status.into();
+            if std::env::var_os("ROULETTE_PREVIEW_AUTOPLAY").is_some() {
+                launcher.autoplay = true;
+                launcher.run(if launcher.is_ready_to_play() { Action::Play } else { Action::Install });
+            }
         } else if !launcher.store.root().join("manual-updates").exists() {
             launcher.run(Action::Check);
         } else if launcher.installed.is_some() {
@@ -143,7 +151,7 @@ impl Launcher {
         }
         if matches!(action, Action::Uninstall) && !self.confirm_uninstall {
             self.confirm_uninstall = true;
-            self.status = "Select Confirm uninstall to remove the active game files. Browser saves and logs are kept.".into();
+            self.status = "Confirm to remove the game and the Chromium runtime. Saves, settings and logs are kept.".into();
             return;
         }
         self.confirm_uninstall = false;
@@ -161,14 +169,16 @@ impl Launcher {
         self.status_error = false;
         self.status = match action {
             Action::Check => "Checking for updates…",
-            Action::Install if local.is_some() => "Verifying the local package…",
-            Action::Install => "Downloading the game…",
-            Action::Play => "Verifying and starting the game…",
-            Action::Repair => "Verifying game files…",
-            Action::Uninstall => "Removing game files…",
+            Action::Install => "Preparing the installation…",
+            Action::Play => "Verifying files and opening the game window…",
+            Action::Repair => "Verifying game and Chromium files…",
+            Action::Uninstall => "Removing game and Chromium files…",
         }
         .into();
         self.progress = None;
+        self.phase = None;
+        self.renderer = None;
+        let preview = local.is_some();
         std::thread::spawn(move || {
             let install = |manifest: &ReleaseManifest| {
                 store.install(manifest, &worker_cancelled, |p| {
@@ -203,55 +213,48 @@ impl Launcher {
                         .into())
                     }
                     Action::Install => {
-                        if let Some(package) = &local {
-                            store.install_local(package, &worker_cancelled, |progress| {
+                        let manifest = manifest
+                            .as_ref()
+                            .ok_or_else(|| anyhow::anyhow!("Check for a release first"))?;
+                        let runtime_pending = store.runtime_needs_install(manifest);
+                        if runtime_pending {
+                            let _ = tx.send(Event::Phase("Step 1 of 2 · Downloading the Chromium runtime".into()));
+                            store.install_runtime(manifest, &worker_cancelled, |progress| {
                                 let _ = tx.send(Event::Progress(progress));
                             })?;
-                        } else {
-                            install(
-                                manifest
-                                    .as_ref()
-                                    .ok_or_else(|| anyhow::anyhow!("Check for a release first"))?,
-                            )?;
                         }
-                        Ok("Installation verified and ready".into())
+                        let game_current = store.installed()?.is_some_and(|installed| {
+                            version_is_current(&installed.version.0, &manifest.game_version)
+                        });
+                        if !game_current {
+                            let step = if runtime_pending { "Step 2 of 2 · " } else { "" };
+                            let _ = tx.send(Event::Phase(format!("{step}Installing the game")));
+                            if let Some(package) = &local {
+                                store.install_local(package, &worker_cancelled, |progress| {
+                                    let _ = tx.send(Event::Progress(progress));
+                                })?;
+                            } else {
+                                install(manifest)?;
+                            }
+                        }
+                        Ok("Game and Chromium runtime verified and ready".into())
                     }
                     Action::Play => {
-                        let child = if local.is_some() {
-                            store.launch_preview()?
-                        } else {
-                            store.launch()?
-                        };
-                        let _ = tx.send(Event::Game(GameProcess(child)));
-                        
-                        // Launch chromium in app mode after the game starts
-                        let url = if local.is_some() {
-                            format!("http://{PREVIEW_ADDRESS}/")
-                        } else {
-                            format!("http://{GAME_ADDRESS}/")
-                        };
-                        let _ = std::thread::spawn(move || {
-                            let candidates = ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"];
-                            for candidate in &candidates {
-                                if let Ok(_) = std::process::Command::new(candidate).output() {
-                                    let _ = std::process::Command::new(candidate)
-                                        .arg(format!("--app={url}"))
-                                        .arg("--no-first-run")
-                                        .arg("--no-default-browser-check")
-                                        .arg("--disable-features=TranslateUI,MediaRouter")
-                                        .spawn();
-                                    break;
-                                }
-                            }
-                        });
-                        
-                        Ok("Game running in Chromium.".into())
+                        let session = store.start_session(&SessionOptions {
+                            preview,
+                            extra_browser_args: Vec::new(),
+                            desktop_entry_for: if preview { None } else { std::env::current_exe().ok() },
+                        })?;
+                        let _ = tx.send(Event::Game(session));
+                        Ok("Game running in its own window.".into())
                     }
                     Action::Repair => {
-                        if store.verify().is_err() {
+                        let mut repaired = Vec::new();
+                        if store.installed()?.is_some() && store.verify().is_err() {
                             let installed = store
                                 .installed()?
                                 .ok_or_else(|| anyhow::anyhow!("No game is installed"))?;
+                            let _ = tx.send(Event::Phase("Repairing the game files".into()));
                             if let Some(package) = &local {
                                 if package.manifest.game_version != installed.version.0 {
                                     anyhow::bail!("Repair requires local package {}. Use Update to install the newer package.", installed.version.0);
@@ -259,25 +262,42 @@ impl Launcher {
                                 store.install_local(package, &worker_cancelled, |progress| {
                                     let _ = tx.send(Event::Progress(progress));
                                 })?;
-                                return Ok("Game repaired and verified".into());
+                            } else {
+                                let recovery = ReleaseManifest {
+                                    schema_version: 1,
+                                    game_version: installed.version.0,
+                                    published_at: "installed release".into(),
+                                    release_notes_url: None,
+                                    minimum_launcher_version: None,
+                                    artifacts: vec![installed.artifact],
+                                    runtimes: Vec::new(),
+                                };
+                                install(&recovery)?;
                             }
-                            let recovery = ReleaseManifest {
-                                schema_version: 1,
-                                game_version: installed.version.0,
-                                published_at: "installed release".into(),
-                                release_notes_url: None,
-                                minimum_launcher_version: None,
-                                artifacts: vec![installed.artifact],
-                            };
-                            install(&recovery)?;
-                            Ok("Game repaired and verified".into())
-                        } else {
-                            Ok("All game files verified".into())
+                            repaired.push("game");
                         }
+                        if store.runtime_installed().unwrap_or(None).is_some() && store.verify_runtime().is_err() {
+                            let _ = tx.send(Event::Phase("Repairing the Chromium runtime".into()));
+                            store.repair_runtime(&worker_cancelled, |progress| {
+                                let _ = tx.send(Event::Progress(progress));
+                            })?;
+                            repaired.push("Chromium runtime");
+                        }
+                        if store.installed()?.is_none() || store.runtime_installed().unwrap_or(None).is_none() {
+                            anyhow::bail!("Something is missing. Select Install to download the missing component.");
+                        }
+                        Ok(if repaired.is_empty() {
+                            "All game and Chromium files verified".into()
+                        } else {
+                            format!("Repaired and verified: {}", repaired.join(" and "))
+                        })
                     }
                     Action::Uninstall => {
-                        store.uninstall()?;
-                        Ok("Game uninstalled. Browser saves and logs are kept.".into())
+                        store.uninstall_all()?;
+                        if !preview {
+                            runtime::remove_desktop_entries();
+                        }
+                        Ok("Game and Chromium runtime uninstalled. Saves, settings and logs are kept.".into())
                     }
                 }
             })();
@@ -334,17 +354,28 @@ impl Launcher {
                     Ok(Event::Progress(p)) => {
                         self.progress = Some(p);
                         if !operation.cancelled.load(Ordering::Relaxed) {
+                            let phase = self.phase.clone().unwrap_or_else(|| "Installing".into());
                             self.status = if p.bytes >= p.total {
-                                "Verifying and installing game files…"
+                                format!("{phase} · verifying and unpacking…")
                             } else {
-                                "Downloading the game…"
-                            }
-                            .into();
+                                phase
+                            };
                         }
+                        changed = true;
+                    }
+                    Ok(Event::Phase(phase)) => {
+                        self.status = phase.clone();
+                        self.phase = Some(phase);
+                        self.progress = None;
                         changed = true;
                     }
                     Ok(Event::Manifest(manifest)) => {
                         self.manifest = manifest;
+                        let store = &self.store;
+                        self.runtime_update = self
+                            .manifest
+                            .as_ref()
+                            .is_some_and(|manifest| store.runtime_needs_install(manifest));
                         changed = true;
                     }
                     Ok(Event::Game(child)) => {
@@ -365,25 +396,36 @@ impl Launcher {
                 }
             }
         }
-        if let Some(child) = &mut self.child {
-            match child.0.try_wait() {
-                Ok(Some(status)) => {
+        if let Some(session) = &mut self.child {
+            match session.poll() {
+                SessionState::Running => {
+                    if self.renderer.is_none() {
+                        if let Some(renderer) = session.renderer() {
+                            self.renderer = Some(renderer);
+                            changed = true;
+                        }
+                    }
+                }
+                state => {
                     self.child = None;
-                    self.status_error = !(status.success() || self.stopping);
-                    self.status = if !self.status_error {
-                        "Game stopped.".into()
-                    } else {
-                        format!("Game exited with {status}. See game.log for details.")
+                    self.renderer = None;
+                    let (message, error) = match state {
+                        SessionState::WindowClosed(_) => ("Game window closed. The local server has stopped.".to_owned(), false),
+                        SessionState::WindowForwarded => (
+                            "The game window did not open: another Chromium instance still holds the game profile. Close it (or end any leftover chrome process of this game) and try again. See runtime.log.".to_owned(),
+                            true,
+                        ),
+                        SessionState::ServerStopped(status) => (
+                            format!("The local game server stopped ({status}) and the window was closed. See game.log."),
+                            true,
+                        ),
+                        SessionState::Running => unreachable!(),
                     };
+                    self.status_error = error && !self.stopping;
+                    self.status = if self.stopping { "Game stopped.".into() } else { message };
                     self.stopping = false;
                     changed = true;
                 }
-                Err(error) => {
-                    self.status = format!("Could not read game status: {error}");
-                    self.status_error = true;
-                    changed = true;
-                }
-                Ok(None) => {}
             }
         }
         changed
@@ -400,8 +442,34 @@ impl Launcher {
                 self.status = format!("{} · Could not read installation: {error:#}", self.status);
             }
         }
+        match self.store.runtime_installed() {
+            Ok(runtime) => self.runtime = runtime,
+            Err(error) => {
+                self.runtime = None;
+                self.status_error = true;
+                self.status = format!("{} · Could not read the Chromium runtime record: {error:#}", self.status);
+            }
+        }
+        let finished = self.operation.as_ref().map(|operation| operation.action);
         self.operation = None;
         self.progress = None;
+        self.phase = None;
+        self.refresh_runtime_state();
+        if self.autoplay && !self.status_error && matches!(finished, Some(Action::Install)) && self.is_ready_to_play() {
+            self.autoplay = false;
+            self.run(Action::Play);
+        }
+    }
+
+    fn refresh_runtime_state(&mut self) {
+        self.runtime_update = self
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| self.store.runtime_needs_install(manifest));
+    }
+
+    fn is_ready_to_play(&self) -> bool {
+        self.installed.is_some() && self.runtime.is_some()
     }
 }
 
@@ -545,18 +613,11 @@ impl Launcher {
     }
 
     fn stop_game(&mut self) {
-        if let Some(child) = &mut self.child {
-            match child.0.kill() {
-                Ok(()) => {
-                    self.stopping = true;
-                    self.status = "Stopping the game…".into();
-                    self.status_error = false;
-                }
-                Err(error) => {
-                    self.status = format!("Could not stop the game: {error}");
-                    self.status_error = true;
-                }
-            }
+        if let Some(session) = &mut self.child {
+            self.stopping = true;
+            self.status = "Stopping the game…".into();
+            self.status_error = false;
+            session.stop();
         }
     }
 }
@@ -570,9 +631,27 @@ impl Render for Launcher {
         let ready = idle && !running;
         let installed = self.installed.as_ref().map(|i| i.version.0.as_str());
         let latest = self.manifest.as_ref().map(|m| m.game_version.as_str());
-        let update = installed
+        let game_update = installed
             .zip(latest)
             .is_some_and(|(current, offered)| !version_is_current(current, offered));
+        let runtime_installed = self.runtime.as_ref().map(|r| r.version().to_owned());
+        let runtime_offered = Target::current().ok().and_then(|target| {
+            self.manifest.as_ref().and_then(|m| m.runtime_for(&target).ok()).cloned()
+        });
+        let components_missing = installed.is_none() || runtime_installed.is_none();
+        let update = !components_missing && (game_update || self.runtime_update);
+        let download_note = self.manifest.as_ref().and_then(|manifest| {
+            let target = Target::current().ok()?;
+            let game = manifest.artifact_for(&target).ok().map(|a| a.size).filter(|_| installed.is_none() || game_update);
+            let runtime = runtime_offered.as_ref().map(|r| r.size).filter(|_| self.runtime_update);
+            let mib = |bytes: u64| format!("{:.0} MiB", bytes as f64 / 1_048_576.);
+            match (game, runtime) {
+                (Some(g), Some(r)) => Some(format!("Download: game {} + Chromium runtime {} = {}", mib(g), mib(r), mib(g + r))),
+                (Some(g), None) => Some(format!("Download: game {}", mib(g))),
+                (None, Some(r)) => Some(format!("Download: Chromium runtime {}", mib(r))),
+                (None, None) => None,
+            }
+        });
         let notes = self
             .manifest
             .as_ref()
@@ -585,11 +664,6 @@ impl Render for Launcher {
             matches!(operation.action, Action::Install | Action::Repair)
                 && !operation.cancelled.load(Ordering::Relaxed)
         });
-        let address = if preview {
-            PREVIEW_ADDRESS
-        } else {
-            GAME_ADDRESS
-        };
         let mode = if preview {
             "Local preview"
         } else {
@@ -603,29 +677,25 @@ impl Render for Launcher {
 
         let mut actions = div().flex().flex_wrap().items_center().gap_2();
         if running {
-            actions = actions
-                .child(button(
-                    "browser",
-                    "Open in browser",
-                    !self.stopping,
-                    Primary,
-                    cx,
-                    move |l, _| l.open(format!("http://{address}/")),
-                ))
-                .child(button(
-                    "stop",
-                    "Stop game",
-                    !self.stopping,
-                    Quiet,
-                    cx,
-                    |l, _| l.stop_game(),
-                ));
+            actions = actions.child(button(
+                "stop",
+                "Stop game",
+                !self.stopping,
+                Primary,
+                cx,
+                |l, _| l.stop_game(),
+            ));
         } else {
-            let (action, title, enabled) = match (installed, update, latest) {
-                (None, _, Some(_)) => (Action::Install, "Install game", ready),
-                (None, _, None) => (Action::Install, "Install game", false),
-                (Some(_), true, _) => (Action::Install, "Install update", ready),
-                _ => (Action::Play, "Play game", ready),
+            let (action, title, enabled) = if components_missing {
+                (
+                    Action::Install,
+                    if installed.is_some() { "Install Chromium runtime" } else { "Install game" },
+                    ready && latest.is_some(),
+                )
+            } else if update {
+                (Action::Install, "Install update", ready)
+            } else {
+                (Action::Play, "Play game", ready)
             };
             actions = actions.child(button(
                 "primary",
@@ -693,7 +763,7 @@ impl Render for Launcher {
             .child(button("open-logs", "Logs", true, Quiet, cx, move |l, _| {
                 l.open(&logs)
             }));
-        if installed.is_some() {
+        if installed.is_some() || runtime_installed.is_some() {
             maintenance = maintenance
                 .child(button(
                     "repair",
@@ -762,12 +832,15 @@ impl Render for Launcher {
                     .child(div().text_sm().text_color(rgb(0xd4becd)).child(format!("Launcher {LAUNCHER_VERSION}"))))
                 .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("Russian Roulette Revamped"))
                 .child(div().flex().flex_wrap().gap_3()
-                    .child(version_cell("Installed", installed.unwrap_or("Not installed")))
+                    .child(version_cell("Game", installed.unwrap_or("Not installed")))
+                    .child(version_cell("Chromium runtime", runtime_installed.as_deref().unwrap_or("Not installed")))
                     .child(version_cell(if preview { "Local bundle" } else { "Latest release" }, latest.unwrap_or("Unavailable"))))
             )
             .child(div().p_4().rounded_md().border_1().border_color(rgb(0x3a323e)).bg(rgb(0x211b25))
                 .flex().flex_col().gap_3()
                 .child(div().text_color(rgb(text_status)).child(self.status.clone()))
+                .children(download_note.filter(|_| self.operation.is_none() && !running).map(|note| div().text_sm().text_color(rgb(0xbab0c0)).child(note)))
+                .children(self.renderer.clone().filter(|_| running).map(|renderer| div().text_sm().text_color(rgb(0xbab0c0)).child(format!("Renderer: {renderer}"))))
                 .children(self.progress.map(progress_panel))
                 .child(actions))
             .child(div().flex().justify_between().items_center().gap_2()
@@ -782,7 +855,7 @@ impl Render for Launcher {
                     .child(maintenance)
                     .when(self.confirm_uninstall && ready, |settings| {
                         settings.child(div().p_3().rounded_md().bg(rgb(0x39232e)).flex().flex_col().gap_2()
-                            .child("Remove the active game files? Your browser settings and logs will stay.")
+                            .child("Remove the game and the Chromium runtime? Your saves, settings and logs will stay.")
                             .child(div().flex().flex_wrap().gap_2()
                                 .child(button("keep-game", "Keep game", true, Quiet, cx, |l, _| l.confirm_uninstall = false))
                                 .child(button("confirm-remove", "Remove game", true, Danger, cx, |l, _| l.run(Action::Uninstall)))))

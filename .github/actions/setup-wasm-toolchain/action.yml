@@ -1,0 +1,29 @@
+name: Set up the Node + Rust/WASM toolchain
+description: Node 24 (native TypeScript type stripping for the dialogue tests), Rust with the wasm32 target, the wasm-bindgen CLI pinned by crates/game-wasm/Cargo.toml, and npm dependencies.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        cache: npm
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+    - name: Read the pinned wasm-bindgen version
+      id: bindgen
+      shell: bash
+      run: echo "version=$(grep -oP 'wasm-bindgen = "=\K[^"]+' crates/game-wasm/Cargo.toml)" >> "$GITHUB_OUTPUT"
+    - name: Cache the wasm-bindgen CLI
+      id: bindgen-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/bin/wasm-bindgen
+        key: wasm-bindgen-cli-${{ runner.os }}-${{ steps.bindgen.outputs.version }}
+    - name: Install the matching wasm-bindgen CLI
+      if: steps.bindgen-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo install wasm-bindgen-cli --version "${{ steps.bindgen.outputs.version }}" --locked
+    - name: Install dependencies
+      shell: bash
+      run: npm ci

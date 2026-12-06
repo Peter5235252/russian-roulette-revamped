@@ -1,27 +1,29 @@
 {
-  "name": "react-example",
+  "name": "russian-roulette-revamped",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "npm run build:wasm:if-present && tsx server.ts",
-    "build": "npm run build:wasm:if-present && vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
-    "start": "node dist/server.cjs",
+    "dev": "vite",
+    "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
     "test:core": "cargo test -p russian-roulette-game-core",
     "test:wasm": "node --test scripts/test-wasm.mjs",
-    "build:wasm": "cargo build --locked -p russian-roulette-wasm --release --target wasm32-unknown-unknown && wasm-bindgen --target web --out-dir public/wasm --out-name russian_roulette_wasm target/wasm32-unknown-unknown/release/russian_roulette_wasm.wasm",
-    "build:wasm:if-present": "if command -v cargo >/dev/null 2>&1 && command -v wasm-bindgen >/dev/null 2>&1; then npm run build:wasm; else echo '[info] cargo/wasm-bindgen not installed; skipping WASM build'; fi",
-    "build:pages": "npm run build:wasm && vite build --base=./ && node scripts/assert-pages-build.mjs"
+    "test:dialogue": "node --test scripts/test-dialogue.mjs",
+    "test:progress": "node --test scripts/test-progress.mjs",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build:pages": "vite build --base=./ && node scripts/assert-pages-build.mjs",
+    "build:wasm:ensure": "node scripts/build-wasm.mjs --if-stale",
+    "test:browser": "node scripts/test-browser.mjs",
+    "sim:balance": "node scripts/balance-sim.mjs"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "@fontsource/space-grotesk": "^5.3.0",
     "@tailwindcss/vite": "^4.1.14",
     "@vitejs/plugin-react": "^5.0.4",
-    "dotenv": "^17.2.3",
-    "express": "^4.21.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "react": "^19.0.1",
@@ -30,14 +32,16 @@
     "vite": "^6.2.3"
   },
   "devDependencies": {
-    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/three": "^0.184.1",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "playwright": "^1.55.0",
     "tailwindcss": "^4.1.14",
-    "tsx": "^4.21.0",
     "typescript": "~5.8.2",
     "vite": "^6.2.3"
+  },
+  "description": "Crime-noir horror Russian roulette duel against the Dealer: React, Three.js and a Rust/WASM rules core.",
+  "engines": {
+    "node": ">=22.18"
   }
 }
